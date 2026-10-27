@@ -9,11 +9,16 @@ on:
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/docker.yml"
+  # The same paths as on push: a dependency change that breaks the image fails
+  # its pull request, not main.
   pull_request:
     branches: [main]
     paths:
       - "Dockerfile"
       - ".dockerignore"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/docker.yml"
   workflow_dispatch:
 
 permissions:
