@@ -34,11 +34,12 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
-      - name: Run dependency audit
-        # Audit every locked group and extra; a bare uvx pip-audit audits only its own tool env.
-        run: |
-          uv export --frozen --all-extras --all-groups --no-emit-project -o requirements-audit.txt
-          uvx pip-audit -r requirements-audit.txt --disable-pip --no-deps
+      # Every extra the lock resolves, in groups that respect [tool.uv] conflicts, each audited
+      # by a pinned pip-audit against both its PyPI and OSV services with a fresh advisory cache.
+      # Ignored advisories and their reasons would live in [tool.substrax.audit-lock.ignore] in
+      # pyproject.toml; the action also fails on an ignore that no longer matches anything.
+      - name: Audit the locked dependencies
+        uses: avitai/substrax/.github/actions/audit-lock@e889be4e9fb55fe9c272e219277524630bf9d39e
 
       - name: Run Bandit security linter
         run: uv run bandit -r src/ -ll
