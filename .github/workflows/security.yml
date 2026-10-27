@@ -41,5 +41,7 @@ jobs:
       - name: Audit the locked dependencies
         uses: avitai/substrax/.github/actions/audit-lock@e889be4e9fb55fe9c272e219277524630bf9d39e
 
+      # Bandit reports whatever the audit found, so a red job names every scan that failed.
       - name: Run Bandit security linter
+        if: ${{ !cancelled() }}
         run: uv run bandit -r src/ -ll
