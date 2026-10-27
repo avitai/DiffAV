@@ -31,12 +31,8 @@ ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
 ENV XLA_PYTHON_CLIENT_PREALLOCATE=false
 ENV XLA_PYTHON_CLIENT_MEM_FRACTION=0.75
 
-# Ubuntu 24.04 ships Python 3.12 natively; git is required for the
-# git-sourced dependencies in the lockfile.
+# curl fetches uv; git stays available for git-sourced dependencies.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-  python3 \
-  python3-venv \
-  python3-dev \
   git \
   curl \
   ca-certificates \
@@ -44,11 +40,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Install uv — pinned for reproducible builds. Update intentionally.
 RUN curl -LsSf https://astral.sh/uv/0.12.21/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
-
-# Use the system interpreter: a uv-managed Python would live under /root,
-# unreadable by the non-root runtime user.
-ENV UV_PYTHON_DOWNLOADS=never
-ENV UV_PYTHON=/usr/bin/python3
 
 # The uv cache dies with each RUN layer anyway; disabling it halves the
 # peak disk usage of the dependency layer (the CUDA wheels are large).
@@ -62,7 +53,12 @@ WORKDIR /app
 USER diffav
 
 # --- Layer 1: dependencies (cached unless pyproject.toml / uv.lock change) ---
-COPY --chown=diffav:diffav pyproject.toml uv.lock README.md LICENSE ./
+# The interpreter is the project's own: pyproject.toml sets uv's
+# python-preference to only-managed and .python-version pins the version, so
+# uv installs that Python under the runtime user's home. A system interpreter
+# would fail that preference, and the second `uv sync` below would replace the
+# whole environment, leaving the image with two copies of it.
+COPY --chown=diffav:diffav pyproject.toml uv.lock .python-version README.md LICENSE ./
 RUN uv sync --frozen --extra gpu --no-install-project
 
 ENV VIRTUAL_ENV=/app/.venv
