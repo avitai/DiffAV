@@ -54,31 +54,32 @@ ENV UV_PYTHON=/usr/bin/python3
 # peak disk usage of the dependency layer (the CUDA wheels are large).
 ENV UV_NO_CACHE=1
 
+# Non-root runtime user, owning /app before anything is written there: every
+# later layer is created with the right owner, so no `chown -R` layer copies
+# the multi-gigabyte virtual environment a second time.
+RUN useradd --create-home diffav && install -d -o diffav -g diffav /app
 WORKDIR /app
+USER diffav
 
 # --- Layer 1: dependencies (cached unless pyproject.toml / uv.lock change) ---
-COPY pyproject.toml uv.lock README.md LICENSE ./
+COPY --chown=diffav:diffav pyproject.toml uv.lock README.md LICENSE ./
 RUN uv sync --frozen --extra gpu --no-install-project
 
 ENV VIRTUAL_ENV=/app/.venv
 ENV PATH="/app/.venv/bin:$PATH"
 
 # --- Layer 2: source (changes frequently, invalidates only these layers) ---
-COPY src ./src
-COPY tests ./tests
-COPY scripts ./scripts
-COPY benchmarks ./benchmarks
-COPY examples ./examples
+COPY --chown=diffav:diffav src ./src
+COPY --chown=diffav:diffav tests ./tests
+COPY --chown=diffav:diffav scripts ./scripts
+COPY --chown=diffav:diffav benchmarks ./benchmarks
+COPY --chown=diffav:diffav examples ./examples
 
 # Install the project itself now that the source is present
 RUN uv sync --frozen --extra gpu
 
 # Verify the package imports (CPU works on GPU-less build hosts)
 RUN JAX_PLATFORMS=cpu python -c "import diffav, jax; print(f'JAX {jax.__version__} OK')"
-
-# Non-root runtime user
-RUN useradd --create-home diffav && chown -R diffav:diffav /app
-USER diffav
 
 # Default command — overridable at runtime
 CMD ["python", "-m", "pytest", "tests/", "-x", "-q", "-m", "not slow"]
