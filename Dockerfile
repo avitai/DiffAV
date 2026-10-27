@@ -2,8 +2,10 @@
 # DiffAV — GPU-capable, CPU-fallback runtime image
 # =============================================================================
 # One image for training, evaluation, benchmarks, and tests. GPU support comes
-# from JAX's pip-managed CUDA wheels (the [gpu] extra); on hosts without a GPU
-# the same image runs on CPU (set JAX_PLATFORMS=cpu to force it).
+# from JAX's pip-managed CUDA wheels (the [gpu] extra), the only CUDA in the
+# image; the host provides the NVIDIA driver through the NVIDIA Container
+# Toolkit. On hosts without a GPU the same image runs on CPU (set
+# JAX_PLATFORMS=cpu to force it).
 #
 # Build:  docker build -t diffav:latest .
 # Run:    docker run --rm --gpus all diffav:latest \
@@ -12,10 +14,18 @@
 #           python -m pytest tests/ -x -q -m "not slow"
 # =============================================================================
 
-FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04
+# A plain OS base: a CUDA base image would add a second CUDA and cuDNN, of
+# other versions than the wheels', that JAX does not use.
+FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PYTHONUNBUFFERED=1
+
+# Tell the NVIDIA Container Toolkit to expose every GPU and the driver's compute
+# libraries to launchers that do not pass `--gpus` (`--runtime=nvidia`,
+# Kubernetes' device plugin), as a CUDA base image would.
+ENV NVIDIA_VISIBLE_DEVICES=all
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
 # JAX runtime defaults — prevent full GPU memory preallocation
 ENV XLA_PYTHON_CLIENT_PREALLOCATE=false

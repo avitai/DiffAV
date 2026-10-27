@@ -74,6 +74,11 @@ support (the `[gpu]` extra) and the project itself. It is a single runtime image
 training, evaluation, benchmarks, and tests — not a standalone inference server; the
 container runs whatever entrypoint you pass it.
 
+The image is plain Ubuntu 24.04: its only CUDA is the one JAX's pip wheels install, so a
+GPU host needs the NVIDIA driver and the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/),
+not a CUDA installation.
+
 ### Build
 
 ```bash
