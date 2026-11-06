@@ -79,12 +79,12 @@ dependencies = [
   "chex>=0.1.7",
   # Sister repos, from PyPI. The artifex distribution is published as avitai-artifex;
   # imports stay `artifex`.
-  "datarax>=0.1.14",
-  "avitai-artifex>=0.1.12",
-  "opifex>=0.2.8",
-  "calibrax>=0.1.9",
+  "datarax>=0.1.17",
+  "avitai-artifex>=0.1.15",
+  "opifex>=0.2.10",
+  "calibrax>=0.1.17",
   # 0.1.6 adds substrax.runtime, substrax.artifacts and substrax.testing.
-  "substrax>=0.1.11",
+  "substrax>=0.1.25",
   # WOD dependencies (TF used CPU-only for proto parsing)
   "tensorflow>=2.20.0",
   "tensorflow-datasets>=4.9.2",

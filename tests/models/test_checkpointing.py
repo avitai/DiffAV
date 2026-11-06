@@ -12,7 +12,7 @@ import optax
 import pytest
 from flax import nnx
 from substrax.checkpoint import OrbaxCheckpointStore
-from substrax.checkpoint.metadata import JsonValue
+from substrax.typing import JsonValue
 
 from diffav.models.checkpointing import (
     CheckpointConfig,

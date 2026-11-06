@@ -18,7 +18,8 @@ from pathlib import Path
 
 import pytest
 from scripts.jupytext_converter import _comparable_cells
-from substrax.testing import discover_examples, run_example, unavailable_reason
+from substrax.examples import discover_examples
+from substrax.testing import run_example, unavailable_reason
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
