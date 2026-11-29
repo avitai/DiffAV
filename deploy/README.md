@@ -81,7 +81,7 @@ modal run deploy/modal_app.py --task train --gpu H100 --checkpoint wod-physics-r
 modal run deploy/modal_app.py --task ablation \
   --extra "--num-scenes 12 --num-dpo-steps 20"
 
-# Test-time guidance sweep against the staged checkpoint (the results/ table).
+# Test-time guidance sweep against the staged checkpoint (writes its table to temp/steering/).
 modal run deploy/modal_app.py --task guidance \
   --extra "--num-scenes 6 --num-rollouts 6 --guidance-scales 0 2 5"
 
