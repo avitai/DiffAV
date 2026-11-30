@@ -728,10 +728,10 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "avitai-artifex", specifier = ">=0.1.15" },
-    { name = "calibrax", specifier = ">=0.1.17" },
+    { name = "avitai-artifex", specifier = "==0.1.15" },
+    { name = "calibrax", specifier = "==0.1.17" },
     { name = "chex", specifier = ">=0.1.7" },
-    { name = "datarax", specifier = ">=0.1.17" },
+    { name = "datarax", specifier = "==0.1.17" },
     { name = "flax", specifier = ">=0.12.9" },
     { name = "jax", specifier = ">=0.11.1,<0.12" },
     { name = "jax", extras = ["cuda12"], marker = "sys_platform == 'linux' and extra == 'gpu'", specifier = ">=0.11.1,<0.12" },
@@ -740,13 +740,13 @@ requires-dist = [
     { name = "jaxlib", marker = "sys_platform == 'linux' and extra == 'gpu'", specifier = ">=0.11.1,<0.12" },
     { name = "jaxtyping", specifier = ">=0.2.20" },
     { name = "numpy", specifier = ">=2.1,<2.4.0" },
-    { name = "opifex", specifier = ">=0.2.10" },
+    { name = "opifex", specifier = "==0.2.10" },
     { name = "optax", specifier = ">=0.2.0" },
     { name = "orbax-checkpoint", specifier = ">=0.11.33" },
     { name = "protobuf", specifier = ">=5.28.0" },
     { name = "psutil", specifier = ">=5.9.0" },
     { name = "scipy", specifier = ">=1.10" },
-    { name = "substrax", specifier = ">=0.1.25" },
+    { name = "substrax", specifier = "==0.1.25" },
     { name = "tensorflow", specifier = ">=2.20.0" },
     { name = "tensorflow-datasets", specifier = ">=4.9.2" },
 ]

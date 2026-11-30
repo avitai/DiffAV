@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The sibling packages are pinned exactly, at the versions the lock already resolved:
+  `datarax==0.1.17`, `avitai-artifex==0.1.15`, `opifex==0.2.10`, `calibrax==0.1.17` and
+  `substrax==0.1.25`. No installed version moves. An open floor let a new sibling release
+  into the next lock without its consumer being moved to it.
 - Requires `substrax>=0.1.11`, `datarax>=0.1.14`, `avitai-artifex>=0.1.12`, `opifex>=0.2.8`
   and `calibrax>=0.1.9`, the latest releases. substrax 0.1.11 caps jax below 0.11.2, whose
   renamed `HiPrimitive` breaks `import flax.nnx` on flax 0.12.9.
