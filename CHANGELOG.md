@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - The lock moves anyio from 4.12.1 to 4.14.2 for CVE-2026-63374 and CVE-2026-64847; nothing else moves. 4.14.2 is the first fixed release; 4.15.1 needs typing-extensions 4.16.0, which a single-package upgrade does not allow to move.
+- The lock moves filelock from 4.2.4 to 4.3.3 for the 30 advisories PyPI lists against 4.2.4 (first CVE-2026-144333, last CVE-2026-144405, all fixed by 4.3.0); nothing else moves.
 
 ### Changed
 
