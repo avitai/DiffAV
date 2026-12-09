@@ -31,8 +31,6 @@ class OccupancyFlowConfig:
             modes_per_scale[i] <= grid_resolution // 2 at all levels.
         num_layers_per_scale: Number of FNO layers at each scale.
         use_cross_scale_attention: Enable cross-scale attention in FNO backbone.
-        attention_heads: Number of attention heads for cross-scale attention.
-            Must evenly divide hidden_channels when use_cross_scale_attention=True.
         use_gradient_checkpointing: Enable gradient checkpointing in FNO backbone
             via artifex. Saves memory at the cost of recomputation. Set False in
             tests for speed.
@@ -47,7 +45,6 @@ class OccupancyFlowConfig:
     modes_per_scale: tuple[int, ...] = (12, 6, 3)
     num_layers_per_scale: tuple[int, ...] = (2, 2, 2)
     use_cross_scale_attention: bool = True
-    attention_heads: int = 8
     use_gradient_checkpointing: bool = True
 
     def __post_init__(self) -> None:
@@ -79,12 +76,6 @@ class OccupancyFlowConfig:
                     f"[1, {scale_resolution // 2}] for the scale's "
                     f"{scale_resolution}-pixel resolution."
                 )
-        if self.use_cross_scale_attention and self.hidden_channels % self.attention_heads != 0:
-            raise ValueError(
-                f"attention_heads ({self.attention_heads}) must evenly divide "
-                f"hidden_channels ({self.hidden_channels}) when "
-                f"use_cross_scale_attention=True."
-            )
 
     @property
     def cell_size_m(self) -> float:
@@ -166,7 +157,6 @@ class OccupancyFlowModel(nnx.Module):
             modes_per_scale=list(config.modes_per_scale),
             num_layers_per_scale=list(config.num_layers_per_scale),
             use_cross_scale_attention=config.use_cross_scale_attention,
-            attention_heads=config.attention_heads,
             use_gradient_checkpointing=config.use_gradient_checkpointing,
             rngs=rngs,
         )
