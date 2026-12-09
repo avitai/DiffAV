@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **Breaking:** `OccupancyFlowConfig.attention_heads` and its `hidden_channels` divisibility check in `diffav.occupancy.flow_model`: `OccupancyFlowModel` no longer forwards `attention_heads` to `opifex.neural.operators.fno.multiscale.MultiScaleFourierNeuralOperator`, which replaces per-point multi-head attention with a per-position softmax scale-attention gate.
+
 ### Security
 
 - The lock moves anyio from 4.12.1 to 4.14.2 for CVE-2026-63374 and CVE-2026-64847; nothing else moves. 4.14.2 is the first fixed release; 4.15.1 needs typing-extensions 4.16.0, which a single-package upgrade does not allow to move.

@@ -71,16 +71,6 @@ class TestOccupancyFlowConfig:
         config = OccupancyFlowConfig(use_gradient_checkpointing=False)
         assert config.use_gradient_checkpointing is False
 
-    def test_attention_heads_must_divide_hidden_channels(self) -> None:
-        """attention_heads that does not divide hidden_channels raises ValueError."""
-        with pytest.raises(ValueError, match="attention_heads"):
-            OccupancyFlowConfig(hidden_channels=8, attention_heads=3)
-
-    def test_attention_heads_divisibility_ok(self) -> None:
-        """Valid attention_heads/hidden_channels combination constructs without error."""
-        config = OccupancyFlowConfig(hidden_channels=8, attention_heads=2)
-        assert config.attention_heads == 2
-
 
 class TestOccupancyGrid:
     """Tests for OccupancyGrid data container."""
@@ -139,7 +129,6 @@ class TestOccupancyFlowModel:
             modes_per_scale=(4, 2, 1),
             num_layers_per_scale=(1, 1, 1),
             hidden_channels=8,
-            attention_heads=2,  # 8 / 2 = 4 — explicitly valid
             use_gradient_checkpointing=False,
         )
         return create_occupancy_flow_model(config, nnx.Rngs(params=jax.random.key(0)))
@@ -199,7 +188,6 @@ class TestOccupancyFlowModel:
             modes_per_scale=(2, 1, 1),
             num_layers_per_scale=(1, 1, 1),
             hidden_channels=4,
-            attention_heads=4,
             use_gradient_checkpointing=False,
         )
         model = create_occupancy_flow_model(config, nnx.Rngs(params=jax.random.key(42)))
@@ -294,7 +282,6 @@ class TestModelReadsGridResolution:
             modes_per_scale=(2, 1, 1),
             num_layers_per_scale=(1, 1, 1),
             hidden_channels=4,
-            attention_heads=4,
             use_gradient_checkpointing=False,
         )
         model = create_occupancy_flow_model(config, nnx.Rngs(params=jax.random.key(0)))

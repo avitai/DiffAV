@@ -261,7 +261,6 @@ class TestOccupancyIntegratesWithEvaluation:
             modes_per_scale=(2, 1),
             num_layers_per_scale=(1, 1),
             use_cross_scale_attention=True,
-            attention_heads=2,
             use_gradient_checkpointing=False,
         )
         rngs = nnx.Rngs(params=jax.random.key(7))
