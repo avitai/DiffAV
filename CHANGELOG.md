@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   switch NNX modules to `keep_rngs=False` mode contracts, decompose configs, migrate
   `WODSource` to `datarax.sources.iter_tfrecord_records`, add `SceneMaskBundle`, masked
   STL rewards, division-free multi-class kinematics, and 10-feature WOSAC metametrics.
+- Add hermetic WOSAC oracle subprocess runner (`python -m diffav.evaluation.wosac_oracle`),
+  four CodSpeed microbenchmarks (`tests/benchmarks/test_core_microbenchmarks.py`), and
+  `.github/workflows/codspeed.yml`.
 - Optimizers come from `substrax.optim`: opifex 0.2.7 removed its `OptimizerConfig` and
   `create_optimizer`. `create_optimizer(model, config)` returns the `nnx.Optimizer`
   directly, gradient clipping is `gradient_clip_norm`, and a learning-rate schedule is an

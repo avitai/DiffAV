@@ -59,15 +59,25 @@ from diffav.evaluation.wosac_metametric import (
     WosacMetametric,
     WosacMetametricResult,
 )
+from diffav.evaluation.wosac_oracle import (
+    build_oracle_command,
+    default_oracle_runner,
+    OracleCommandRunner,
+    run_oracle_worker,
+    run_wosac_oracle,
+    WosacOracleError,
+)
 
 
 __all__ = [
     "ade",
     "bernoulli_log_likelihood",
+    "build_oracle_command",
     "compute_metametric_features",
     "compute_red_light_violation",
     "compute_rounded_box_distances",
     "compute_time_to_collision",
+    "default_oracle_runner",
     "fde",
     "histogram_log_likelihood",
     "log_likelihood_estimate_scenario_level",
@@ -81,6 +91,9 @@ __all__ = [
     "MotionMetricsConfig",
     "OBJECT_TYPE_VEHICLE",
     "OptionalMetametricFeatures",
+    "OracleCommandRunner",
+    "run_oracle_worker",
+    "run_wosac_oracle",
     "sim_validity_from_log",
     "SimAgentMetrics",
     "SimAgentMetricsConfig",
@@ -88,6 +101,7 @@ __all__ = [
     "TrafficSignalTrack",
     "WosacMetametric",
     "WosacMetametricResult",
+    "WosacOracleError",
     "EvaluationRunner",
     "TrajectorySampler",
     "MetricsDashboard",
