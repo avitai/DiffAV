@@ -29,6 +29,7 @@ repos:
     rev: 5032724ca223e7a5a35c6ac2a35c17f6871dbb47 # pragma: allowlist secret
     hooks:
       - id: no-dependabot-config
+      - id: example-conformance
   - repo: local
     hooks:
       - id: sort-pyproject

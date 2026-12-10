@@ -394,6 +394,11 @@ max-complexity = 10
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 
+[tool.substrax.examples]
+budget_seconds = 120
+source_url = "https://github.com/avitai/DiffAV/blob/main"
+unavailable = ["WOD_MOTION_TFRECORD_PATH is not set"]
+
 [tool.tomlsort.overrides."tool.importlinter.contracts.layers"]
 inline_arrays = false
 

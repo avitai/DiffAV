@@ -19,7 +19,7 @@ Usage::
     modal run deploy/modal_app.py --task train --gpu H100 --checkpoint wod-physics-run3
 
     modal run deploy/modal_app.py --task examples --gpu L4 \
-        --paths "examples/models/02_physics_informed_training_tutorial.py"
+        --paths "examples/models/physics_informed_training.py"
     modal run deploy/modal_app.py --task fetch --run <run name>
 
 ``--checkpoint`` names the checkpoint root on the Volume (default ``wod-physics-tier0``,
@@ -92,7 +92,7 @@ image = (
     .apt_install("git")
     .pip_install(f"uv=={_UV_VERSION}")
     .add_local_dir(".", REPO_PATH, copy=True, ignore=_IMAGE_IGNORE)
-    .run_commands(f"cd {REPO_PATH} && uv sync --extra gpu --frozen --no-dev")
+    .run_commands(f"cd {REPO_PATH} && uv sync --extra cuda12 --frozen --no-dev")
     .workdir(REPO_PATH)
 )
 
@@ -110,7 +110,7 @@ output_volume = modal.Volume.from_name(OUTPUT_VOLUME, create_if_missing=True)
 # does not override already-set variables. XLA memory fraction mirrors the local recipe.
 _RUN_ENV = {
     "WOD_MOTION_TFRECORD_PATH": f"{DATA_MOUNT}/tf_example",
-    "XLA_PYTHON_CLIENT_MEM_FRACTION": "0.9",
+    "XLA_CLIENT_MEM_FRACTION": "0.9",
 }
 
 

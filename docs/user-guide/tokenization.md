@@ -47,6 +47,7 @@ source = WODSource(WODSourceConfig(split="train"))
 tokenizer = SceneTokenizer(
     TokenizerConfig(),
     element_spec=source.element_spec(),
+    rngs=nnx.Rngs(0),
 )
 tokenizer.active_modalities  # (agent, map, ego) — WOD Motion has no sensor data
 ```
@@ -203,8 +204,10 @@ differentiable and JIT-compatible.
 ## Configuration
 
 ```python
-from diffav.data.tokenizer import SceneTokenizer, TokenizerConfig
+from flax import nnx
+
 from diffav.core.types import FusionStrategy
+from diffav.data.tokenizer import ModalityBudgetConfig, SceneTokenizer, TokenizerConfig
 
 config = TokenizerConfig(
     embed_dim=256,          # Embedding dimension for all modalities
@@ -212,17 +215,19 @@ config = TokenizerConfig(
     num_egnn_layers=3,      # EGNN layers in MapEncoder
     fusion_strategy=FusionStrategy.CROSS_ATTENTION,
     history_steps=11,       # 1.1 s at 10 Hz
-    crop_radius=150.0,      # Map cropping radius (metres)
-    max_polylines=256,      # Fixed JIT-compatible polyline count
-    num_lidar_points=1024,  # LiDAR subsampling target
+    budgets=ModalityBudgetConfig(
+        crop_radius=150.0,      # Map cropping radius (metres)
+        max_polylines=256,      # Fixed JIT-compatible polyline count
+        num_lidar_points=1024,  # LiDAR subsampling target
+    ),
 )
-tokenizer = SceneTokenizer(config)
+tokenizer = SceneTokenizer(config, rngs=nnx.Rngs(0))
 ```
 
 ## Related
 
-- [Scene Tokenization Tutorial](../examples/core/scene-tokenization-tutorial.md)
-- [WOD Loading Quick Reference](../examples/core/wod-loading-quickref.md)
+- [Scene Tokenization](../examples/core/scene_tokenization.md)
+- [WOD Data Loading](../examples/core/wod_loading.md)
 - [Tokenizer API](../api/data/tokenizer.md)
 - [Operators API](../api/data/operators.md)
 - [Trajectory Generation Guide](models.md)

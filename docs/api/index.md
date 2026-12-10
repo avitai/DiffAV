@@ -15,6 +15,7 @@ source code docstrings.
 | [Evaluation](#evaluation) | Motion metrics, realism metametric, runner, and dashboard |
 | [Occupancy](#occupancy) | FNO occupancy flow model, rasterizer, and continuity losses |
 | [Sensor](#sensor) | Differentiable LiDAR, NeRF rendering, and weather augmentation |
+| [Adapters](#adapters) | Dataset-to-`DrivingSceneBatch` converters and optional format readers |
 | [SDK](#sdk) | `ScenarioMiner` high-level entry point and its configuration |
 
 ## How It Works
@@ -39,9 +40,12 @@ Domain types, constants, and shared configuration validators.
 | Module | Description |
 |--------|-------------|
 | [types](core/types.md) | Immutable domain types: `AgentState`, `SceneContext`, `MapFeature`, and `StrEnum` vocabularies |
+| [scene](core/scene.md) | Dataset-agnostic 3D `DrivingSceneBatch` PyTree IR in FLU / RDF / `wxyz` frames |
+| [masks](core/masks.md) | PyTree `SceneMaskBundle` for agent, step, evaluation, and scene-token validity |
+| [stl](core/stl.md) | Parallel masked Signal Temporal Logic quantitative robustness operators |
 | [config](core/config.md) | Shared configuration field validators |
 | [constants](core/constants.md) | WOD/WOSAC constants, scenario-dict keys, and estimator configs |
-| [geometry](core/geometry.md) | Signed road-edge distance, `RoadEdges`, off-road penalties |
+| [geometry](core/geometry.md) | Signed road-edge distance, `RoadEdges`, off-road penalties, and guarded 3rd-order Frenet conversions |
 | [training_utils](core/training_utils.md) | NaN-safe gradient filtering |
 
 ## Data
@@ -99,6 +103,7 @@ Motion metrics, WOSAC-style realism scoring, batch orchestration, and reporting.
 | [metrics](evaluation/metrics.md) | ADE/FDE/miss-rate functions, `MotionMetrics`, `SimAgentMetrics` |
 | [estimators](evaluation/estimators.md) | WOSAC histogram/Bernoulli log-likelihood estimators |
 | [wosac_metametric](evaluation/wosac_metametric.md) | `WosacMetametric` — per-feature realism scoring vs the 2025 config |
+| [wosac_oracle](evaluation/wosac_oracle.md) | Hermetic subprocess oracle protocol for external WOSAC verification |
 | [runner](evaluation/runner.md) | `EvaluationRunner` and the `TrajectorySampler` model seam |
 | [dashboard](evaluation/dashboard.md) | `MetricsDashboard` — CSV/HTML table export via calibrax |
 
@@ -121,6 +126,14 @@ Differentiable sensor simulation for perception testing.
 | [lidar](sensor/lidar.md) | `LiDARRayCaster` — differentiable spherical ray marching |
 | [nerf_renderer](sensor/nerf_renderer.md) | `NeRFRenderer` — camera-relative neural rendering |
 | [weather](sensor/weather.md) | Rain/fog/glare augmentation operators (datarax `ModalityOperator`) |
+
+## Adapters
+
+Dataset converters into `DrivingSceneBatch` and optional format readers.
+
+| Module | Description |
+|--------|-------------|
+| [wod](adapters/wod.md) | `wod_dict_to_driving_scene_batch` and optional `diffav[wod]` TensorFlow converter |
 
 ## SDK
 

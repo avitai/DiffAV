@@ -7,20 +7,25 @@ planner evaluation, and adversarial failure-case search.
 ## Quick Usage
 
 ```python
+import jax
+from flax import nnx
+
 from diffav.api import MinerConfig, create_scenario_miner
 
 config = MinerConfig(model_path="checkpoints/wod-mini")
-miner = create_scenario_miner(config)
+miner = create_scenario_miner(config, rngs=nnx.Rngs(0))
 
 # 1. Generate scenarios
-scenarios = miner.generate("unprotected_left_turn", density="high", count=1000)
+scenarios = miner.generate(
+    "unprotected_left_turn", density="high", count=1000, key=jax.random.key(0)
+)
 
 # 2. Evaluate an external planner
 report = miner.evaluate_planner(my_planner_fn, scenarios)
 print(report.metric_values)  # {"ade": 1.2, "fde": 2.4}
 
 # 3. Find adversarial failure cases
-cases = miner.adversarial_search(my_planner_fn, budget=50)
+cases = miner.adversarial_search(my_planner_fn, budget=50, key=jax.random.key(1))
 ```
 
 The boundary fails fast: an unknown `scenario_type` or `density`, or a
