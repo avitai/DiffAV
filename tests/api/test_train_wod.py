@@ -11,9 +11,9 @@ from pathlib import Path
 
 import pytest
 from flax import nnx
-from scripts import train_wod
 
 from diffav.models.checkpointing import CheckpointConfig, DiffAVCheckpointManager
+from scripts import train_wod
 
 
 class _Tiny(nnx.Module):

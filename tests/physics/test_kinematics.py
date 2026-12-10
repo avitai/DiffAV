@@ -6,7 +6,9 @@ import math
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
+from substrax.testing.accuracy import assert_forward_error, THRESHOLD, unit_roundoff
 
 from diffav.physics.kinematics import (
     AckermanSteeringConstraint,
@@ -240,8 +242,15 @@ class TestKinematicValidation:
         eager = constraint.validate(traj)
         jitted = jax.jit(constraint.validate)(traj)
         assert bool(jitted.is_valid) == bool(eager.is_valid)
-        assert jnp.allclose(jitted.position_residual, eager.position_residual)
-        assert jnp.allclose(jitted.acceleration_violation, eager.acceleration_violation)
+        tol = THRESHOLD * unit_roundoff(np.float32)
+        np.testing.assert_allclose(
+            np.asarray(jitted.position_residual), np.asarray(eager.position_residual), atol=tol
+        )
+        np.testing.assert_allclose(
+            np.asarray(jitted.acceleration_violation),
+            np.asarray(eager.acceleration_violation),
+            atol=tol,
+        )
 
     def test_per_constraint_components_have_native_units(self) -> None:
         """Validity decomposes per constraint; no mixed-unit total is exposed."""
@@ -387,7 +396,12 @@ class TestComputeKinematicFeatures:
         eager = compute_kinematic_features(x, y, z, heading, seconds_per_step=0.1)
         traced = jitted(x, y, z, heading, seconds_per_step=0.1)
         for a, b in zip(traced, eager, strict=True):
-            assert jnp.allclose(a, b, equal_nan=True)
+            a_np, b_np = np.asarray(a), np.asarray(b)
+            assert np.array_equal(np.isnan(a_np), np.isnan(b_np))
+            finite = ~np.isnan(b_np)
+            assert_forward_error(
+                a_np[finite], b_np[finite], condition=1.0, what="jitted kinematic feature"
+            )
 
     def test_grad_flows_through_interior(self) -> None:
         """Gradients w.r.t. positions are finite on interior (non-pad) steps."""
@@ -411,4 +425,9 @@ class TestComputeKinematicFeatures:
         eager = compute_kinematic_features(x, y, z, heading, seconds_per_step=0.1)
         for b, e in zip(batched, eager, strict=True):
             assert b.shape == (2, x.shape[0])
-            assert jnp.allclose(b[0], e, equal_nan=True)
+            b_np, e_np = np.asarray(b[0]), np.asarray(e)
+            assert np.array_equal(np.isnan(b_np), np.isnan(e_np))
+            finite = ~np.isnan(e_np)
+            assert_forward_error(
+                b_np[finite], e_np[finite], condition=1.0, what="vmapped kinematic feature"
+            )

@@ -9,17 +9,20 @@ import jax
 import jax.numpy as jnp
 from artifex.generative_models.core.layers.transformers import TransformerEncoderBlock
 from datarax.core.config import OperatorConfig
+from datarax.core.element_batch import Element
 from datarax.core.operator import OperatorModule
 from flax import nnx
-from jaxtyping import PyTree
 
 from diffav.core.constants import (
     LIDAR_EMBEDDING,
     LIDAR_POINTS,
 )
+from diffav.data.encoders._dropout import (
+    enable_dropout_stream_if_needed,
+    resolve_dropout_key,
+)
 
 
-# LiDAR returns carry xyz coordinates only.
 _POINT_COORDINATE_DIM = 3
 
 
@@ -41,6 +44,11 @@ class LiDAREncoderConfig(OperatorConfig):
     num_heads: int = 4
     dropout_rate: float = 0.0
 
+    def __post_init__(self) -> None:
+        """Configure the datarax dropout stream when ``dropout_rate > 0``."""
+        enable_dropout_stream_if_needed(self, self.dropout_rate)
+        super(LiDAREncoderConfig, self).__post_init__()
+
 
 class LiDAREncoder(OperatorModule):
     """Encode LiDAR point clouds via transformer self-attention.
@@ -50,13 +58,11 @@ class LiDAREncoder(OperatorModule):
     layers to produce per-point embeddings.
     """
 
-    config: LiDAREncoderConfig
-
     def __init__(
         self,
         config: LiDAREncoderConfig,
         *,
-        rngs: nnx.Rngs | None = None,
+        rngs: nnx.Rngs,
         name: str | None = None,
     ) -> None:
         """Initialize LiDAR encoder.
@@ -67,14 +73,11 @@ class LiDAREncoder(OperatorModule):
             name: Module name.
         """
         super().__init__(config, rngs=rngs, name=name)
-        if rngs is None:
-            rngs = nnx.Rngs(0)
+        self._cfg = config
 
-        # Point projection: 3D coordinates -> embed_dim
         self.point_proj = nnx.Linear(_POINT_COORDINATE_DIM, config.embed_dim, rngs=rngs)
         self.point_norm = nnx.LayerNorm(config.embed_dim, rngs=rngs)
 
-        # Transformer layers (nnx.List for proper parameter tracking)
         self.transformer_layers = nnx.List(
             [
                 TransformerEncoderBlock(
@@ -86,55 +89,62 @@ class LiDAREncoder(OperatorModule):
                 for _ in range(config.num_layers)
             ]
         )
-        # Dropout is disabled by default; nnx ``train()``/``eval()`` toggle this
-        # flag, so transformer dropout activates only under ``train()`` and only
-        # when ``dropout_rate > 0``.
-        self.deterministic = True
 
         self.output_proj = nnx.Linear(config.embed_dim, config.embed_dim, rngs=rngs)
 
+    def _encode(self, element: Element, dropout_key: jax.Array | None) -> Element:
+        """Encode LiDAR point cloud with optional dropout."""
+        points = jnp.asarray(element.data[LIDAR_POINTS])
+
+        n = points.shape[0]
+        target = self._cfg.num_points
+        indices = jnp.linspace(0, n - 1, target).astype(jnp.int32)
+        points = points[indices]
+
+        tokens = self.point_proj(points)
+        tokens = self.point_norm(tokens)
+        tokens = nnx.relu(tokens)
+
+        tokens = tokens[jnp.newaxis, ...]
+        for idx, layer in enumerate(self.transformer_layers):
+            layer_rngs = (
+                nnx.Rngs(dropout=jax.random.fold_in(dropout_key, idx))
+                if dropout_key is not None
+                else None
+            )
+            tokens = layer(tokens, rngs=layer_rngs)
+        tokens = tokens[0]
+
+        lidar_emb = self.output_proj(tokens)
+        return element.update_data({LIDAR_EMBEDDING: lidar_emb})
+
     def apply(
         self,
-        data: PyTree,
-        state: PyTree,
-        metadata: dict[str, Any] | None,
+        element: Element,
         key: jax.Array | None = None,
         stats: dict[str, Any] | None = None,
-    ) -> tuple[PyTree, PyTree, dict[str, Any] | None]:
+    ) -> Element:
         """Encode LiDAR point cloud.
 
         Reads ``lidar/points``, subsamples, and produces ``lidar_emb``.
 
         Args:
-            data: Dict with lidar/points ``[N, 3]``.
-            state: Passed through.
-            metadata: Passed through.
-            key: Unused; the operator is deterministic.
+            element: Record carrying ``lidar/points`` ``[N, 3]``.
+            key: Optional PRNG key supplying call-time dropout in train mode.
             stats: Unused.
 
         Returns:
-            Data dict with ``lidar_emb`` added.
+            Updated element with ``lidar_emb``.
         """
-        result = dict(data)
-        points = jnp.array(data[LIDAR_POINTS])  # [N, 3]
+        del stats
+        dropout_key = resolve_dropout_key(self, self._cfg.dropout_rate, key)
+        return self._encode(element, dropout_key)
 
-        # Subsample to fixed count via linear index
-        n = points.shape[0]
-        target = self.config.num_points
-        indices = jnp.linspace(0, n - 1, target).astype(jnp.int32)
-        points = points[indices]
-
-        # Project: [num_points, 3] -> [num_points, embed_dim]
-        tokens = self.point_proj(points)
-        tokens = self.point_norm(tokens)
-        tokens = nnx.relu(tokens)
-
-        # Transformer: add batch dim [1, num_points, embed_dim]
-        tokens = tokens[jnp.newaxis, ...]
-        for layer in self.transformer_layers:
-            tokens = layer(tokens, deterministic=self.deterministic)
-        tokens = tokens[0]  # Remove batch dim
-
-        lidar_emb = self.output_proj(tokens)
-        result[LIDAR_EMBEDDING] = lidar_emb
-        return result, state, metadata
+    def apply_deterministic(
+        self,
+        element: Element,
+        stats: dict[str, Any] | None = None,
+    ) -> Element:
+        """Encode LiDAR point cloud deterministically in eval mode."""
+        del stats
+        return self._encode(element, dropout_key=None)

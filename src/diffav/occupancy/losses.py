@@ -32,11 +32,15 @@ class FlowConsistencyLossConfig:
             the grid configuration (``OccupancyFlowConfig.cell_size_m`` or
             ``RasterizerConfig.cell_size_m``) so the spatial derivative
             normalisation matches the actual grid.
+        axis_signs: Chart orientation signs ``(sign_x, sign_y)`` in ``{-1.0, +1.0}``
+            mapping grid row/column index increments to physical ``(+x, +y)`` axes.
+            Defaults to ``(-1.0, -1.0)`` matching :class:`SceneRasterizer`.
     """
 
     weight: float = 1.0
     dt: float = 1.0
     cell_size_m: float
+    axis_signs: tuple[float, float] = (-1.0, -1.0)
 
     def __post_init__(self) -> None:
         """Validate physical parameters are strictly positive."""
@@ -44,6 +48,8 @@ class FlowConsistencyLossConfig:
             raise ValueError(f"dt must be positive, got {self.dt}")
         if self.cell_size_m <= 0.0:
             raise ValueError(f"cell_size_m must be positive, got {self.cell_size_m}")
+        if self.axis_signs[0] not in (-1.0, 1.0) or self.axis_signs[1] not in (-1.0, 1.0):
+            raise ValueError(f"axis_signs entries must be -1.0 or +1.0, got {self.axis_signs}")
 
 
 class FlowConsistencyLoss:
@@ -107,10 +113,13 @@ class FlowConsistencyLoss:
         flux_y = rho_t * vy_t  # transported along ego-y → grid columns
 
         dx = dy = self.config.cell_size_m
+        sign_x, sign_y = self.config.axis_signs
 
-        # Interior central differences: ∂f/∂x ≈ (f[i+1] - f[i-1]) / (2·dx)
-        div_x = (flux_x[..., 2:, :] - flux_x[..., :-2, :]) / (2.0 * dx)  # (…, H-2, W)
-        div_y = (flux_y[..., :, 2:] - flux_y[..., :, :-2]) / (2.0 * dy)  # (…, H, W-2)
+        # Interior central differences accounting for BEV chart orientation:
+        # SceneRasterizer maps +x (forward) to decreasing rows and +y (left) to
+        # decreasing columns, so default axis_signs = (-1.0, -1.0).
+        div_x = sign_x * (flux_x[..., 2:, :] - flux_x[..., :-2, :]) / (2.0 * dx)
+        div_y = sign_y * (flux_y[..., :, 2:] - flux_y[..., :, :-2]) / (2.0 * dy)
 
         residual = (
             drho_dt[..., 1:-1, 1:-1] + div_x[..., :, 1:-1] + div_y[..., 1:-1, :]

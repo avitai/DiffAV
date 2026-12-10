@@ -20,8 +20,10 @@ from typing import Any, Self
 
 import jax
 import jax.numpy as jnp
+from datarax.core.element_batch import Element
 from flax import nnx
 
+from diffav.core.config import FactorizedBackboneHyperparams
 from diffav.core.constants import (
     AGENT_EMBEDDING,
     AGENT_LOCAL_STATE_OFFSETS,
@@ -33,14 +35,16 @@ from diffav.core.constants import (
 )
 from diffav.core.geometry import from_agent_frame, RoadEdges, to_agent_frame
 from diffav.core.types import ModalityMode, PredictionType, TrajectoryPrediction
-from diffav.data.tokenizer import SceneTokenizer, TokenizerConfig
+from diffav.data.tokenizer import ModalitySelectionConfig, SceneTokenizer, TokenizerConfig
 from diffav.models.checkpointing import CheckpointConfig, DiffAVCheckpointManager
 from diffav.models.trajectory_diffusion import (
+    DiffusionScheduleConfig,
     GuidanceSpec,
+    StateNormalizationConfig,
     TrajectoryDiffusionConfig,
     TrajectoryDiffusionModel,
 )
-from diffav.physics.losses import DiffAVPhysicsConfig, DiffAVPhysicsLoss
+from diffav.physics.losses import DiffAVPhysicsConfig, DiffAVPhysicsLoss, PhysicsWeightSchedule
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -128,11 +132,17 @@ class MapConditionedTrajectoryModel(nnx.Module):
             DiffAVPhysicsLoss(config.physics) if config.physics is not None else None
         )
 
-    def _encode_scene(self, scene: Mapping[str, Any]) -> tuple[jax.Array, jax.Array, jax.Array]:
+    def _encode_scene(
+        self,
+        scene: Mapping[str, Any],
+        *,
+        key: jax.Array | None = None,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
         """Tokenize a raw scene into fused tokens, agent embeddings, validity.
 
         Args:
             scene: Raw WOD scenario dict (state and roadgraph arrays).
+            key: Optional PRNG key forwarded to the tokenizer in train mode.
 
         Returns:
             ``(scene_tokens, agent_emb, scene_token_valid)`` where
@@ -141,12 +151,25 @@ class MapConditionedTrajectoryModel(nnx.Module):
             boolean ``(num_tokens,)`` marking padded tokens (invalid agents,
             empty polyline slots) so the backbone excludes them.
         """
-        tokenized, _, _ = self.tokenizer.apply(scene, {}, {})
+        tokenized = self.tokenizer.apply(Element(data=dict(scene)), key=key).data
         return (
             tokenized[SCENE_EMBEDDING],
             tokenized[AGENT_EMBEDDING],
             tokenized[SCENE_TOKEN_VALID],
         )
+
+    def _encode_scene_eval(
+        self,
+        scene: Mapping[str, Any],
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Tokenize a raw scene deterministically via ``nnx.view``."""
+        eval_self = nnx.view(
+            self,
+            deterministic=True,
+            use_running_average=True,
+            raise_if_not_found=False,
+        )
+        return eval_self._encode_scene(scene)
 
     def compute_loss(
         self,
@@ -189,13 +212,17 @@ class MapConditionedTrajectoryModel(nnx.Module):
             backbone. When physics is configured, the penalty scores the
             diffuser's x̂₀ reconstruction so its gradients shape the denoiser.
         """
-        scene_tokens, agent_emb, scene_token_valid = self._encode_scene(scene)
+        encode_key: jax.Array | None = None
+        loss_key = key
+        if self.config.tokenizer.dropout_rate > 0.0:
+            encode_key, loss_key = jax.random.split(key)
+        scene_tokens, agent_emb, scene_token_valid = self._encode_scene(scene, key=encode_key)
         anchor = agent_emb[agent_rows]
         local_trajectories = to_agent_frame(trajectories, reference_pose)
         outputs = self.diffusion.compute_loss_outputs(
             local_trajectories,
             anchor,
-            key=key,
+            key=loss_key,
             scene_tokens=scene_tokens,
             scene_token_valid=scene_token_valid,
             valid_mask=valid_mask,
@@ -220,6 +247,8 @@ class MapConditionedTrajectoryModel(nnx.Module):
         reference_pose: jax.Array,
         key: jax.Array,
         guidance: GuidanceSpec | None = None,
+        agent_valid_mask: jax.Array | None = None,
+        time_valid_mask: jax.Array | None = None,
     ) -> TrajectoryPrediction:
         """Generate trajectories for the selected agents conditioned on the map.
 
@@ -239,18 +268,28 @@ class MapConditionedTrajectoryModel(nnx.Module):
                 shape ``(num_agents, future_steps, state_dim)``, in each agent's
                 **local** frame (the diffuser's native frame); an inter-agent
                 reward must map to the shared frame itself via ``reference_pose``.
+            agent_valid_mask: Optional ``(num_agents,)`` boolean mask for padded agents.
+            time_valid_mask: Optional ``(num_agents, future_steps)`` boolean mask.
 
         Returns:
             A :class:`TrajectoryPrediction` with one trajectory per selected
             agent row, in the shared frame.
         """
-        scene_tokens, agent_emb, scene_token_valid = self._encode_scene(scene)
+        scene_tokens, agent_emb, scene_token_valid = self._encode_scene_eval(scene)
         anchor = agent_emb[agent_rows]
-        local = self.diffusion.sample(
+        eval_diffusion = nnx.view(
+            self.diffusion,
+            deterministic=True,
+            use_running_average=True,
+            raise_if_not_found=False,
+        )
+        local = eval_diffusion.sample(
             anchor,
             key=key,
             scene_tokens=scene_tokens,
             scene_token_valid=scene_token_valid,
+            agent_valid_mask=agent_valid_mask,
+            time_valid_mask=time_valid_mask,
             guidance=guidance,
         )
         world = from_agent_frame(local.trajectories, reference_pose)
@@ -335,7 +374,7 @@ class MapConditionedTrajectoryModel(nnx.Module):
             ``(num_agents, embed_dim)``, the fused scene tokens and their validity
             mask, ready to pass to :meth:`log_prob_given_conditioning`.
         """
-        scene_tokens, agent_emb, scene_token_valid = self._encode_scene(scene)
+        scene_tokens, agent_emb, scene_token_valid = self._encode_scene_eval(scene)
         anchor = agent_emb[agent_rows]
         if freeze_tokenizer:
             scene_tokens = jax.lax.stop_gradient(scene_tokens)
@@ -373,18 +412,23 @@ class MapConditionedTrajectoryModel(nnx.Module):
             Scalar log-probability proxy (non-positive).
         """
         local = to_agent_frame(trajectories, reference_pose)
+        eval_diffusion = nnx.view(
+            self.diffusion,
+            deterministic=True,
+            use_running_average=True,
+            raise_if_not_found=False,
+        )
 
         @jax.checkpoint
         def sample_loss(index: jax.Array, step_key: jax.Array) -> jax.Array:
             """Denoising loss at the ``index``-th stratified timestep."""
-            return self.diffusion.compute_loss_outputs(
+            return eval_diffusion.compute_loss_outputs(
                 local,
                 anchor,
                 key=step_key,
                 scene_tokens=scene_tokens,
                 scene_token_valid=scene_token_valid,
                 timestep_stratum=(index, num_samples),
-                deterministic=True,
             ).loss
 
         def body(index: jax.Array, carry: jax.Array) -> jax.Array:
@@ -396,44 +440,23 @@ class MapConditionedTrajectoryModel(nnx.Module):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class MapConditionedBuildSpec:
+class MapConditionedBuildSpec(FactorizedBackboneHyperparams):
     """Architecture dimensions and physics weights a training run varies.
 
-    The non-varied architecture *policy* — x̂₀ prediction, map cross-attention,
-    unit-variance state normalization, and a kinematic+collision-only physics
-    penalty — is fixed by :func:`build_map_conditioned_model`; this spec carries
-    only the dimensions and weights a run configures. :meth:`from_run_config`
-    re-types the stringified ``vars(args)`` a run records in ``run_config.json``.
-
     Attributes:
-        hidden_dim: Backbone hidden width; also the tokenizer ``embed_dim`` and
-            the diffusion ``context_dim``/``scene_token_dim`` (the coupling the
-            composed config enforces).
-        num_heads: Attention heads (tokenizer and diffusion).
-        num_blocks: Diffusion backbone blocks.
-        num_temporal_layers: Per-block temporal attention layers.
-        num_social_layers: Per-block social (cross-agent) attention layers.
         max_agents: Maximum agents per scene.
         future_steps: Predicted future horizon.
         diffusion_steps: Number of diffusion timesteps.
-        kinematic_weight: Bicycle-model kinematic penalty weight on x̂₀.
-        collision_weight: Inter-agent collision penalty weight on x̂₀.
-        gradient_checkpointing: Rematerialize backbone blocks to save memory.
-        history_steps: History length the tokenizer consumes; defaults to the
-            canonical WOD value (not a per-run argument).
+        kinematic_weight: Bicycle-model kinematic penalty weight on clean estimate.
+        collision_weight: Inter-agent collision penalty weight on clean estimate.
+        history_steps: History length the tokenizer consumes.
     """
 
-    hidden_dim: int
-    num_heads: int
-    num_blocks: int
-    num_temporal_layers: int
-    num_social_layers: int
-    max_agents: int
-    future_steps: int
-    diffusion_steps: int
-    kinematic_weight: float
-    collision_weight: float
-    gradient_checkpointing: bool = False
+    max_agents: int = 32
+    future_steps: int = 80
+    diffusion_steps: int = 1000
+    kinematic_weight: float = 0.0
+    collision_weight: float = 0.0
     history_steps: int = WOD_HISTORY_STEPS
 
     @classmethod
@@ -495,8 +518,10 @@ def build_map_conditioned_model(
         embed_dim=spec.hidden_dim,
         num_heads=spec.num_heads,
         history_steps=spec.history_steps,
-        lidar_modality=ModalityMode.OFF,
-        camera_modality=ModalityMode.OFF,
+        modalities=ModalitySelectionConfig(
+            lidar=ModalityMode.OFF,
+            camera=ModalityMode.OFF,
+        ),
     )
     diffusion_config = TrajectoryDiffusionConfig(
         hidden_dim=spec.hidden_dim,
@@ -506,30 +531,27 @@ def build_map_conditioned_model(
         num_social_layers=spec.num_social_layers,
         num_agents_max=spec.max_agents,
         future_steps=spec.future_steps,
-        num_timesteps=spec.diffusion_steps,
         context_dim=spec.hidden_dim,
         scene_token_dim=spec.hidden_dim,
         use_map_cross_attention=True,
         gradient_checkpointing=spec.gradient_checkpointing,
-        state_offsets=AGENT_LOCAL_STATE_OFFSETS,
-        state_scales=AGENT_LOCAL_STATE_SCALES,
-        # No x̂₀ clamp: targets are unit-variance-normalized (not bounded like
-        # image data), so any finite clamp would chop legitimate-manoeuvre tails.
         x0_clip_bound=None,
-        snr_gamma=5.0,
-        # Predict the clean trajectory (x̂₀) — the SOTA parameterization for
-        # trajectory diffusion (MotionDiffuser, VBD).
-        prediction_type=PredictionType.X0,
+        schedule=DiffusionScheduleConfig(
+            num_timesteps=spec.diffusion_steps,
+            snr_gamma=5.0,
+            prediction_type=PredictionType.X0,
+        ),
+        state_normalizer=StateNormalizationConfig(
+            offsets=AGENT_LOCAL_STATE_OFFSETS,
+            scales=AGENT_LOCAL_STATE_SCALES,
+        ),
     )
     physics_config = DiffAVPhysicsConfig(
         kinematic_weight=spec.kinematic_weight,
         collision_weight=spec.collision_weight,
-        # Off-road is an eval/guidance concern with its own representation;
-        # momentum is weighted out for iteration 1. The ᾱ_t anneal trusts the
-        # x̂₀ physics score by confidence, so a constant weight suffices.
         road_boundary_weight=0.0,
         momentum_variation_weight=0.0,
-        adaptive_weighting=False,
+        weight_schedule=PhysicsWeightSchedule(enabled=False),
     )
     config = MapConditionedTrajectoryConfig(
         tokenizer=tokenizer_config,

@@ -42,15 +42,15 @@ config = WODSourceConfig(
     future_steps=80,
 )
 
-# Create the source (loads TFRecords using CPU-only TensorFlow)
+# Create the source (reads TFRecord frames via Grain + NumPy wire decoding)
 source = WODSource(config)
 print(f"Loaded {len(source)} scenarios")
 ```
 
 `WODSource` supports two loading modes:
 
-- **Eager** (default): Loads all scenarios to memory at init. TensorFlow resources
-  are released after loading. Best for validation sets and development.
+- **Eager** (default): Loads all scenarios to memory at init. Temporary decode
+  buffers are released after loading. Best for validation sets and development.
 - **Streaming**: Lazily iterates TFRecords on-the-fly with fixed prefetch.
   Handles training splits too large for memory.
 
@@ -123,5 +123,5 @@ print(f"Submission agents: {len(submission['simulated_trajectories'])}")
 ## Next Steps
 
 - [Core Concepts](concepts.md) -- understand the type system and protocol architecture
-- [WOD Loading Example](../examples/core/wod-loading-quickref.md) -- detailed walkthrough
+- [WOD Data Loading](../examples/core/wod_loading.md) -- detailed walkthrough
 - [API Reference](../api/index.md) -- complete API documentation

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 import pytest
@@ -101,7 +103,7 @@ class TestNeRFRenderer:
         pose = CameraPose(position=jnp.zeros(3), rotation=jnp.eye(3))
         graphdef, state = nnx.split(renderer)
 
-        def loss_fn(s: nnx.State) -> jax.Array:
+        def loss_fn(s: nnx.State[Any, Any]) -> jax.Array:
             m = nnx.merge(graphdef, s)
             img = m.render_scene(scene_ctx, pose)
             return jnp.mean(img.pixels)
@@ -175,7 +177,7 @@ class TestRayGeometry:
         )
         renderer = NeRFRenderer(cfg, rngs=nnx.Rngs(params=jax.random.key(0)))
         pose = CameraPose(position=jnp.zeros(3), rotation=jnp.eye(3))
-        _, dirs = renderer._generate_rays(pose)
+        _, dirs = renderer._generate_rays(pose)  # pyright: ignore[reportPrivateUsage]
         dirs = dirs.reshape(3, width, 3)
         edge = dirs[1, -1]  # middle row, rightmost column
         axis = jnp.array([0.0, 0.0, -1.0])

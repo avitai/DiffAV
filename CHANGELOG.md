@@ -10,16 +10,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - The lock moves anyio from 4.12.1 to 4.14.2 for CVE-2026-63374 and CVE-2026-64847; nothing else moves. 4.14.2 is the first fixed release; 4.15.1 needs typing-extensions 4.16.0, which a single-package upgrade does not allow to move.
+- Upgrade locked `filelock` from `4.2.4` to `4.3.3` for the 30 PyPI advisories against `4.2.4` (`CVE-2026-144333` through `CVE-2026-144405`, fixed in `4.3.0`).
 
 ### Changed
 
-- The sibling packages are pinned exactly, at the versions the lock already resolved:
-  `datarax==0.1.17`, `avitai-artifex==0.1.15`, `opifex==0.2.10`, `calibrax==0.1.17` and
-  `substrax==0.1.25`. No installed version moves. An open floor let a new sibling release
-  into the next lock without its consumer being moved to it.
-- Requires `substrax>=0.1.11`, `datarax>=0.1.14`, `avitai-artifex>=0.1.12`, `opifex>=0.2.8`
-  and `calibrax>=0.1.9`, the latest releases. substrax 0.1.11 caps jax below 0.11.2, whose
-  renamed `HiPrimitive` breaks `import flax.nnx` on flax 0.12.9.
+- Upgrade Avitai sibling dependencies to closed minor ranges: `substrax>=0.1.45,<0.1.46`,
+  `calibrax>=0.1.30,<0.1.31`, `datarax>=0.1.18,<0.1.19`,
+  `avitai-artifex>=0.1.19,<0.1.20`, and `opifex>=0.2.21,<0.2.22`, with `flax>=0.12.12`,
+  `google-crc32c>=1.7`, `optax>=0.2.9`, `jax>=0.11.1,<0.11.2`, `deptry>=0.25.1` and
+  `utilifex>=0.1.1,<0.2.0` in `dev`, `tf-keras>=2.20.0` in `wod`, and
+  `substrax[notebooks,testing]>=0.1.45,<0.1.46` in `test`. Rename the `[gpu]` optional
+  extra to `[cuda12]` and replace deprecated `XLA_PYTHON_CLIENT_MEM_FRACTION` settings
+  with `XLA_CLIENT_MEM_FRACTION`.
+- Move `tensorflow>=2.20.0` out of core runtime dependencies into the optional
+  `diffav[wod]` extra (`diffav.adapters.wod.tf_converter`), decode WOD Motion TFRecords
+  natively in `WODSource` via `datarax.sources.iter_tfrecord_records` (Castagnoli CRC32C
+  verification and automatic GZIP handling) plus bounds-checked NumPy `Example` wire
+  parsing, and enforce both the `type = "layers"` contract covering every `diffav`
+  subpackage and explicit `forbidden` contracts preserving domain isolation
+  (`models -> data`, `alignment -> data`, `evaluation -> {data, models, occupancy, sensor}`).
+- Delegate Continuous Integration quality, test, coverage, documentation, build, and
+  scheduled dependency-audit lanes to `substrax` reusable `python-gates.yml`, pair and
+  execute tutorials via `substrax-notebooks` and `examples.yml`, add `codspeed.yml`, and
+  enforce strict Pyright and expanded Ruff rule sets.
+- Switch all Flax NNX modules and `artifex` encoder/backbone layers to stateless
+  `keep_rngs=False` mode management via `.train()`, `.eval()`, and `nnx.view`, threading
+  explicit call-time `rngs` and `key` arguments throughout sampling, tokenization,
+  training, and evaluation.
+- Decompose `TrajectoryDiffusionConfig`, `TokenizerConfig`, `TrainingConfig`, and
+  `DiffAVPhysicsConfig` into focused sub-configurations, and migrate floating-point
+  test assertions to problem-conditioned `substrax.testing.accuracy` bounds.
+- Replace `+ 1e-8` denominators and unguarded norms across physics, alignment, sensor,
+  data, and evaluation modules with `substrax.math` (`safe_norm`, `safe_hypot`,
+  `safe_divide`, `safe_atan2`) and `optax.tree.norm`, rewrite `BicycleModelConstraint`
+  and `AckermanSteeringConstraint` in division-free product form via `flat_bottom_excess`
+  with per-`AgentType` holonomic pedestrian exemptions, and wrap relative headings into
+  `[-pi, pi]` in `AgentNormalizationOperator`.
+- Replace `opifex` `ParamEMA` in `MapConditionedTrainer` with `flax.nnx.EMA` filtered
+  to `nnx.Param`, align `OccupancyFlowConfig.grid_size_m` default to `80.0` m with
+  rectangular `(height, width)` `grid_resolution` support, and orient
+  `FlowConsistencyLoss` spatial derivatives (`axis_signs=(-1.0, -1.0)`) to match
+  `SceneRasterizer`'s BEV coordinate chart.
 - Optimizers come from `substrax.optim`: opifex 0.2.7 removed its `OptimizerConfig` and
   `create_optimizer`. `create_optimizer(model, config)` returns the `nnx.Optimizer`
   directly, gradient clipping is `gradient_clip_norm`, and a learning-rate schedule is an
@@ -30,9 +61,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that carries none.
 - Checkpoints are written in substrax's format 3: the model and optimizer are separate
   items beside a record holding the epoch, the metrics with `loss`, diffav as the producer
-  and the architecture version. A root written by an earlier release still restores,
-  through `DIFFAV_FORMAT2`, and `substrax.checkpoint.upgrade_checkpoints(src, dst,
-  legacy_layout=DIFFAV_FORMAT2)` rewrites it in format 3. `CheckpointConfig.checkpoint_dir`
+  and the architecture version. Pre-format-3 checkpoints are refused with
+  `CheckpointCorruptError`. `CheckpointConfig.checkpoint_dir`
   is required: a shared default let two runs collide at the same steps.
 - `scripts/train_wod.py` refuses a `--checkpoint-dir` that already holds checkpoints,
   before reading any data: a run trains from step 0 and the store refuses a step that
@@ -44,25 +74,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `substrax.artifacts.resolve_output_dir("examples")`: with `AVITAI_OUTPUT_DIR` set the
   figures land in `examples` under it (`AVITAI_OUTPUT_DIR="$PWD/docs/assets/images"`
   regenerates the documentation figures in place), otherwise in a per-process temporary
-  directory. `DIFFAV_EXAMPLES_OUTPUT_DIR` is gone. The example tests run each example in
-  its own interpreter through `substrax.testing.run_example`, on the CPU backend, and skip
-  only on the WOD-not-configured message; a run over `DIFFAV_EXAMPLE_TIMEOUT_SECONDS`
-  fails, naming the budget. Requires `substrax>=0.1.7`, the locked release.
-
-### Added
-
-- The Modal launcher runs examples on a GPU (`--task examples`, an L4 by default) with
-  deterministic kernels and WOD from the data Volume, writing each script's log and
-  figures to the `diffav-example-outputs` volume and fetching them into `--out`;
-  `--task fetch` downloads a run whose client detached.
-- The Modal launcher runs the test-time guidance sweep (`--task guidance`) against the
-  staged checkpoint, as it already ran the DPO ablation; both benchmarks write their CSV
-  under the checkpoints Volume. The deploy guide stages only the training shards a run
-  reads: `train_wod.py` streams shards in name order and stops at `--max-scenarios`, so
-  the recorded `wod-physics-tier0` run needs the first 17 shards, not the full split.
-
-### Changed
-
+  directory. `DIFFAV_EXAMPLES_OUTPUT_DIR` is gone. Example synchronization, check, and
+  execution run through `[tool.substrax.examples]` and `substrax-notebooks`.
 - Requires `datarax>=0.1.10`, whose operators take the record's PRNG key as the fourth
   argument of `apply` and draw from it; `generate_random_params` is gone. The rain, fog and
   glare augmentations draw each record's intensity from that key in stochastic mode,
@@ -80,8 +93,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `wod-mini` fall back to an untrained model only when the directory is absent, as it is in
   CI; with the directory present they raise `CheckpointCorruptError`.
 
+### Removed
+
+- Remove unused direct runtime dependencies (`orbax-checkpoint`, `chex`, `grain`,
+  `jaxtyping`, `jaxlib`, `tensorflow-datasets`, `protobuf`, `scipy`, `psutil`),
+  PEP 735 `[dependency-groups]` in favor of `[project.optional-dependencies]`,
+  `OccupancyFlowConfig.attention_heads`
+  (dropped by `opifex 0.2.21`), duplicated environment and
+  notebook scripts (`scripts/setup_env.py`, `scripts/jupytext_converter.py`,
+  `scripts/validate_examples.py`), `substrax.testing.run_example` harness
+  (`tests/examples/test_examples.py`), `deterministic=` call-time keyword arguments, and
+  implicit zero-seed PRNG fallbacks.
+
+### Added
+
+- Add dataset-agnostic 3D `DrivingSceneBatch` PyTree intermediate representation
+  (`diffav.core.scene`: right-handed FLU ego/world, OpenCV RDF camera, scalar-first
+  `wxyz` unit quaternions, `AgentTrajectoryBatch`, `VectorMapBatch`,
+  `ControlActionBatch`, `TrafficSignalBatch`, `ScenarioClock`), guarded third-order
+  `cartesian_to_frenet` and `frenet_to_cartesian` conversions (`diffav.core.geometry`),
+  and `wod_dict_to_driving_scene_batch` (`diffav.adapters.wod`).
+- Add PyTree-registered `SceneMaskBundle` (`diffav.core.masks`) and vectorized parallel
+  masked Signal Temporal Logic quantitative robustness operators (`diffav.core.stl`:
+  `Predicate`, `Negation`, `And`, `Or`, `Implies`, `Always`, `Eventually`, `Until`,
+  `minish`, `maxish` with exact and `logsumexp`/`softmax` smooth semantics).
+- Add rounded-box Minkowski signed clearance (`compute_rounded_box_distances` with `0.7`
+  corner rounding), two-tier longitudinal `compute_time_to_collision`, dynamic
+  `TrafficSignalTrack` + `compute_red_light_violation` across all ten WOSAC 2025
+  metametric features (`active_weight_sum == 1.0`), and a hermetic subprocess oracle
+  protocol (`diffav.evaluation.wosac_oracle`).
+- Add `DiffusionELBOScorer` implementing `artifex` `LogProbScorer` (`.bind(model)`)
+  wired into `DPOAlignmentTrainer.artifex_trainer`, differentiable 8-class STL
+  traffic-rule specifications in `compute_scenario_reward`, and checkpoint-restored
+  StableHLO `.mlir` + `.jax_export` serialization in `scripts/export_stablehlo.py`.
+- The Modal launcher runs examples on a GPU (`--task examples`, an L4 by default) with
+  deterministic kernels and WOD from the data Volume, writing each script's log and
+  figures to the `diffav-example-outputs` volume and fetching them into `--out`;
+  `--task fetch` downloads a run whose client detached.
+- The Modal launcher runs the test-time guidance sweep (`--task guidance`) against the
+  staged checkpoint, as it already ran the DPO ablation; both benchmarks write their CSV
+  under the checkpoints Volume. The deploy guide stages only the training shards a run
+  reads: `train_wod.py` streams shards in name order and stops at `--max-scenarios`, so
+  the recorded `wod-physics-tier0` run needs the first 17 shards, not the full split.
+
 ### Fixed
 
+- Gate all-`False` `scene_token_valid` cross-attention outputs and gradients to exact
+  zero in `FactorizedSceneBackbone`, exclude invalid polyline slots from `MapEncoder`
+  EGNN adjacency graphs, mask padded tokens across all `SceneFusionOperator` fusion
+  strategies, mask padded agents in `DiffAVPhysicsLoss._compute_momentum_loss`, and
+  exclude invalid neighbour slots from `WosacMetametric` nearest-object distances and
+  scenario-level indication likelihoods.
+- Enforce strict preference dominance in `build_steering_pairs` (dropping tied feasible
+  pairs and returning `None` on all-tied pools), evaluate log-space Beer-Lambert
+  transmittance (`<= 1.0` at zero density) in `LiDARRayCaster` and `NeRFRenderer`, and
+  constrain `ScenarioMiner.adversarial_search` perturbations to physical `[x, y, vx, vy]`
+  state while regenerating reference predictions from the exact perturbed `SceneContext`.
 - A checkpoint is labelled with the updates it holds. `TrajectoryTrainer` saved under the
   index of the step it had just run, so the checkpoint at step 1000 held 1001 updates, and a
   resumed run restored step 1000, ran it again and saved step 1000 a second time, which

@@ -1,0 +1,23 @@
+name: CodSpeed
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmarks:
+    permissions:
+      contents: read
+      id-token: write
+    uses: avitai/substrax/.github/workflows/codspeed.yml@5032724ca223e7a5a35c6ac2a35c17f6871dbb47
+    with:
+      benchmarks: tests/benchmarks/
+      sync-args: --extra test --extra performance
+    secrets: inherit # pragma: allowlist secret

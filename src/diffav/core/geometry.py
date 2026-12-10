@@ -10,11 +10,11 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from substrax.math import safe_atan2, safe_divide, safe_hypot, safe_norm
 
 from diffav.core.constants import (
     CYCLIC_POLYLINE_TOLERANCE_M2,
@@ -167,8 +167,8 @@ def _signed_distance_chunk(
     # returned magnitude.
     segment_to_point = start_to_point - (start_to_end * jnp.clip(rel_t, 0.0, 1.0)[..., jnp.newaxis])
     stretch_vector = jnp.array([1.0, 1.0, z_stretch], dtype=xyzs.dtype)
-    distance_to_segment_3d = jnp.linalg.norm(segment_to_point * stretch_vector, axis=-1)
-    distance_to_segment_2d = jnp.linalg.norm(segment_to_point[..., :2], axis=-1)
+    distance_to_segment_3d = safe_norm(segment_to_point * stretch_vector, axis=-1)
+    distance_to_segment_2d = safe_norm(segment_to_point[..., :2], axis=-1)
 
     # Local convexity of consecutive segment pairs, with edge segments
     # wrapped so the first/last pair is well defined.
@@ -232,19 +232,11 @@ def _signed_distance_chunk(
     sign_to_segment = sign_to_segment.reshape(flat)
     is_segment_valid_flat = is_segment_valid.reshape(num_polylines * num_segments)
 
-    # cast: the jax 0.9 stubs annotate three-argument jnp.where with the
-    # one-argument tuple return included; the three-argument form is an Array.
-    distance_to_segment_3d = cast(
-        jax.Array,
-        jnp.where(
-            is_segment_valid_flat[jnp.newaxis], distance_to_segment_3d, EXTREMELY_LARGE_DISTANCE
-        ),
+    distance_to_segment_3d = jnp.where(
+        is_segment_valid_flat[jnp.newaxis], distance_to_segment_3d, EXTREMELY_LARGE_DISTANCE
     )
-    distance_to_segment_2d = cast(
-        jax.Array,
-        jnp.where(
-            is_segment_valid_flat[jnp.newaxis], distance_to_segment_2d, EXTREMELY_LARGE_DISTANCE
-        ),
+    distance_to_segment_2d = jnp.where(
+        is_segment_valid_flat[jnp.newaxis], distance_to_segment_2d, EXTREMELY_LARGE_DISTANCE
     )
 
     # Closest segment by (z-stretched) 3D distance; signed 2D result.
@@ -530,3 +522,184 @@ def mean_offroad_penalty(positions: jax.Array, road_edges: RoadEdges) -> jax.Arr
     """
     signed = signed_distances_to_road_edges(positions, road_edges)
     return jnp.mean(jnp.maximum(signed, 0.0) ** 2)
+
+
+_FRENET_DENOMINATOR_EPS: float = 1e-4
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FrenetReferencePoint:
+    """Matched reference-curve sample for third-order Frenet-Serret conversion.
+
+    Attributes:
+        s: Arc-length station along the reference curve, shape ``(...)``.
+        x: Reference planar x-coordinate in meters, shape ``(...)``.
+        y: Reference planar y-coordinate in meters, shape ``(...)``.
+        theta: Reference tangent heading in radians, shape ``(...)``.
+        kappa: Reference signed curvature ``d(theta)/ds`` in ``1/m``, shape ``(...)``.
+        dkappa: Reference curvature derivative ``d(kappa)/ds`` in ``1/m^2``, shape ``(...)``.
+    """
+
+    s: jax.Array
+    x: jax.Array
+    y: jax.Array
+    theta: jax.Array
+    kappa: jax.Array
+    dkappa: jax.Array
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FrenetState:
+    """Third-order longitudinal and lateral Frenet state (Werling et al., ICRA 2010).
+
+    Attributes:
+        s: Longitudinal state ``[s, s_dot, s_ddot]`` wrt time, shape ``(..., 3)``.
+        d: Lateral state ``[d, d', d'']`` wrt arc length ``s``, shape ``(..., 3)``.
+    """
+
+    s: jax.Array
+    d: jax.Array
+
+
+def _guarded_divide(
+    numerator: jax.Array,
+    denominator: jax.Array,
+    eps: float,
+) -> jax.Array:
+    """Unbiased quotient where ``|denominator| > eps``, zero with zero gradient otherwise."""
+    active_den = jnp.where(jnp.abs(denominator) > eps, denominator, 0.0)
+    return safe_divide(numerator, active_den)
+
+
+def cartesian_to_frenet(
+    reference: FrenetReferencePoint,
+    *,
+    x: jax.Array,
+    y: jax.Array,
+    v: jax.Array,
+    a: jax.Array,
+    theta: jax.Array,
+    kappa: jax.Array,
+    eps: float = _FRENET_DENOMINATOR_EPS,
+) -> FrenetState:
+    """Convert planar Cartesian state to third-order Frenet coordinates.
+
+    Implements the third-order Frenet-Serret equations of Werling et al.
+    (ICRA 2010), guarding both chart singularities — the center-of-curvature
+    focal boundary ``1 - r_kappa * d = 0`` and perpendicular heading
+    ``cos(theta - r_theta) = 0`` — via :func:`substrax.math.safe_divide` and
+    preserving the exact unit-normal derivative right at ``d = 0``.
+
+    Args:
+        reference: Closest point on the reference curve.
+        x: Cartesian x-position in meters, shape ``(...)``.
+        y: Cartesian y-position in meters, shape ``(...)``.
+        v: Scalar speed in ``m/s``, shape ``(...)``.
+        a: Tangential acceleration in ``m/s^2``, shape ``(...)``.
+        theta: Heading angle in radians, shape ``(...)``.
+        kappa: Path curvature in ``1/m``, shape ``(...)``.
+        eps: Positive chart-singularity guard threshold.
+
+    Returns:
+        :class:`FrenetState` with ``s`` ``[s, s_dot, s_ddot]`` and ``d`` ``[d, d', d'']``.
+    """
+    dx = x - reference.x
+    dy = y - reference.y
+    cos_theta_r = jnp.cos(reference.theta)
+    sin_theta_r = jnp.sin(reference.theta)
+
+    cross_rd_nd = cos_theta_r * dy - sin_theta_r * dx
+    sign = jnp.where(cross_rd_nd >= 0.0, 1.0, -1.0)
+    on_curve = (dx == 0.0) & (dy == 0.0)
+    d = jnp.where(on_curve, cross_rd_nd, sign * safe_hypot(dx, dy))
+
+    delta_theta = wrap_angle(theta - reference.theta)
+    cos_delta_theta = jnp.cos(delta_theta)
+    sin_delta_theta = jnp.sin(delta_theta)
+    tan_delta_theta = _guarded_divide(sin_delta_theta, cos_delta_theta, eps)
+
+    one_minus_kappa_r_d = 1.0 - reference.kappa * d
+    d_prime = one_minus_kappa_r_d * tan_delta_theta
+    kappa_r_d_prime = reference.dkappa * d + reference.kappa * d_prime
+
+    one_over_cos = _guarded_divide(one_minus_kappa_r_d, cos_delta_theta, eps)
+    delta_theta_prime = one_over_cos * kappa - reference.kappa
+    cos_sq = cos_delta_theta * cos_delta_theta
+    d_pprime = -kappa_r_d_prime * tan_delta_theta + _guarded_divide(
+        one_minus_kappa_r_d * delta_theta_prime,
+        cos_sq,
+        eps * eps,
+    )
+
+    s_dot = _guarded_divide(v * cos_delta_theta, one_minus_kappa_r_d, eps)
+    s_ddot = _guarded_divide(
+        a * cos_delta_theta - (s_dot * s_dot) * (d_prime * delta_theta_prime - kappa_r_d_prime),
+        one_minus_kappa_r_d,
+        eps,
+    )
+
+    s_cond = jnp.stack([jnp.broadcast_to(reference.s, d.shape), s_dot, s_ddot], axis=-1)
+    d_cond = jnp.stack([d, d_prime, d_pprime], axis=-1)
+    return FrenetState(s=s_cond, d=d_cond)
+
+
+def frenet_to_cartesian(
+    reference: FrenetReferencePoint,
+    state: FrenetState,
+    *,
+    eps: float = _FRENET_DENOMINATOR_EPS,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Invert :func:`cartesian_to_frenet`, recovering Cartesian ``(x, y, theta, kappa, v, a)``.
+
+    Args:
+        reference: Reference-curve sample at station ``s = state.s[..., 0]``.
+        state: Third-order :class:`FrenetState` ``(s, d)``.
+        eps: Positive chart-singularity guard threshold.
+
+    Returns:
+        Six-tuple ``(x, y, theta, kappa, v, a)``, each matching the leading shape of ``state``.
+    """
+    s_dot = state.s[..., 1]
+    s_ddot = state.s[..., 2]
+    d = state.d[..., 0]
+    d_prime = state.d[..., 1]
+    d_pprime = state.d[..., 2]
+
+    cos_theta_r = jnp.cos(reference.theta)
+    sin_theta_r = jnp.sin(reference.theta)
+    x = reference.x - sin_theta_r * d
+    y = reference.y + cos_theta_r * d
+
+    one_minus_kappa_r_d = 1.0 - reference.kappa * d
+    tan_delta_theta = _guarded_divide(d_prime, one_minus_kappa_r_d, eps)
+    guarded_den = jnp.where(jnp.abs(one_minus_kappa_r_d) > eps, one_minus_kappa_r_d, 0.0)
+    delta_theta = safe_atan2(d_prime, guarded_den)
+    cos_delta_theta = jnp.cos(delta_theta)
+    theta = wrap_angle(delta_theta + reference.theta)
+
+    kappa_r_d_prime = reference.dkappa * d + reference.kappa * d_prime
+    inner_kappa = (
+        _guarded_divide(
+            (d_pprime + kappa_r_d_prime * tan_delta_theta) * (cos_delta_theta * cos_delta_theta),
+            one_minus_kappa_r_d,
+            eps,
+        )
+        + reference.kappa
+    )
+    kappa = _guarded_divide(inner_kappa * cos_delta_theta, one_minus_kappa_r_d, eps)
+
+    d_dot = d_prime * s_dot
+    v = safe_hypot(one_minus_kappa_r_d * s_dot, d_dot)
+
+    delta_theta_prime = (
+        _guarded_divide(one_minus_kappa_r_d * kappa, cos_delta_theta, eps) - reference.kappa
+    )
+    a = _guarded_divide(
+        s_ddot * one_minus_kappa_r_d
+        + (s_dot * s_dot) * (d_prime * delta_theta_prime - kappa_r_d_prime),
+        cos_delta_theta,
+        eps,
+    )
+    return x, y, theta, kappa, v, a

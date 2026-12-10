@@ -39,13 +39,14 @@ class MetricsDashboard:
     Produces per-agent-type breakdown tables (CSV and HTML) under
     ``output_dir/motion/``, and an optional physics violation summary under
     ``output_dir/violations/``.
-
-    Args:
-        output_dir: Root directory where generated files are saved.
     """
 
     def __init__(self, output_dir: Path | str) -> None:
-        """Initialise MetricsDashboard."""
+        """Initialise MetricsDashboard.
+
+        Args:
+            output_dir: Root directory where generated files are saved.
+        """
         self._output_dir = Path(output_dir)
 
     def generate(self, report: MetricsReport) -> Path:

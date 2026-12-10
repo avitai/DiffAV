@@ -1,28 +1,20 @@
-"""Root conftest: TF CPU isolation and shared fixtures.
+"""Root conftest: substrax test plugin and shared JAX fixtures.
 
-JAX selects the best available backend automatically: GPU when the ``gpu``
+JAX selects the best available backend automatically: GPU when the ``cuda12``
 extra is installed (``./setup.sh`` handles this on CUDA hosts) and CPU
-otherwise. ``[tool.pytest-env]`` in pyproject.toml only supplies defaults;
+otherwise. ``[tool.pytest_env]`` in pyproject.toml only supplies defaults;
 ``source ./activate.sh`` layers the generated ``.diffav.env`` plus any
 user-owned ``.env``/``.env.data`` overrides on top.
 """
 
 from __future__ import annotations
 
-import os
-
-
-# Force TF to CPU-only BEFORE any TF import to prevent GPU memory conflicts with JAX.
-os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
-
 import jax
 import jax.numpy as jnp
 import pytest
 
 
-# ---------------------------------------------------------------------------
-# JAX device detection
-# ---------------------------------------------------------------------------
+pytest_plugins = ("substrax.testing.pytest_plugin",)
 
 
 @pytest.fixture(scope="session")
@@ -40,39 +32,10 @@ def has_gpu() -> bool:
         return False
 
 
-# ---------------------------------------------------------------------------
-# Deterministic RNG
-# ---------------------------------------------------------------------------
-
-
 @pytest.fixture()
 def rng_key() -> jax.Array:
     """Provide a deterministic JAX PRNG key for reproducible tests."""
     return jax.random.key(42)
-
-
-# ---------------------------------------------------------------------------
-# TF GPU isolation
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture(scope="session", autouse=True)
-def _isolate_tf_to_cpu() -> None:
-    """Ensure TensorFlow only uses CPU devices.
-
-    WOD proto parsing requires TF but must not compete with JAX for GPU memory.
-    """
-    try:
-        import tensorflow as tf
-
-        tf.config.set_visible_devices([], "GPU")
-    except (ImportError, RuntimeError):
-        pass
-
-
-# ---------------------------------------------------------------------------
-# Sample domain fixtures (used across test modules)
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture()
@@ -90,4 +53,4 @@ def sample_velocity() -> float:
 @pytest.fixture()
 def sample_heading() -> float:
     """Sample heading angle (radians)."""
-    return 1.57  # ~90 degrees
+    return 1.57

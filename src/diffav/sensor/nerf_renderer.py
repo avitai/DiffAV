@@ -15,6 +15,7 @@ import jax.numpy as jnp
 from flax import nnx
 from opifex.neural.base import StandardMLP
 from opifex.neural.operators.common.embeddings import SinusoidalEmbedding
+from substrax.math import safe_divide, safe_norm
 
 from diffav.core.config import validate_positive
 from diffav.core.constants import NERF_CAMERA_HORIZONTAL_FOV_RAD
@@ -114,10 +115,6 @@ class NeRFRenderer(nnx.Module):
     - ``field_mlp``: maps ``[encoded_pos | scene_latent]`` to 4 outputs —
       ``[density, r, g, b]``.  Final activations (softplus / sigmoid) are
       applied in ``render_scene``.
-
-    Args:
-        config: Renderer configuration.
-        rngs: NNX random number generators.
     """
 
     def __init__(self, config: NeRFRendererConfig, *, rngs: nnx.Rngs) -> None:
@@ -176,7 +173,7 @@ class NeRFRenderer(nnx.Module):
         ).reshape(-1, 3)
 
         dirs_world = dirs_cam @ camera_pose.rotation.T
-        dirs_world = dirs_world / (jnp.linalg.norm(dirs_world, axis=-1, keepdims=True) + 1e-8)
+        dirs_world = safe_divide(dirs_world, safe_norm(dirs_world, axis=-1, keepdims=True))
 
         origins = jnp.broadcast_to(camera_pose.position, (h * w, 3))
         return origins, dirs_world
@@ -228,15 +225,20 @@ class NeRFRenderer(nnx.Module):
         density = density_flat.reshape(n_rays, cfg.num_samples)
         rgb = rgb_flat.reshape(n_rays, cfg.num_samples, 3)
 
-        deltas = jnp.concatenate([jnp.diff(t_vals), jnp.array([1e10])], axis=0)
-        alpha = 1.0 - jnp.exp(-density * deltas[None, :])
-        transmittance = jnp.cumprod(
-            jnp.concatenate([jnp.ones((n_rays, 1)), 1.0 - alpha[:, :-1] + 1e-10], axis=1),
+        deltas = jnp.concatenate([jnp.diff(t_vals), jnp.array([1e10], dtype=t_vals.dtype)], axis=0)
+        optical_depth_step = density * deltas[None, :]
+        alpha = -jnp.expm1(-optical_depth_step)
+        exclusive_depth = jnp.concatenate(
+            [
+                jnp.zeros((n_rays, 1), dtype=optical_depth_step.dtype),
+                jnp.cumsum(optical_depth_step[:, :-1], axis=1),
+            ],
             axis=1,
         )
+        transmittance = jnp.exp(-exclusive_depth)
         weights = alpha * transmittance
 
-        pixels_flat = jnp.sum(weights[:, :, None] * rgb, axis=1)
+        pixels_flat = jnp.clip(jnp.sum(weights[:, :, None] * rgb, axis=1), 0.0, 1.0)
         depth_flat = jnp.sum(weights * t_vals[None, :], axis=1)
 
         return RenderedImage(

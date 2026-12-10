@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 from collections.abc import Generator
 from pathlib import Path
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -37,12 +38,12 @@ def _make_model(seed: int) -> _SimpleModel:
     return _SimpleModel(rngs=nnx.Rngs(params=jax.random.key(seed)))
 
 
-def _make_optimizer(model: _SimpleModel) -> nnx.Optimizer:
+def _make_optimizer(model: _SimpleModel) -> nnx.Optimizer[Any]:
     """Create an SGD-with-momentum optimizer (stateful) for the model."""
     return nnx.Optimizer(model, optax.sgd(1e-2, momentum=0.9), wrt=nnx.Param)
 
 
-def _train_one_step(model: _SimpleModel, optimizer: nnx.Optimizer) -> None:
+def _train_one_step(model: _SimpleModel, optimizer: nnx.Optimizer[Any]) -> None:
     """Apply one gradient step so both weights and optimizer state are nonzero."""
 
     def loss_fn(m: _SimpleModel) -> jax.Array:

@@ -1,122 +1,119 @@
 [build-system]
 build-backend = "hatchling.build"
-requires = ["hatchling>=1.18"]
+requires = ["hatchling>=1.27"]
 
-[dependency-groups]
+[project]
+authors = [{ name = "Mahdi Shafiei" }]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: MacOS :: MacOS X",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Scientific/Engineering :: Mathematics",
+  "Typing :: Typed"
+]
+dependencies = [
+  "avitai-artifex>=0.1.19,<0.1.20",
+  "calibrax>=0.1.30,<0.1.31",
+  "datarax>=0.1.18,<0.1.19",
+  "flax>=0.12.12",
+  "google-crc32c>=1.7",
+  "jax>=0.11.1,<0.11.2",
+  "numpy>=2.1,<2.4.0",
+  "opifex>=0.2.21,<0.2.22",
+  "optax>=0.2.9",
+  "substrax>=0.1.45,<0.1.46"
+]
+description = "Physics-informed, RL-aligned autonomous driving computation and evaluation engine in JAX and Flax NNX"
+dynamic = ["version"]
+keywords = ["autonomous-driving", "diffusion", "evaluation", "jax", "reinforcement-learning"]
+license = { file = "LICENSE" }
+name = "diffav"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+
+[project.optional-dependencies]
+cuda12 = [
+  "jax[cuda12]>=0.11.1,<0.11.2; sys_platform == 'linux'"
+]
 dev = [
-  "bandit[toml]>=1.8.6",
-  "matplotlib>=3.8",
-  "build>=1.0.3",
+  "bandit[toml]>=1.9.4",
+  "build>=1.2",
+  "codespell>=2.4",
+  "deptry>=0.25.1",
+  "detect-secrets>=1.5.0",
   "import-linter>=2.3",
   "interrogate>=1.7.0",
   "ipykernel>=6.29.5",
-  "pre-commit>=4.0.0",
-  "pydocstyle>=6.3.0",
+  "matplotlib>=3.8",
+  "pre-commit>=4.2",
+  "pydoclint>=0.6",
   "pylint>=3.3.0",
-  "pyright>=1.1.336",
+  "pyright>=1.1.400",
   "python-dotenv>=1",
   "radon>=6.0.1",
-  "ruff>=0.1.5",
-  "detect-secrets>=1.5.0",
-  {include-group = "docs"},
-  {include-group = "test"}
+  "ruff>=0.15.0",
+  "toml-sort>=0.25.0",
+  "twine>=6.0",
+  "utilifex>=0.1.1,<0.2.0",
+  "validate-pyproject>=0.24.1",
+  "vulture>=2.14",
+  "xenon>=0.9"
 ]
 docs = [
   "griffe>=1.7.3",
   "hippogriffe>=0.2",
   "jupytext>=1.16.0",
-  "mkdocs>=1.6.1",
   "mkdocs-include-exclude-files>=0.1",
   "mkdocs-ipynb>=0.1",
   "mkdocs-jupyter>=0.24",
   "mkdocs-material>=9.6.7",
-  "mkdocstrings>=0.28.3",
+  "mkdocs>=1.6.1,<2.0",
   "mkdocstrings-python>=1.1.2",
+  "mkdocstrings>=0.28.3",
   "pymdown-extensions>=10.14.3"
+]
+metal = [
+  "jax-metal>=0.1.0; sys_platform == 'darwin'"
+]
+performance = [
+  "pytest-codspeed>=3.0"
 ]
 test = [
   "beartype>=0.14.1",
   "coverage>=7",
-  "pytest>=8.3.5",
   "pytest-asyncio>=0.23",
   "pytest-benchmark>=4",
   "pytest-cov>=6.1.1",
   "pytest-env>=1.0.1",
   "pytest-json-report>=1.5.0",
   "pytest-randomly>=3.16.0",
-  "pytest-timeout>=2.1",
-  # The workflow contracts read the CI workflows and the fixture action.
+  "pytest-split>=0.10",
+  "pytest-timeout>=2.3",
+  "pytest-xdist>=3.6",
+  "pytest>=8.3.5",
   "pyyaml>=6",
-  "pytest-xdist>=3.6"
+  "substrax[notebooks,testing]>=0.1.45,<0.1.46"
 ]
-
-[project]
-authors = [{name = "Mahdi Shafiei"}]
-classifiers = [
-  "Development Status :: 3 - Alpha",
-  "Intended Audience :: Developers",
-  "Intended Audience :: Science/Research",
-  "License :: OSI Approved :: MIT License",
-  "Operating System :: POSIX :: Linux",
-  "Operating System :: MacOS",
-  "Operating System :: MacOS :: MacOS X",
-  "Programming Language :: Python :: 3 :: Only",
-  "Programming Language :: Python :: 3.12",
-  "Programming Language :: Python :: 3.13",
-  "Topic :: Scientific/Engineering :: Artificial Intelligence",
-  "Topic :: Scientific/Engineering :: Mathematics"
-]
-dependencies = [
-  # Core JAX ecosystem.
-  # Upper bound rationale: the lockfile and every CI run exercise jax 0.9.1, and
-  # The siblings floor at jax 0.11.1; 0.12+ is excluded until a suite run exercises it.
-  "jax>=0.11.1,<0.12",
-  "jaxlib>=0.11.1,<0.12",
-  "flax>=0.12.9",
-  "jaxtyping>=0.2.20",
-  "optax>=0.2.0",
-  "orbax-checkpoint>=0.11.33",
-  "chex>=0.1.7",
-  # Sister repos, from PyPI. The artifex distribution is published as avitai-artifex;
-  # imports stay `artifex`.
-  "datarax==0.1.17",
-  "avitai-artifex==0.1.15",
-  "opifex==0.2.10",
-  "calibrax==0.1.17",
-  # 0.1.6 adds substrax.runtime, substrax.artifacts and substrax.testing.
-  "substrax==0.1.25",
-  # WOD dependencies (TF used CPU-only for proto parsing)
+wod = [
   "tensorflow>=2.20.0",
-  "tensorflow-datasets>=4.9.2",
-  "protobuf>=5.28.0",
-  # Utilities
-  "numpy>=2.1,<2.4.0",
-  "scipy>=1.10",
-  "psutil>=5.9.0"
-]
-description = "Physics-informed, RL-aligned evaluation engine for autonomous driving: trajectory-diffusion world models on the Waymo Open Dataset, DPO and reward-guided adversarial steering, physics feasibility, occupancy flow, WOSAC-style realism metrics and sensor simulation"
-dynamic = ["version"]
-keywords = ["autonomous-driving", "evaluation", "jax", "diffusion", "reinforcement-learning"]
-license = {file = "LICENSE"}
-name = "diffav"
-readme = "README.md"
-requires-python = ">=3.12,<3.14"
-
-[project.optional-dependencies]
-gpu = [
-  # GPU support via JAX's pip-managed CUDA runtime (no system CUDA toolkit required).
-  "jax[cuda12]>=0.11.1,<0.12; sys_platform == 'linux'",
-  "jaxlib>=0.11.1,<0.12; sys_platform == 'linux'"
-]
-metal = [
-  "jax-metal>=0.1.0; sys_platform == 'darwin'"
+  "tf-keras>=2.20.0"
 ]
 
 [project.urls]
+Issues = "https://github.com/avitai/DiffAV/issues"
+Repository = "https://github.com/avitai/DiffAV"
 Source = "https://github.com/avitai/DiffAV"
 
 [tool.bandit]
-exclude_dirs = ["tests", "scripts", "examples", "docs"]
+exclude_dirs = ["benchmarks", "docs", "examples", "scripts", "tests"]
 skips = ["B101", "B110"]
 
 [tool.coverage.html]
@@ -126,24 +123,24 @@ skip_empty = false
 
 [tool.coverage.paths]
 source = [
-  "src",
-  "*/diffav/src"
+  "*/diffav/src/diffav",
+  "src/diffav"
 ]
 
 [tool.coverage.report]
 exclude_lines = [
-  "pragma: no cover",
+  "@(abc\\.)?abstractmethod",
+  "class .*\\bProtocol\\):",
   "def __repr__",
-  "if self.debug:",
-  "if settings.DEBUG",
-  "raise AssertionError",
-  "raise NotImplementedError",
   "if 0:",
   "if __name__ == .__main__.:",
-  "class .*\\bProtocol\\):",
-  "@(abc\\.)?abstractmethod",
+  "if self.debug:",
+  "if settings.DEBUG",
   "pass",
-  "raise ImportError"
+  "pragma: no cover",
+  "raise AssertionError",
+  "raise ImportError",
+  "raise NotImplementedError"
 ]
 fail_under = 80
 precision = 2
@@ -152,22 +149,56 @@ skip_covered = false
 
 [tool.coverage.run]
 branch = true
-omit = ["*/tests/*", "*/conftest.py", "*/__pycache__/*", "*/scripts/*"]
+omit = ["*/__pycache__/*", "*/conftest.py", "*/scripts/*", "*/tests/*"]
 parallel = true
+patch = ["subprocess"]
 relative_files = true
-source = ["src"]
+sigterm = true
+source = ["src/diffav"]
 
 [tool.coverage.xml]
 output = "coverage.xml"
 
+[tool.deptry]
+extend_exclude = [
+  "benchmarks",
+  "conftest.py",
+  "deploy",
+  "docs",
+  "examples",
+  "scripts",
+  "tests"
+]
+known_first_party = ["diffav"]
+optional_dependencies_dev_groups = [
+  "dev",
+  "docs",
+  "performance",
+  "test"
+]
+
+[tool.deptry.package_module_name_map]
+avitai-artifex = "artifex"
+jax-metal = "jax_metal"
+pyyaml = "yaml"
+
+[tool.deptry.per_rule_ignores]
+DEP002 = [
+  "google-crc32c",
+  "jax-metal",
+  "tf-keras"
+]
+
 [tool.hatch.build.targets.sdist]
-include = ["src/diffav", "README.md", "LICENSE", "pyproject.toml"]
+include = [
+  "/LICENSE",
+  "/README.md",
+  "/pyproject.toml",
+  "/src/diffav"
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/diffav"]
-
-[tool.hatch.metadata]
-allow-direct-references = true
 
 [tool.hatch.version]
 path = "src/diffav/__init__.py"
@@ -176,61 +207,27 @@ path = "src/diffav/__init__.py"
 root_package = "diffav"
 
 [[tool.importlinter.contracts]]
-forbidden_modules = [
-  "diffav.data",
-  "diffav.models",
-  "diffav.physics",
-  "diffav.alignment",
-  "diffav.evaluation",
-  "diffav.occupancy",
-  "diffav.sensor",
-  "diffav.api"
+containers = ["diffav"]
+layers = [
+  "api",
+  "adapters",
+  "alignment | evaluation",
+  "models",
+  "data | occupancy | physics | sensor",
+  "core"
 ]
-name = "Core is dependency-free within diffav"
-source_modules = ["diffav.core"]
-type = "forbidden"
+name = "diffav is layered from applications down to the core"
+type = "layers"
 
 [[tool.importlinter.contracts]]
-forbidden_modules = [
-  "diffav.models",
-  "diffav.alignment",
-  "diffav.evaluation",
-  "diffav.api"
-]
-name = "Data layer must not depend on model/alignment/evaluation/api layers"
-source_modules = ["diffav.data"]
-type = "forbidden"
-
-[[tool.importlinter.contracts]]
-forbidden_modules = [
-  "diffav.data",
-  "diffav.models",
-  "diffav.alignment",
-  "diffav.evaluation",
-  "diffav.api"
-]
-name = "Physics layer must not depend on data/model/alignment/evaluation/api layers"
-source_modules = ["diffav.physics"]
-type = "forbidden"
-
-[[tool.importlinter.contracts]]
-forbidden_modules = [
-  "diffav.data",
-  "diffav.alignment",
-  "diffav.evaluation",
-  "diffav.api"
-]
-name = "Models layer must not depend on data/alignment/evaluation/api layers"
+forbidden_modules = ["diffav.data"]
+name = "Models layer does not depend on data"
 source_modules = ["diffav.models"]
 type = "forbidden"
 
 [[tool.importlinter.contracts]]
-forbidden_modules = [
-  "diffav.data",
-  "diffav.evaluation",
-  "diffav.api"
-]
-name = "Alignment layer must not depend on data/evaluation/api layers"
+forbidden_modules = ["diffav.data"]
+name = "Alignment layer does not depend on data"
 source_modules = ["diffav.alignment"]
 type = "forbidden"
 
@@ -238,118 +235,89 @@ type = "forbidden"
 forbidden_modules = [
   "diffav.data",
   "diffav.models",
-  "diffav.alignment",
   "diffav.occupancy",
-  "diffav.sensor",
-  "diffav.api"
+  "diffav.sensor"
 ]
 name = "Evaluation layer depends only on core and physics"
 source_modules = ["diffav.evaluation"]
 type = "forbidden"
 
-[[tool.importlinter.contracts]]
-forbidden_modules = [
-  "diffav.data",
-  "diffav.models",
-  "diffav.physics",
-  "diffav.alignment",
-  "diffav.evaluation",
-  "diffav.sensor",
-  "diffav.api"
-]
-name = "Occupancy layer depends only on core"
-source_modules = ["diffav.occupancy"]
-type = "forbidden"
-
-[[tool.importlinter.contracts]]
-forbidden_modules = [
-  "diffav.data",
-  "diffav.models",
-  "diffav.physics",
-  "diffav.alignment",
-  "diffav.evaluation",
-  "diffav.occupancy",
-  "diffav.api"
-]
-name = "Sensor layer depends only on core"
-source_modules = ["diffav.sensor"]
-type = "forbidden"
-
 [tool.interrogate]
-exclude = ["tests", "examples", "scripts", ".venv", "site"]
+exclude = [".venv", "benchmarks", "deploy", "examples", "scripts", "site", "tests"]
 fail-under = 95
 ignore-init-method = true
 ignore-init-module = true
 
-[tool.pydocstyle]
-add-ignore = ["D100", "D101", "D102", "D103", "D104", "D105", "D107", "D202", "D212", "D415"]
-convention = "google"
-match = ".*\\.py$"
-match-dir = "^(?!tests|examples).*"
+[tool.pydoclint]
+allow-init-docstring = true
+arg-type-hints-in-docstring = false
+check-return-types = false
+check-yield-types = false
+skip-checking-raises = true
+style = "google"
 
-[tool.pylint."messages_control"]
+[tool.pylint.design]
 max-args = 10
-max-attributes = 12
+max-attributes = 10
+max-parents = 7
+max-public-methods = 20
+
+[tool.pylint.similarities]
+min-similarity-lines = 8
 
 [tool.pyright]
-exclude = ["examples", "scripts", "**/__pycache__", "**/.venv"]
-include = ["src", "tests"]
+exclude = ["**/.venv", "**/__pycache__", "deploy", "examples"]
+include = ["benchmarks", "scripts", "src", "tests"]
 pythonVersion = "3.12"
-reportAbstractUsage = false
-reportFunctionMemberAccess = false
-reportOptionalCall = false
-reportOptionalIterable = false
-reportOptionalMemberAccess = false
-reportOptionalOperand = false
-reportOptionalSubscript = false
-# Relaxations are limited to JAX/NNX optional/member-access diagnostics.
-typeCheckingMode = "basic"
+reportMissingTypeStubs = false
+reportUnknownArgumentType = false
+reportUnknownLambdaType = false
+reportUnknownMemberType = false
+reportUnknownVariableType = false
+typeCheckingMode = "strict"
 venv = ".venv"
 venvPath = "."
 
 [tool.pytest.ini_options]
-addopts = "--strict-markers --strict-config --tb=short --color=yes --durations=10 --timeout=300"
+addopts = "--strict-markers --strict-config --tb=short --color=yes --durations=10 --timeout=300 --ignore=tests/examples -m 'not slow' --cov=diffav --cov-branch --cov-report=term-missing --cov-fail-under=80"
 cache_dir = ".pytest_cache"
 console_output_style = "progress"
 filterwarnings = [
-  "ignore::DeprecationWarning:pkg_resources.*",
-  "ignore::DeprecationWarning:jax.*",
-  "ignore:jax.interpreters.xla.pytype_aval_mappings is deprecated:DeprecationWarning",
-  "ignore::UserWarning:jax._src.xla_bridge",
-  "ignore:.*cuSPARSE.*",
-  "ignore:.*CUDA-enabled jaxlib.*",
-  "ignore:Sharding info not provided when restoring.*:UserWarning",
   "ignore:'.type' is deprecated:DeprecationWarning",
-  "ignore::ResourceWarning"
+  "ignore:.*CUDA-enabled jaxlib.*",
+  "ignore:.*cuSPARSE.*",
+  "ignore::DeprecationWarning:jax.*",
+  "ignore::DeprecationWarning:pkg_resources.*",
+  "ignore::ResourceWarning",
+  "ignore::UserWarning:jax._src.xla_bridge",
+  "ignore:Sharding info not provided when restoring.*:UserWarning",
+  "ignore:jax.interpreters.xla.pytype_aval_mappings is deprecated:DeprecationWarning"
 ]
-log_cli = true
-log_cli_level = "INFO"
+log_cli = false
 markers = [
-  "slow: marks tests as slow (deselect with '-m \"not slow\"')",
+  "benchmark: marks tests as performance benchmarks",
   "integration: marks tests as integration tests",
-  "benchmark: marks tests as performance benchmarks"
+  "slow: marks tests as slow (deselect with '-m \"not slow\"')"
 ]
-minversion = "6.0"
+minversion = "8.0"
 python_classes = "Test*"
 python_files = "test_*.py"
 python_functions = "test_*"
+pythonpath = ["src"]
 testpaths = ["tests"]
+xfail_strict = true
 
 [tool.pytest_env]
-# D: prefix = default only (never overrides values already set in the shell).
-# JAX_PLATFORMS is intentionally unset so JAX picks GPU when available and CPU otherwise.
-JAX_ENABLE_X64 = {skip_if_set = true, value = "0"}
-JAX_SKIP_CUDA_CONSTRAINTS_CHECK = {skip_if_set = true, value = "1"}
-TF_CPP_MIN_LOG_LEVEL = {skip_if_set = true, value = "1"}
-TF_FORCE_GPU_ALLOW_GROWTH = {skip_if_set = true, value = "true"}
-XLA_PYTHON_CLIENT_MEM_FRACTION = {skip_if_set = true, value = "0.75"}
-XLA_PYTHON_CLIENT_PREALLOCATE = {skip_if_set = true, value = "false"}
+JAX_ENABLE_X64 = { skip_if_set = true, value = "0" }
+JAX_SKIP_CUDA_CONSTRAINTS_CHECK = { skip_if_set = true, value = "1" }
+TF_CPP_MIN_LOG_LEVEL = { skip_if_set = true, value = "1" }
+TF_FORCE_GPU_ALLOW_GROWTH = { skip_if_set = true, value = "true" }
+XLA_CLIENT_MEM_FRACTION = { skip_if_set = true, value = "0.75" }
+XLA_PYTHON_CLIENT_PREALLOCATE = { skip_if_set = true, value = "false" }
 
 [tool.ruff]
-exclude = ["uv.lock"]
-extend-include = ["*.ipynb"]
+exclude = ["examples/**/*.ipynb", "uv.lock"]
 line-length = 100
-src = []
 target-version = "py312"
 
 [tool.ruff.format]
@@ -359,32 +327,86 @@ quote-style = "double"
 skip-magic-trailing-comma = false
 
 [tool.ruff.lint]
-fixable = ["I001", "F401", "E", "W", "W291", "W292", "W293", "F841"]
 ignore = [
-  "E402",
-  "E721",
+  "ANN401",
+  "D100",
+  "D104",
+  "D105",
+  "D107",
+  "D203",
+  "D213",
   "E731",
-  "E741",
   "F722",
-  "W391",
-  "E203",
-  "UP006",
-  "UP007",
-  "UP015",
-  "UP024",
-  "RUF005"
+  "S101"
 ]
-select = ["E", "F", "I", "W", "UP"]
+select = [
+  "ANN",
+  "ARG",
+  "B",
+  "BLE",
+  "C90",
+  "D",
+  "E",
+  "F",
+  "I",
+  "PLC0415",
+  "PTH",
+  "RET",
+  "S",
+  "SIM",
+  "T201",
+  "TID251",
+  "UP"
+]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"calibrax.profiling.compare_calls".msg = "A test asserts counts, not timings; time it in a benchmark."
+"calibrax.profiling.time_calls".msg = "A test asserts counts, not timings; time it in a benchmark."
+"calibrax.profiling.timing.compare_calls".msg = "A test asserts counts, not timings; time it in a benchmark."
+"calibrax.profiling.timing.time_calls".msg = "A test asserts counts, not timings; time it in a benchmark."
+"time.monotonic".msg = "Wait with substrax.testing.waiting.wait_until; bound a hang with pytest.mark.timeout."
+"time.monotonic_ns".msg = "Wait with substrax.testing.waiting.wait_until; bound a hang with pytest.mark.timeout."
+"time.perf_counter".msg = "A test asserts counts (substrax.testing), not elapsed time."
+"time.perf_counter_ns".msg = "A test asserts counts (substrax.testing), not elapsed time."
+"time.process_time".msg = "A test asserts counts (substrax.testing), not elapsed time."
+"time.process_time_ns".msg = "A test asserts counts (substrax.testing), not elapsed time."
+"time.time".msg = "A test asserts counts (substrax.testing), not elapsed time."
+"time.time_ns".msg = "A test asserts counts (substrax.testing), not elapsed time."
+"timeit".msg = "A test asserts counts (substrax.testing), not elapsed time."
 
 [tool.ruff.lint.isort]
 combine-as-imports = true
-extra-standard-library = []
 known-first-party = ["diffav"]
 lines-after-imports = 2
 order-by-type = false
 
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.per-file-ignores]
+"!tests/**" = ["TID251"]
+"benchmarks/**" = ["ANN", "D", "PLC0415", "S", "T201"]
+"deploy/**" = ["ANN", "D", "PLC0415", "S", "T201"]
+"examples/**/*.py" = ["ANN", "D", "E402", "PLC0415", "S", "T201"]
+"scripts/**" = ["ANN", "D", "PLC0415", "S", "T201"]
+"tests/**" = ["ANN", "ARG", "B017", "D", "PLC0415", "S", "T201"]
+
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 
+[tool.substrax.examples]
+budget_seconds = 120
+source_url = "https://github.com/avitai/DiffAV/blob/main"
+unavailable = ["WOD_MOTION_TFRECORD_PATH is not set"]
+
+[tool.tomlsort.overrides."tool.importlinter.contracts.layers"]
+inline_arrays = false
+
 [tool.uv]
+constraint-dependencies = [
+  "filelock>=4.3.3"
+]
 python-preference = "only-managed"
+
+[tool.uv.pip]
+find-links = ["https://storage.googleapis.com/jax-releases/jax_cuda_releases.html"]

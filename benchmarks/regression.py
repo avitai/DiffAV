@@ -30,18 +30,24 @@ import json
 import logging
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import jax
 import jax.numpy as jnp
 import optax
+from calibrax.analysis.regression import detect_regressions
+from calibrax.core.models import Metric, MetricDef, MetricDirection, Point, Run
 from calibrax.profiling import TimingCollector
 from flax import nnx
+from utilifex.files import replace_on_success
 
 from diffav.alignment.dpo_trainer import DPOAlignmentConfig, DPOAlignmentTrainer
 from diffav.models.trainer import TrainerConfig, TrajectoryTrainer
 from diffav.models.trajectory_diffusion import (
+    DiffusionScheduleConfig,
     TrajectoryDiffusionConfig,
     TrajectoryDiffusionModel,
 )
@@ -96,13 +102,13 @@ def _build_diffusion_config() -> TrajectoryDiffusionConfig:
         num_heads=_NUM_HEADS,
         future_steps=_FUTURE_STEPS,
         num_agents_max=_NUM_AGENTS + 1,
-        num_timesteps=_NUM_TIMESTEPS,
+        schedule=DiffusionScheduleConfig(num_timesteps=_NUM_TIMESTEPS),
         context_dim=_CONTEXT_DIM,
         state_dim=_STATE_DIM,
     )
 
 
-def _measure_mean_ms(step_fn, key: jax.Array) -> float:
+def _measure_mean_ms(step_fn: Callable[[jax.Array], Any], key: jax.Array) -> float:
     """Mean per-step latency in milliseconds via calibrax's TimingCollector.
 
     Runs ``step_fn`` on ``_WARMUP_STEPS + _MEASURE_STEPS`` derived keys;
@@ -135,17 +141,16 @@ def _bench_trajectory_trainer() -> BenchmarkResult:
     """
     config = _build_diffusion_config()
     model = TrajectoryDiffusionModel(config, rngs=nnx.Rngs(params=jax.random.key(0)))
-    trainer = TrajectoryTrainer(model, TrainerConfig(num_epochs=1, log_interval=50))
-    jitted = nnx.jit(trainer.compute_train_step)
-
     trajectories = jnp.ones((_NUM_AGENTS, _FUTURE_STEPS, _STATE_DIM))
     # The factorized backbone requires exactly one context row per agent.
     scene_ctx = jnp.ones((_NUM_AGENTS, _CONTEXT_DIM))
+    with TrajectoryTrainer(model, TrainerConfig(num_epochs=1, log_interval=50)) as trainer:
+        jitted = nnx.jit(trainer.compute_train_step)
 
-    def step(step_key: jax.Array):
-        return jitted(trainer.model, trainer.optimizer, trajectories, scene_ctx, step_key, 0)
+        def step(step_key: jax.Array) -> tuple[jax.Array, dict[str, jax.Array]]:
+            return jitted(trainer.model, trainer.optimizer, trajectories, scene_ctx, step_key, 0)
 
-    mean_ms = _measure_mean_ms(step, jax.random.key(1))
+        mean_ms = _measure_mean_ms(step, jax.random.key(1))
     logger.info("TrajectoryTrainer.compute_train_step: %.2f ms/step", mean_ms)
     return BenchmarkResult(
         name="trajectory_trainer_compute_step",
@@ -173,7 +178,7 @@ def _bench_dpo_trainer() -> BenchmarkResult:
         "scene_contexts": jnp.ones((_BATCH_SIZE, _NUM_AGENTS, _CONTEXT_DIM)),
     }
 
-    def step(step_key: jax.Array):
+    def step(step_key: jax.Array) -> tuple[jax.Array, dict[str, jax.Array]]:
         return jitted(trainer.model, trainer.optimizer, batch, step_key)
 
     mean_ms = _measure_mean_ms(step, jax.random.key(2))
@@ -201,12 +206,33 @@ def run_benchmarks() -> list[BenchmarkResult]:
     ]
 
 
+def _results_to_run(results: list[BenchmarkResult]) -> Run:
+    """Convert benchmark timing results into a calibrax ``Run``."""
+    return Run(
+        points=tuple(
+            Point(
+                name=r.name,
+                scenario="microbenchmark",
+                metrics={"mean_ms": Metric(value=r.mean_ms)},
+            )
+            for r in results
+        ),
+        metric_defs={
+            "mean_ms": MetricDef(
+                name="mean_ms",
+                unit="ms",
+                direction=MetricDirection.LOWER,
+            )
+        },
+    )
+
+
 def check_regression(
     current: list[BenchmarkResult],
     baseline: list[BenchmarkResult],
     threshold: float,
 ) -> bool:
-    """Compare current results against a baseline for regressions.
+    """Compare current results against a baseline via ``calibrax.analysis.regression``.
 
     Args:
         current: Results from the current run.
@@ -217,29 +243,31 @@ def check_regression(
         ``True`` if all benchmarks are within threshold; ``False`` if any
         regressed beyond it.
     """
+    regressions = detect_regressions(
+        _results_to_run(current),
+        _results_to_run(baseline),
+        threshold=threshold,
+    )
     baseline_map = {r.name: r.mean_ms for r in baseline}
-    all_pass = True
+    regressed_names = {reg.point_name for reg in regressions}
+
+    for reg in regressions:
+        logger.error(
+            "REGRESSION: %s — %.2f ms vs baseline %.2f ms (+%.1f%% > threshold %.0f%%)",
+            reg.point_name,
+            reg.current_value,
+            reg.baseline_value,
+            reg.delta_pct,
+            threshold * 100,
+        )
 
     for result in current:
         if result.name not in baseline_map:
             logger.warning("No baseline for %r — skipping regression check", result.name)
             continue
-
-        base_ms = baseline_map[result.name]
-        ratio = result.mean_ms / base_ms
-        change_pct = (ratio - 1.0) * 100.0
-
-        if ratio > 1.0 + threshold:
-            logger.error(
-                "REGRESSION: %s — %.2f ms vs baseline %.2f ms (+%.1f%% > threshold %.0f%%)",
-                result.name,
-                result.mean_ms,
-                base_ms,
-                change_pct,
-                threshold * 100,
-            )
-            all_pass = False
-        else:
+        if result.name not in regressed_names:
+            base_ms = baseline_map[result.name]
+            change_pct = ((result.mean_ms - base_ms) / base_ms) * 100.0
             logger.info(
                 "OK: %s — %.2f ms vs baseline %.2f ms (%+.1f%%)",
                 result.name,
@@ -248,7 +276,7 @@ def check_regression(
                 change_pct,
             )
 
-    return all_pass
+    return len(regressions) == 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -311,7 +339,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Baseline at {output_path} left unchanged.", file=sys.stderr)
             return 1
 
-    # Save current results as the new baseline (gate passed or not requested)
+    # Save current results atomically as the new baseline (gate passed or not requested)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     payload = [
         {
@@ -322,7 +350,8 @@ def main(argv: list[str] | None = None) -> int:
         }
         for r in results
     ]
-    output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    with replace_on_success(output_path) as handle:
+        json.dump(payload, handle, indent=2)
     logger.info("Results saved to %s", output_path)
 
     print(f"Benchmarks complete. Results: {output_path}")

@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import cast
 
 import jax
 import jax.numpy as jnp
+from substrax.math import safe_norm
 
 from diffav.core.constants import WOSAC_2025_KINEMATIC_ENVELOPE
 from diffav.core.geometry import RoadEdges, signed_distances_to_road_edges
@@ -47,7 +47,7 @@ def ade(pred: jax.Array, gt: jax.Array, valid: jax.Array) -> jax.Array:
     Returns:
         Scalar ADE value.
     """
-    dists = jnp.linalg.norm(pred - gt, axis=-1)  # (T,)
+    dists = safe_norm(pred - gt, axis=-1)  # (T,)
     return jnp.sum(dists * valid) / jnp.maximum(jnp.sum(valid), 1.0)
 
 
@@ -105,7 +105,7 @@ def fde(pred: jax.Array, gt: jax.Array, valid: jax.Array) -> jax.Array:
     num_steps = valid.shape[0]
     last_t = (num_steps - 1) - jnp.argmax(valid[::-1] > 0)
     has_valid = jnp.any(valid > 0).astype(jnp.float32)
-    return jnp.linalg.norm(pred[last_t] - gt[last_t]) * has_valid
+    return safe_norm(pred[last_t] - gt[last_t]) * has_valid
 
 
 def min_ade(pred_k: jax.Array, gt: jax.Array, valid: jax.Array) -> jax.Array:
@@ -156,7 +156,7 @@ def benchmark_min_ade(
     num_steps = gt.shape[0]
     stride = sample_interval if sample_interval <= num_steps else 1
     sub = jnp.arange(stride - 1, num_steps, stride)  # subsampled step indices
-    distances = jnp.linalg.norm(pred_k[:, sub, :] - gt[sub, :][None], axis=-1)  # (K, S)
+    distances = safe_norm(pred_k[:, sub, :] - gt[sub, :][None], axis=-1)  # (K, S)
     sub_valid = valid[sub].astype(jnp.float32)  # (S,)
     horizon_min_ades = []
     for step in measurement_steps:
@@ -269,13 +269,14 @@ class MotionMetrics:
     mAP use a single Euclidean final-displacement threshold
     (``miss_rate_threshold``) — a simplification of WOD's speed-scaled
     lateral/longitudinal criteria.
-
-    Args:
-        config: Metric configuration.
     """
 
     def __init__(self, config: MotionMetricsConfig) -> None:
-        """Initialise MotionMetrics."""
+        """Initialise MotionMetrics.
+
+        Args:
+            config: Metric configuration.
+        """
         self._config = config
 
     def compute(
@@ -439,13 +440,14 @@ class SimAgentMetrics:
     challenge kinematic envelope; each rollout is scored individually.
     These are envelope-feasibility rates — a proxy, not the WOSAC
     histogram log-likelihood metametric.
-
-    Args:
-        config: Metric configuration with bucket weights.
     """
 
     def __init__(self, config: SimAgentMetricsConfig) -> None:
-        """Initialise SimAgentMetrics."""
+        """Initialise SimAgentMetrics.
+
+        Args:
+            config: Metric configuration with bucket weights.
+        """
         self._config = config
 
     def compute(
@@ -501,12 +503,10 @@ class SimAgentMetrics:
             """Fraction of agent-steps closer than the collision threshold."""
             pos_i = rollout_xy[:, jnp.newaxis, :, :]  # (N, 1, T, 2)
             pos_j = rollout_xy[jnp.newaxis, :, :, :]  # (1, N, T, 2)
-            pairwise = jnp.linalg.norm(pos_i - pos_j, axis=-1)  # (N, N, T)
+            pairwise = safe_norm(pos_i - pos_j, axis=-1)  # (N, N, T)
             eye = jnp.eye(num_agents, dtype=bool)[:, :, jnp.newaxis]
             inf_fill = jnp.full_like(pairwise, jnp.inf)
-            # cast: the jax 0.9 stubs annotate three-argument jnp.where with
-            # the one-argument tuple return included.
-            pairwise_masked = cast(jax.Array, jnp.where(eye, inf_fill, pairwise))
+            pairwise_masked = jnp.where(eye, inf_fill, pairwise)
             nearest = jnp.min(pairwise_masked, axis=1)  # (N, T)
             collision = nearest < self._config.collision_threshold
             return jnp.mean(collision.astype(jnp.float32))

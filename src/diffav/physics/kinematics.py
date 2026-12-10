@@ -13,10 +13,14 @@ The module includes:
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import jax
 import jax.numpy as jnp
+from artifex.generative_models.extensions.base.constraints import flat_bottom_excess
+from substrax.math import safe_atan2, safe_norm
 
 from diffav.core.config import validate_positive
 from diffav.core.constants import (
@@ -24,6 +28,7 @@ from diffav.core.constants import (
     WOD_STEP_DURATION_SECONDS,
 )
 from diffav.core.geometry import wrap_angle
+from diffav.core.types import AgentType
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -82,24 +87,45 @@ class KinematicValidationResult:
     velocity_violation: jax.Array
 
 
+def _non_holonomic_mask(
+    num_agents: int,
+    agent_types: Sequence[AgentType] | jax.Array | None,
+    dtype: jnp.dtype[Any],
+) -> jax.Array:
+    """Return ``1.0`` for non-holonomic wheeled agents and ``0.0`` for holonomic pedestrians."""
+    if agent_types is None:
+        return jnp.ones((num_agents,), dtype=dtype)
+    if isinstance(agent_types, jax.Array):
+        return agent_types.astype(dtype)
+    if len(agent_types) != num_agents:
+        msg = f"agent_types length ({len(agent_types)}) must match num_agents ({num_agents})"
+        raise ValueError(msg)
+    return jnp.array(
+        [AgentType(kind) != AgentType.PEDESTRIAN for kind in agent_types],
+        dtype=dtype,
+    )
+
+
 def _compute_raw_residuals(
     trajectories: jax.Array,
     config: BicycleModelConfig,
+    agent_types: Sequence[AgentType] | jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Compute per-agent position and heading residuals.
 
     The position residual is the squared error between finite-difference
-    displacements and the bicycle-model prediction. The heading residual
-    is steering-derived: any heading change achievable within
-    ``max_steering_angle`` at the agent's speed is legitimate turning and
-    incurs zero residual; only the excess beyond the feasible rate
-    ``|v| / wheelbase * tan(max_steering_angle) * dt`` is penalized.
+    displacements and single-integrator / bicycle step displacement. The heading
+    residual is steering-derived in division-free product form: any heading
+    change achievable within ``max_steering_angle`` at the agent's speed incurs
+    zero residual; holonomic ``AgentType.PEDESTRIAN`` tracks are exempt from
+    bicycle steering-rate bounds.
 
     Args:
         trajectories: Agent trajectories with shape
             ``(num_agents, future_steps, 4)`` where the state vector
             is ``[x, y, heading, velocity]``.
         config: Bicycle model parameters.
+        agent_types: Optional per-agent participant classification.
 
     Returns:
         Tuple of ``(position_sq_error, heading_sq_error)`` each with
@@ -119,15 +145,18 @@ def _compute_raw_residuals(
     position_sq = (dx_actual - dx_model) ** 2 + (dy_actual - dy_model) ** 2
 
     dheading = jnp.diff(heading, axis=1)
-    dheading_wrapped = jnp.arctan2(jnp.sin(dheading), jnp.cos(dheading))
+    dheading_wrapped = safe_atan2(jnp.sin(dheading), jnp.cos(dheading))
+    speed_mag = safe_norm(velocity[:, :-1, None], axis=-1)
     max_feasible_dheading = (
-        jnp.abs(velocity[:, :-1])
-        * config.dt
-        / config.wheelbase
-        * math.tan(config.max_steering_angle)
+        speed_mag * config.dt / config.wheelbase * math.tan(config.max_steering_angle)
     )
-    heading_excess = jnp.maximum(0.0, jnp.abs(dheading_wrapped) - max_feasible_dheading)
-    heading_sq = heading_excess**2
+    heading_excess = flat_bottom_excess(
+        dheading_wrapped,
+        lower=-max_feasible_dheading,
+        upper=max_feasible_dheading,
+    )
+    non_holonomic = _non_holonomic_mask(trajectories.shape[0], agent_types, trajectories.dtype)
+    heading_sq = (heading_excess**2) * non_holonomic[:, None]
 
     return position_sq, heading_sq
 
@@ -152,11 +181,14 @@ class BicycleModelConstraint:
         self,
         trajectories: jax.Array,
         valid_mask: jax.Array | None = None,
+        *,
+        agent_types: Sequence[AgentType] | jax.Array | None = None,
     ) -> jax.Array:
         """Compute scalar kinematic residual for a batch of trajectories.
 
         Derives controls from finite differences between consecutive states
-        and measures deviation from the bicycle kinematic model.
+        and measures deviation from the bicycle kinematic model (exempting
+        holonomic pedestrians from bicycle steering-rate bounds).
 
         Args:
             trajectories: Agent trajectories with shape
@@ -168,23 +200,29 @@ class BicycleModelConstraint:
                 are valid, so padded agents and out-of-horizon steps
                 contribute nothing to the masked mean. ``None`` (default)
                 averages over every transition.
+            agent_types: Optional per-agent participant classification.
 
         Returns:
             Scalar residual (sum of position and heading residuals).
         """
-        position_sq, heading_sq = _compute_raw_residuals(trajectories, self.config)
+        position_sq, heading_sq = _compute_raw_residuals(
+            trajectories, self.config, agent_types=agent_types
+        )
         if valid_mask is None:
             return jnp.mean(position_sq) + jnp.mean(heading_sq)
-        # A transition is valid only when both endpoints are; the boolean AND
-        # requires a boolean mask, so accept the 0/1 float mask the data
-        # pipeline emits.
         valid = valid_mask.astype(bool)
-        transition_valid = (valid[:, :-1] & valid[:, 1:]).astype(position_sq.dtype)
+        transition_bool = valid[:, :-1] & valid[:, 1:]
+        transition_valid = transition_bool.astype(position_sq.dtype)
         denom = jnp.maximum(jnp.sum(transition_valid), 1.0)
-        weighted = jnp.sum(position_sq * transition_valid) + jnp.sum(heading_sq * transition_valid)
-        return weighted / denom
+        safe_pos = jnp.where(transition_bool, position_sq, 0.0)
+        safe_head = jnp.where(transition_bool, heading_sq, 0.0)
+        return (jnp.sum(safe_pos) + jnp.sum(safe_head)) / denom
 
-    def validate(self, trajectories: jax.Array) -> KinematicValidationResult:
+    def validate(
+        self,
+        trajectories: jax.Array,
+        agent_types: Sequence[AgentType] | jax.Array | None = None,
+    ) -> KinematicValidationResult:
         """Perform detailed kinematic validation on trajectories.
 
         Computes per-agent residuals and constraint violations for
@@ -198,6 +236,7 @@ class BicycleModelConstraint:
             trajectories: Agent trajectories with shape
                 ``(num_agents, future_steps, 4)`` where the state vector
                 is ``[x, y, heading, velocity]``.
+            agent_types: Optional per-agent participant classification.
 
         Returns:
             Detailed validation result with per-agent violations.
@@ -205,37 +244,44 @@ class BicycleModelConstraint:
         cfg = self.config
         dt = cfg.dt
 
-        position_sq, heading_sq = _compute_raw_residuals(trajectories, cfg)
+        position_sq, heading_sq = _compute_raw_residuals(trajectories, cfg, agent_types=agent_types)
         position_residual = jnp.mean(position_sq, axis=1)
         heading_residual = jnp.mean(heading_sq, axis=1)
 
         heading = trajectories[:, :, 2]
         velocity = trajectories[:, :, 3]
+        non_holonomic = _non_holonomic_mask(trajectories.shape[0], agent_types, trajectories.dtype)
 
         # --- Acceleration violation ---
         dvelocity = jnp.diff(velocity, axis=1)
         acceleration = dvelocity / dt
         acceleration_violation = jnp.mean(
-            jnp.maximum(0.0, jnp.abs(acceleration) - cfg.max_acceleration),
+            flat_bottom_excess(
+                acceleration, lower=-cfg.max_acceleration, upper=cfg.max_acceleration
+            ),
             axis=1,
         )
 
-        # --- Steering violation ---
-        dheading_wrapped = jnp.arctan2(
-            jnp.sin(jnp.diff(heading, axis=1)),
-            jnp.cos(jnp.diff(heading, axis=1)),
-        )
-        steering_angle = jnp.arctan(
-            dheading_wrapped * cfg.wheelbase / (velocity[:, :-1] * dt + 1e-8)
-        )
-        steering_violation = jnp.mean(
-            jnp.maximum(0.0, jnp.abs(steering_angle) - cfg.max_steering_angle),
-            axis=1,
+        # --- Steering violation (division-free via safe_atan2) ---
+        dheading = jnp.diff(heading, axis=1)
+        dheading_wrapped = safe_atan2(jnp.sin(dheading), jnp.cos(dheading))
+        speed_step = safe_norm(velocity[:, :-1, None], axis=-1) * dt
+        steering_angle = safe_atan2(cfg.wheelbase * dheading_wrapped, speed_step)
+        steering_violation = (
+            jnp.mean(
+                flat_bottom_excess(
+                    steering_angle,
+                    lower=-cfg.max_steering_angle,
+                    upper=cfg.max_steering_angle,
+                ),
+                axis=1,
+            )
+            * non_holonomic
         )
 
         # --- Velocity violation ---
         velocity_violation = jnp.mean(
-            jnp.maximum(0.0, velocity - cfg.max_velocity),
+            flat_bottom_excess(velocity, lower=-cfg.max_velocity, upper=cfg.max_velocity),
             axis=1,
         )
 
@@ -282,45 +328,48 @@ class AckermanSteeringConstraint:
         """
         return self.config.wheelbase / math.tan(self.config.max_steering_angle)
 
-    def compute_violation(self, trajectories: jax.Array) -> jax.Array:
-        """Compute Ackerman steering violation for trajectories.
+    def compute_violation(
+        self,
+        trajectories: jax.Array,
+        agent_types: Sequence[AgentType] | jax.Array | None = None,
+    ) -> jax.Array:
+        """Compute Ackerman steering violation in division-free arc-curvature form.
 
-        Estimates curvature from consecutive displacement vectors and
-        penalizes turning radii smaller than the Ackerman minimum.
+        For consecutive displacement segments ``dp1, dp2`` with turning angle
+        ``dtheta = atan2(dp1 x dp2, dp1 . dp2)`` and mean arc step ``s``,
+        Ackerman feasibility ``|kappa| <= tan(max_steering_angle) / wheelbase``
+        holds iff ``|wheelbase * dtheta| <= s * tan(max_steering_angle)``.
+        Evaluating this product form via :func:`safe_atan2`, :func:`safe_norm`,
+        and :func:`flat_bottom_excess` yields exact zero violation and finite
+        zero gradient at rest and on collinear segments without ``+ 1e-8``
+        denominators. Holonomic pedestrians are exempt.
 
         Args:
             trajectories: Agent trajectories with shape
                 ``(num_agents, future_steps, 4)`` where the state vector
                 is ``[x, y, heading, velocity]``.
+            agent_types: Optional per-agent participant classification.
 
         Returns:
-            Scalar violation (mean excess curvature penalty).
+            Scalar violation (mean excess arc-curvature penalty in metres).
         """
         positions = trajectories[:, :, :2]
-
-        # Displacement vectors between consecutive positions
         dp = jnp.diff(positions, axis=1)
-        dp1 = dp[:, :-1, :]  # (num_agents, steps-2, 2)
-        dp2 = dp[:, 1:, :]  # (num_agents, steps-2, 2)
+        dp1 = dp[:, :-1, :]
+        dp2 = dp[:, 1:, :]
 
-        # 2D cross product magnitude: |dp1 x dp2|
-        cross = jnp.abs(dp1[:, :, 0] * dp2[:, :, 1] - dp1[:, :, 1] * dp2[:, :, 0])
-
-        # |dp1|^3
-        dp1_norm = jnp.sqrt(dp1[:, :, 0] ** 2 + dp1[:, :, 1] ** 2)
-        dp1_norm_cubed = dp1_norm**3
-
-        # Curvature: kappa = |cross(dp1, dp2)| / |dp1|^3
-        kappa = cross / (dp1_norm_cubed + 1e-8)
-
-        # Turning radius from curvature
-        min_radius = 1.0 / (kappa + 1e-8)
-
-        # Violation: radius smaller than Ackerman minimum
-        min_turning_radius = self.compute_min_turning_radius()
-        violation = jnp.mean(jnp.maximum(0.0, min_turning_radius - min_radius))
-
-        return violation
+        cross = dp1[:, :, 0] * dp2[:, :, 1] - dp1[:, :, 1] * dp2[:, :, 0]
+        dot = dp1[:, :, 0] * dp2[:, :, 0] + dp1[:, :, 1] * dp2[:, :, 1]
+        dtheta = safe_atan2(cross, dot)
+        arc_step = 0.5 * (safe_norm(dp1, axis=-1) + safe_norm(dp2, axis=-1))
+        max_arc_turn = arc_step * math.tan(self.config.max_steering_angle)
+        excess = flat_bottom_excess(
+            self.config.wheelbase * dtheta,
+            lower=-max_arc_turn,
+            upper=max_arc_turn,
+        )
+        non_holonomic = _non_holonomic_mask(trajectories.shape[0], agent_types, trajectories.dtype)
+        return jnp.mean(excess * non_holonomic[:, None])
 
 
 # ---------------------------------------------------------------------------
@@ -393,7 +442,7 @@ def compute_kinematic_features(
         angular_acceleration)``, each of shape ``(..., num_steps)``.
     """
     dpos = central_diff(jnp.stack([x, y, z], axis=0), pad_value=jnp.nan)
-    linear_speed = jnp.linalg.norm(dpos, axis=0) / seconds_per_step
+    linear_speed = safe_norm(dpos, axis=0) / seconds_per_step
     linear_accel = central_diff(linear_speed, pad_value=jnp.nan) / seconds_per_step
 
     dh_step = wrap_angle(central_diff(heading, pad_value=jnp.nan) * 2.0) / 2.0

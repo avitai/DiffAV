@@ -1,10 +1,10 @@
 """Parse raw WOD scenario dicts into typed domain objects.
 
-Converts the flat dict format produced by tf.io.parse_example()
-(following Waymax's feature layout) into SceneContext, AgentState,
-and MapFeature instances. Real WOD records pad state arrays to a
-fixed object count; only objects valid at the current timestep are
-parsed, so padding rows never become agents.
+Converts the flat dict format produced by ``WODSource`` (following Waymax's
+feature layout, or equivalent dicts from ``tf.io.parse_example()``) into
+``SceneContext``, ``AgentState``, and ``MapFeature`` instances. Real WOD records
+pad state arrays to a fixed object count; only objects valid at the current
+timestep are parsed, so padding rows never become agents.
 """
 
 from __future__ import annotations

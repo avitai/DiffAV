@@ -311,6 +311,10 @@ class TestSdkBoundaryEnums:
             "forward",
             "lane_change",
             "unprotected_left_turn",
+            "right_turn",
+            "merging",
+            "roundabout",
+            "crosswalk_yield",
             "adversarial",
         ]
 

@@ -11,8 +11,8 @@ Built on the JAX ecosystem with [datarax](https://github.com/avitai/datarax),
 
 ## Key Features
 
-- **Waymo Open Dataset integration** -- ingest WOD TFRecords with CPU-only TensorFlow
-  parsing, avoiding GPU memory conflicts with JAX.
+- **Waymo Open Dataset integration** -- ingest WOD TFRecords natively via Grain
+  and NumPy into the dataset-agnostic 3D FLU `DrivingSceneBatch` representation.
 - **Immutable domain types** -- frozen dataclasses for `AgentState`, `SceneContext`,
   `MapFeature`, `TrajectoryPrediction`, and evaluation results.
 - **Protocol-based architecture** -- structural subtyping protocols decouple tokenization,
@@ -49,7 +49,7 @@ cd DiffAV
 
     Hands-on examples from WOD loading to evaluation.
 
-    [:octicons-arrow-right-24: Browse examples](examples/overview.md)
+    [:octicons-arrow-right-24: Browse examples](examples.md)
 
 -   :material-api: **API Reference**
 

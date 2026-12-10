@@ -21,18 +21,43 @@ REQUIRED = {
     "slots": True,
     "kw_only": True,
 }
+OPTIONAL_EXTRA_MODULES: frozenset[str] = frozenset(
+    {
+        "diffav.adapters.wod.tf_converter",
+    }
+)
+
+
+def _collect_module_dataclasses(module_name: str, *, optional: bool) -> list[type]:
+    """Import ``module_name`` and return all dataclasses defined directly in it."""
+    try:
+        module = importlib.import_module(module_name)
+    except ModuleNotFoundError:
+        if optional:
+            return []
+        raise
+    return [
+        obj
+        for _, obj in vars(module).items()
+        if inspect.isclass(obj) and obj.__module__ == module.__name__ and is_dataclass(obj)
+    ]
 
 
 def iter_dataclasses(package_name: str) -> list[type]:
-    """Discover dataclass types under a package."""
+    """Discover dataclass types under a package (core modules first, optional extras second)."""
     package = importlib.import_module(package_name)
-    classes: list[type] = []
+    all_names = [
+        module_info.name
+        for module_info in pkgutil.walk_packages(package.__path__, prefix=f"{package_name}.")
+    ]
+    core_names = [name for name in all_names if name not in OPTIONAL_EXTRA_MODULES]
+    optional_names = [name for name in all_names if name in OPTIONAL_EXTRA_MODULES]
 
-    for module_info in pkgutil.walk_packages(package.__path__, prefix=f"{package_name}."):
-        module = importlib.import_module(module_info.name)
-        for _, obj in vars(module).items():
-            if inspect.isclass(obj) and obj.__module__ == module.__name__ and is_dataclass(obj):
-                classes.append(obj)
+    classes: list[type] = []
+    for name in core_names:
+        classes.extend(_collect_module_dataclasses(name, optional=False))
+    for name in optional_names:
+        classes.extend(_collect_module_dataclasses(name, optional=True))
     return sorted(classes, key=lambda cls: f"{cls.__module__}.{cls.__name__}")
 
 

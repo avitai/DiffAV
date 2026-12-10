@@ -251,7 +251,7 @@ class TestPreferencePairBuilder:
         def rank(c: jax.Array, r: jax.Array) -> tuple[jax.Array, jax.Array]:
             return builder.rank_candidates(c, r)
 
-        sorted_c, sorted_r = rank(candidates, scores)
+        sorted_c, _ = rank(candidates, scores)
         assert sorted_c.shape == candidates.shape
 
     def test_build_pairs_best_vs_worst(self) -> None:

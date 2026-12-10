@@ -12,11 +12,15 @@ from artifex.generative_models.modalities.multi_modal.representations import (
     CrossModalAttention,
 )
 from datarax.core.cross_modal import CrossModalOperator, CrossModalOperatorConfig
+from datarax.core.element_batch import Element
 from flax import nnx
-from jaxtyping import PyTree
 
 from diffav.core.constants import SCENE_TOKEN_VALID
 from diffav.core.types import FusionStrategy
+from diffav.data.encoders._dropout import (
+    enable_dropout_stream_if_needed,
+    resolve_dropout_key,
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -43,10 +47,10 @@ class SceneFusionConfig(CrossModalOperatorConfig):
 
     def __post_init__(self) -> None:
         """Validate fusion strategy and the validity-field alignment."""
-        # Explicit super(): @dataclass(slots=True) rebuilds the class, breaking
-        # the zero-arg form's __class__ cell.
-        super(SceneFusionConfig, self).__post_init__()
         FusionStrategy(self.fusion_strategy)
+        if self.fusion_strategy in (FusionStrategy.CROSS_ATTENTION, FusionStrategy.EARLY):
+            enable_dropout_stream_if_needed(self, self.dropout_rate)
+        super(SceneFusionConfig, self).__post_init__()
         if self.validity_fields is not None and len(self.validity_fields) != len(self.input_fields):
             msg = (
                 f"validity_fields ({len(self.validity_fields)}) must be parallel to "
@@ -60,28 +64,24 @@ class SceneFusionOperator(CrossModalOperator):
 
     Supports three fusion strategies:
     - cross_attention: Each modality token attends to all others via
-      CrossModalAttention. Most expressive (Wayformer, DriveTransformer).
+      CrossModalAttention.
     - early: Concatenate all tokens, run joint self-attention via
-      TransformerEncoderBlock. Simple but effective (Wayformer ablation).
+      TransformerEncoderBlock.
     - additive: Mean-pool across all tokens, broadcast back.
-      Works well with strong features (MoST).
 
     Output: ``scene_embedding`` of shape ``[total_tokens, embed_dim]``.
     """
-
-    config: SceneFusionConfig
 
     def __init__(
         self,
         config: SceneFusionConfig,
         *,
-        rngs: nnx.Rngs | None = None,
+        rngs: nnx.Rngs,
         name: str | None = None,
     ) -> None:
         """Initialize fusion operator."""
         super().__init__(config, rngs=rngs, name=name)
-        if rngs is None:
-            rngs = nnx.Rngs(0)
+        self._cfg = config
 
         dim = config.embed_dim
 
@@ -102,15 +102,10 @@ class SceneFusionOperator(CrossModalOperator):
                 rngs=rngs,
             )
 
-        # Shared projection for all strategies
         self.output_proj = nnx.Linear(dim, dim, rngs=rngs)
         self.output_norm = nnx.LayerNorm(dim, rngs=rngs)
-        # Dropout is disabled by default; nnx ``train()``/``eval()`` toggle this
-        # flag, so fusion-attention dropout activates only under ``train()`` and
-        # only when ``dropout_rate > 0`` (additive fusion has no dropout).
-        self.deterministic = True
 
-    def _gather_tokens(self, data: dict) -> jnp.ndarray:
+    def _gather_tokens(self, data: dict[str, Any]) -> jnp.ndarray:
         """Gather modality embeddings into a single token sequence.
 
         Args:
@@ -120,19 +115,17 @@ class SceneFusionOperator(CrossModalOperator):
             Concatenated tokens ``[total_tokens, embed_dim]``.
         """
         tokens = []
-        for field_name in self.config.input_fields:
+        for field_name in self._cfg.input_fields:
             emb = jnp.array(data[field_name])
             if emb.ndim == 1:
-                emb = emb[jnp.newaxis, :]  # [1, dim]
+                emb = emb[jnp.newaxis, :]
             tokens.append(emb)
         return jnp.concatenate(tokens, axis=0)
 
-    def _gather_token_validity(self, data: dict, validity_fields: list[str]) -> jnp.ndarray:
+    def _gather_token_validity(
+        self, data: dict[str, Any], validity_fields: list[str]
+    ) -> jnp.ndarray:
         """Concatenate per-modality token validity in ``input_fields`` order.
-
-        A modality whose validity field is absent from ``data`` is treated as
-        fully valid (one boolean per token it contributes), so modalities like
-        ego that never pad need not emit validity.
 
         Args:
             data: Dict with ``*_emb`` fields and optional ``*_token_valid``
@@ -144,7 +137,7 @@ class SceneFusionOperator(CrossModalOperator):
             Boolean validity ``[total_tokens]`` aligned with the fused tokens.
         """
         valids: list[jnp.ndarray] = []
-        for field_name, valid_field in zip(self.config.input_fields, validity_fields, strict=True):
+        for field_name, valid_field in zip(self._cfg.input_fields, validity_fields, strict=True):
             emb = jnp.asarray(data[field_name])
             num_tokens = 1 if emb.ndim == 1 else emb.shape[0]
             if valid_field in data:
@@ -153,54 +146,114 @@ class SceneFusionOperator(CrossModalOperator):
                 valids.append(jnp.ones((num_tokens,), dtype=bool))
         return jnp.concatenate(valids)
 
+    def _fuse_unmasked(
+        self,
+        all_tokens: jnp.ndarray,
+        call_rngs: nnx.Rngs | None,
+    ) -> jnp.ndarray:
+        """Fuse tokens when all modality positions are valid."""
+        strategy = self._cfg.fusion_strategy
+        if strategy == FusionStrategy.CROSS_ATTENTION:
+            q = all_tokens[jnp.newaxis, ...]
+            fused = self.cross_attn(q, q, q, rngs=call_rngs)
+            return fused[0] if fused.ndim == 3 else fused
+        if strategy == FusionStrategy.EARLY:
+            return self.self_attn(all_tokens[jnp.newaxis, ...], rngs=call_rngs)[0]
+        pooled = jnp.mean(all_tokens, axis=0, keepdims=True)
+        return jnp.broadcast_to(pooled, all_tokens.shape)
+
+    def _fuse_masked(
+        self,
+        all_tokens: jnp.ndarray,
+        token_valid: jnp.ndarray,
+        call_rngs: nnx.Rngs | None,
+    ) -> jnp.ndarray:
+        """Fuse tokens while excluding padded positions from keys and averages."""
+        safe_tokens = jnp.where(token_valid[:, jnp.newaxis], all_tokens, 0.0)
+        has_any = jnp.any(token_valid)
+        num_tokens = safe_tokens.shape[0]
+        attn_mask_3d = (
+            jnp.broadcast_to(token_valid[jnp.newaxis, jnp.newaxis, :], (1, num_tokens, num_tokens))
+            | jnp.eye(num_tokens, dtype=bool)[jnp.newaxis, :, :]
+        )
+        strategy = self._cfg.fusion_strategy
+        if strategy == FusionStrategy.CROSS_ATTENTION:
+            q = safe_tokens[jnp.newaxis, ...]
+            attended = self.cross_attn.attention(
+                q,
+                q,
+                q,
+                mask=attn_mask_3d[:, jnp.newaxis, :, :],
+                decode=False,
+                rngs=call_rngs,
+            )
+            if self.cross_attn.dropout is not None:
+                attended = self.cross_attn.dropout(attended, rngs=call_rngs)
+            return jnp.where(has_any, attended[0], 0.0)
+        if strategy == FusionStrategy.EARLY:
+            attended = self.self_attn(
+                safe_tokens[jnp.newaxis, ...],
+                mask=attn_mask_3d,
+                rngs=call_rngs,
+            )[0]
+            return jnp.where(has_any, attended, 0.0)
+        valid_f = token_valid.astype(safe_tokens.dtype)[:, jnp.newaxis]
+        denom = jnp.maximum(jnp.sum(valid_f), 1.0)
+        pooled = jnp.sum(safe_tokens * valid_f, axis=0, keepdims=True) / denom
+        return jnp.where(has_any, jnp.broadcast_to(pooled, safe_tokens.shape), 0.0)
+
+    def _fuse(self, element: Element, dropout_key: jax.Array | None) -> Element:
+        """Fuse modality embeddings with optional dropout."""
+        data = element.data
+        all_tokens = self._gather_tokens(data)
+        token_valid = (
+            self._gather_token_validity(data, self._cfg.validity_fields)
+            if self._cfg.validity_fields is not None
+            else None
+        )
+        call_rngs = nnx.Rngs(dropout=dropout_key) if dropout_key is not None else None
+
+        if token_valid is None:
+            fused = self._fuse_unmasked(all_tokens, call_rngs)
+            scene_emb = self.output_norm(self.output_proj(fused))
+        else:
+            fused = self._fuse_masked(all_tokens, token_valid, call_rngs)
+            scene_emb = jnp.where(
+                token_valid[:, jnp.newaxis],
+                self.output_norm(self.output_proj(fused)),
+                0.0,
+            )
+
+        result = self._store_outputs(dict(data), [scene_emb])
+        if token_valid is not None:
+            result[SCENE_TOKEN_VALID] = token_valid
+        return element.replace(data=result)
+
     def apply(
         self,
-        data: PyTree,
-        state: PyTree,
-        metadata: dict[str, Any] | None,
+        element: Element,
         key: jax.Array | None = None,
         stats: dict[str, Any] | None = None,
-    ) -> tuple[PyTree, PyTree, dict[str, Any] | None]:
+    ) -> Element:
         """Fuse modality embeddings into unified scene embedding.
 
-        Reads input fields from data (e.g. agent_emb, map_emb, ego_emb),
-        applies fusion strategy, and produces ``scene_embedding``.
-
         Args:
-            data: Dict with modality embeddings.
-            state: Passed through.
-            metadata: Passed through.
-            key: Unused; the operator is deterministic.
+            element: Record carrying modality embeddings.
+            key: Optional PRNG key supplying call-time dropout in train mode.
             stats: Unused.
 
         Returns:
-            Data dict with ``scene_embedding`` added.
+            Updated element with ``scene_embedding`` (and ``scene_token_valid``).
         """
-        result = dict(data)
-        all_tokens = self._gather_tokens(data)  # [total, dim]
+        del stats
+        dropout_key = resolve_dropout_key(self, self._cfg.dropout_rate, key)
+        return self._fuse(element, dropout_key)
 
-        strategy = self.config.fusion_strategy
-
-        if strategy == FusionStrategy.CROSS_ATTENTION:
-            q = all_tokens[jnp.newaxis, ...]
-            fused = self.cross_attn(q, q, q, deterministic=self.deterministic)
-            if fused.ndim == 3:
-                fused = fused[0]
-        elif strategy == FusionStrategy.EARLY:
-            fused = self.self_attn(
-                all_tokens[jnp.newaxis, ...],
-                deterministic=self.deterministic,
-            )
-            fused = fused[0]
-        else:
-            # Additive: mean pool across token dimension, broadcast back
-            fused = jnp.mean(all_tokens, axis=0, keepdims=True)
-            fused = jnp.broadcast_to(fused, all_tokens.shape)
-
-        scene_emb = self.output_norm(self.output_proj(fused))
-        result = self._store_outputs(result, [scene_emb])
-        if self.config.validity_fields is not None:
-            result[SCENE_TOKEN_VALID] = self._gather_token_validity(
-                data, self.config.validity_fields
-            )
-        return result, state, metadata
+    def apply_deterministic(
+        self,
+        element: Element,
+        stats: dict[str, Any] | None = None,
+    ) -> Element:
+        """Fuse modality embeddings deterministically in eval mode."""
+        del stats
+        return self._fuse(element, dropout_key=None)

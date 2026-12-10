@@ -68,13 +68,13 @@ class TestStratifiedTimesteps:
         uniform_means = []
         for seed in range(num_trials):
             key = jax.random.key(seed)
-            strat = [
+            strata_draws = [
                 stratified_timestep(
                     jax.random.fold_in(key, index), index, num_samples, num_timesteps
                 )
                 for index in range(num_samples)
             ]
-            stratified_means.append(float(jnp.mean(jnp.stack(strat))))
+            stratified_means.append(float(jnp.mean(jnp.stack(strata_draws))))
             unif = jax.random.randint(key, (num_samples,), 0, num_timesteps)
             uniform_means.append(float(jnp.mean(unif)))
 

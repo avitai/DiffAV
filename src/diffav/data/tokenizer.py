@@ -11,9 +11,12 @@ sequential datarax DAG. Modalities are capability-negotiated: each one is
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
-from datarax.core.operator import OperatorModule
+import jax
+from datarax.core.element_batch import Element
+from datarax.core.operator import OperatorModule, statistics_for_child
 from datarax.operators.composite_operator import (
     CompositeOperatorConfig,
     CompositeOperatorModule,
@@ -65,10 +68,6 @@ def required_keys_for(
 ) -> frozenset[str]:
     """Return the raw scenario keys a modality's pipeline leg reads.
 
-    Covers both the preprocessing operators serving the modality and its
-    encoder, so negotiation reflects what the composed pipeline actually
-    touches.
-
     Args:
         modality: Modality to look up.
         feature_fields: Temporal fields stacked for agent/ego encoding.
@@ -90,6 +89,55 @@ def required_keys_for(
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class ModalitySelectionConfig:
+    """Per-modality capability-negotiation modes for scene tokenization.
+
+    Attributes:
+        agent: Negotiation mode for the agent encoder.
+        map: Negotiation mode for the map encoder.
+        ego: Negotiation mode for the ego encoder.
+        lidar: Negotiation mode for the LiDAR encoder.
+        camera: Negotiation mode for the camera encoder.
+    """
+
+    agent: ModalityMode = ModalityMode.AUTO
+    map: ModalityMode = ModalityMode.AUTO
+    ego: ModalityMode = ModalityMode.AUTO
+    lidar: ModalityMode = ModalityMode.AUTO
+    camera: ModalityMode = ModalityMode.AUTO
+
+    def __post_init__(self) -> None:
+        """Validate enum-typed fields."""
+        for mode in self.as_dict().values():
+            ModalityMode(mode)
+
+    def as_dict(self) -> dict[Modality, ModalityMode]:
+        """Return modes in canonical fusion token order."""
+        return {
+            Modality.AGENT: self.agent,
+            Modality.MAP: self.map,
+            Modality.EGO: self.ego,
+            Modality.LIDAR: self.lidar,
+            Modality.CAMERA: self.camera,
+        }
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ModalityBudgetConfig:
+    """Spatial and token capacity limits for map and LiDAR tokenization.
+
+    Attributes:
+        crop_radius: Map cropping radius in meters.
+        max_polylines: Fixed polyline count for MapEncoder.
+        num_lidar_points: LiDAR subsampling target count.
+    """
+
+    crop_radius: float = 150.0
+    max_polylines: int = 256
+    num_lidar_points: int = 1024
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class TokenizerConfig:
     """Configuration for the complete scene tokenization pipeline.
 
@@ -99,17 +147,10 @@ class TokenizerConfig:
         num_egnn_layers: EGNN layers in MapEncoder.
         fusion_strategy: Fusion method ("cross_attention", "early", "additive").
         history_steps: History timesteps for temporal stacking.
-        crop_radius: Map cropping radius in meters.
-        dropout_rate: Global encoder dropout rate (default 0.0). Active only in
-            training mode (``model.train()``); a rate of 0.0 builds no dropout.
-        num_lidar_points: LiDAR subsampling target count.
-        max_polylines: Fixed polyline count for MapEncoder.
+        dropout_rate: Global encoder dropout rate (default 0.0).
         feature_fields: Temporal fields to stack for agent encoding.
-        agent_modality: Negotiation mode for the agent encoder.
-        map_modality: Negotiation mode for the map encoder.
-        ego_modality: Negotiation mode for the ego encoder.
-        lidar_modality: Negotiation mode for the LiDAR encoder.
-        camera_modality: Negotiation mode for the camera encoder.
+        budgets: Spatial/token capacity limits for map and LiDAR legs.
+        modalities: Negotiation modes per modality.
     """
 
     embed_dim: int = 256
@@ -117,22 +158,14 @@ class TokenizerConfig:
     num_egnn_layers: int = 3
     fusion_strategy: FusionStrategy = FusionStrategy.CROSS_ATTENTION
     history_steps: int = WOD_HISTORY_STEPS
-    crop_radius: float = 150.0
     dropout_rate: float = 0.0
-    num_lidar_points: int = 1024
-    max_polylines: int = 256
     feature_fields: tuple[str, ...] = (STATE_X, STATE_Y)
-    agent_modality: ModalityMode = ModalityMode.AUTO
-    map_modality: ModalityMode = ModalityMode.AUTO
-    ego_modality: ModalityMode = ModalityMode.AUTO
-    lidar_modality: ModalityMode = ModalityMode.AUTO
-    camera_modality: ModalityMode = ModalityMode.AUTO
+    budgets: ModalityBudgetConfig = field(default_factory=ModalityBudgetConfig)
+    modalities: ModalitySelectionConfig = field(default_factory=ModalitySelectionConfig)
 
     def __post_init__(self) -> None:
         """Validate enum-typed fields."""
         FusionStrategy(self.fusion_strategy)
-        for mode in self.modality_modes().values():
-            ModalityMode(mode)
 
     def modality_modes(self) -> dict[Modality, ModalityMode]:
         """Map each modality to its configured negotiation mode.
@@ -140,13 +173,7 @@ class TokenizerConfig:
         Returns:
             Dict in fusion token order (agent, map, ego, lidar, camera).
         """
-        return {
-            Modality.AGENT: self.agent_modality,
-            Modality.MAP: self.map_modality,
-            Modality.EGO: self.ego_modality,
-            Modality.LIDAR: self.lidar_modality,
-            Modality.CAMERA: self.camera_modality,
-        }
+        return self.modalities.as_dict()
 
 
 def resolve_active_modalities(
@@ -155,15 +182,9 @@ def resolve_active_modalities(
 ) -> tuple[Modality, ...]:
     """Negotiate the active modality set against a source's element spec.
 
-    ``off`` modalities are always excluded. With a spec, ``auto`` enables a
-    modality only when every key it reads is present, while ``required``
-    raises when any is missing. Without a spec there is nothing to
-    negotiate against, so ``auto`` and ``required`` are both enabled.
-
     Args:
         config: Tokenizer configuration carrying per-modality modes.
-        element_spec: Per-key contract from the data source (only the keys
-            are consulted), e.g. ``WODSource.element_spec()``; None when
+        element_spec: Per-key contract from the data source; None when
             the source cannot provide one.
 
     Returns:
@@ -201,19 +222,7 @@ def _build_preprocessing_operators(
     active: tuple[Modality, ...],
     rngs: nnx.Rngs,
 ) -> list[OperatorModule]:
-    """Build the preprocessing operators the active modalities need.
-
-    Ego-frame normalization serves every state-derived modality, map
-    cropping only the map leg, and temporal stacking the agent/ego legs.
-
-    Args:
-        config: Pipeline configuration.
-        active: Negotiated modality set.
-        rngs: Flax NNX RNGs.
-
-    Returns:
-        Preprocessing operators in pipeline order.
-    """
+    """Build the preprocessing operators the active modalities need."""
     current_step = config.history_steps - 1
     operators: list[OperatorModule] = []
     if {Modality.AGENT, Modality.MAP, Modality.EGO} & set(active):
@@ -227,7 +236,7 @@ def _build_preprocessing_operators(
         operators.append(
             MapCroppingOperator(
                 MapCroppingConfig(
-                    crop_radius=config.crop_radius,
+                    crop_radius=config.budgets.crop_radius,
                     current_step_idx=current_step,
                 ),
                 rngs=rngs,
@@ -251,16 +260,7 @@ def _build_encoder(
     config: TokenizerConfig,
     rngs: nnx.Rngs,
 ) -> OperatorModule:
-    """Build the encoder operator for one active modality.
-
-    Args:
-        modality: Modality to build.
-        config: Pipeline configuration.
-        rngs: Flax NNX RNGs.
-
-    Returns:
-        The configured encoder operator.
-    """
+    """Build the encoder operator for one active modality."""
     mlp_hidden = config.history_steps * len(config.feature_fields)
     match modality:
         case Modality.AGENT:
@@ -278,7 +278,7 @@ def _build_encoder(
                 MapEncoderConfig(
                     embed_dim=config.embed_dim,
                     num_egnn_layers=config.num_egnn_layers,
-                    max_polylines=config.max_polylines,
+                    max_polylines=config.budgets.max_polylines,
                     dropout_rate=config.dropout_rate,
                 ),
                 rngs=rngs,
@@ -295,7 +295,7 @@ def _build_encoder(
             return LiDAREncoder(
                 LiDAREncoderConfig(
                     embed_dim=config.embed_dim,
-                    num_points=config.num_lidar_points,
+                    num_points=config.budgets.num_lidar_points,
                     dropout_rate=config.dropout_rate,
                 ),
                 rngs=rngs,
@@ -312,25 +312,9 @@ def _build_encoder(
 class SceneTokenizer(CompositeOperatorModule):
     """Differentiable scene tokenization pipeline via datarax DAG.
 
-    Composes preprocessing operators and the negotiated modality encoders
-    into a sequential pipeline using ``CompositeOperatorModule(SEQUENTIAL)``.
-    All operators use JAX operations for vmap/JIT compatibility inside the
-    datarax DAG.
-
-    Pipeline (modality legs appear only when active):
-        1. AgentNormalizationOperator — ego-centric coordinate normalization
-        2. MapCroppingOperator — radius-based roadgraph cropping (map)
-        3. TemporalStackingOperator — history stacking (agent/ego)
-        4. AgentEncoder — transformer-based agent state encoding
-        5. MapEncoder — VectorNet-style hierarchical map encoding
-        6. EgoEncoder — MLP-based ego state encoding
-        7. LiDAREncoder — transformer-based point cloud encoding
-        8. CameraEncoder — CNN-based multi-view image encoding
-        9. SceneFusionOperator — cross-modal fusion of the active set
-
-    Attributes:
-        active_modalities: Negotiated modality set in fusion token order.
-        tokenizer_config: The configuration the pipeline was built from.
+    Exposes ``active_modalities`` (negotiated modality set in fusion token
+    order) and ``tokenizer_config`` (the configuration the pipeline was built
+    from).
     """
 
     def __init__(
@@ -338,24 +322,18 @@ class SceneTokenizer(CompositeOperatorModule):
         config: TokenizerConfig,
         *,
         element_spec: Mapping[str, object] | None = None,
-        rngs: nnx.Rngs | None = None,
+        rngs: nnx.Rngs,
     ) -> None:
         """Initialize scene tokenizer with the negotiated sub-operators.
 
         Args:
             config: Pipeline configuration.
-            element_spec: Data source contract to negotiate modalities
-                against (e.g. ``WODSource.element_spec()``). None skips
-                negotiation, enabling every non-``off`` modality.
+            element_spec: Data source contract to negotiate modalities against.
             rngs: Flax NNX RNGs for parameter initialization.
 
         Raises:
-            ValueError: When negotiation fails (see
-                :func:`resolve_active_modalities`).
+            ValueError: When negotiation fails.
         """
-        if rngs is None:
-            rngs = nnx.Rngs(0)
-
         active = resolve_active_modalities(config, element_spec)
 
         operators: list[OperatorModule] = _build_preprocessing_operators(config, active, rngs)
@@ -377,8 +355,50 @@ class SceneTokenizer(CompositeOperatorModule):
 
         composite_config = CompositeOperatorConfig(
             strategy=CompositionStrategy.SEQUENTIAL,
-            operators=operators,
         )
-        super().__init__(composite_config, rngs=rngs)
+        super().__init__(composite_config, operators)
         self.tokenizer_config = config
         self.active_modalities = active
+
+    def apply_deterministic(
+        self,
+        element: Element,
+        stats: dict[str, Any] | None = None,
+    ) -> Element:
+        """Apply every sequential stage deterministically (dropout disabled)."""
+        current = element
+        for idx, operator in enumerate(self.operators):
+            child_stats = statistics_for_child(stats, idx)
+            if operator.stochastic:
+                current = operator.apply_deterministic(current, child_stats)
+            else:
+                current = operator.apply(current, None, child_stats)
+        return current
+
+    def apply(
+        self,
+        element: Element,
+        key: jax.Array | None = None,
+        stats: dict[str, Any] | None = None,
+    ) -> Element:
+        """Apply sequential scene tokenization with optional explicit call-time PRNG key.
+
+        When ``key`` is supplied, stochastic child encoders in train mode draw from
+        independent ``jax.random.fold_in(key, idx)`` keys without mutating state.
+        When ``key is None``, delegates to :meth:`CompositeOperatorModule.apply`
+        (using ``apply_deterministic`` in eval mode or record-identity keys in train mode).
+        """
+        if key is None:
+            if self.deterministic:
+                return self.apply_deterministic(element, stats)
+            return super().apply(element, None, stats)
+        current = element
+        for idx, operator in enumerate(self.operators):
+            child_stats = statistics_for_child(stats, idx)
+            if not operator.stochastic:
+                current = operator.apply(current, None, child_stats)
+            elif operator.deterministic:
+                current = operator.apply_deterministic(current, child_stats)
+            else:
+                current = operator.apply(current, jax.random.fold_in(key, idx), child_stats)
+        return current

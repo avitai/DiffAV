@@ -244,8 +244,8 @@ class TestTrajectoryTrainerDistributed:
             key=key,
             mesh=mesh,
         )
-        assert hasattr(metrics, "flops_per_step")
-        assert isinstance(metrics.flops_per_step, float)
+        assert hasattr(metrics.profile, "flops_per_step")
+        assert isinstance(metrics.profile.flops_per_step, float)
 
 
 # ---------------------------------------------------------------------------
@@ -339,3 +339,80 @@ class TestDistributedJitHoisting:
             trainer.train_step_distributed(batch, jax.random.key(i), mesh=mesh)
 
         assert trace_count["n"] == traces_after_warmup
+
+    def test_four_device_cpu_spmd_sharding_places_batch_and_replicates_state(self) -> None:
+        """Both TrajectoryTrainer and DPOAlignmentTrainer shard batches across a 4-device mesh."""
+        from pathlib import Path
+
+        from substrax.testing import run_python
+
+        program = """
+import jax
+import jax.numpy as jnp
+import optax
+from flax import nnx
+from jax.sharding import NamedSharding, PartitionSpec
+from substrax.mesh import DeviceMeshManager
+from diffav.alignment.dpo_trainer import DPOAlignmentConfig, DPOAlignmentTrainer
+from diffav.models.trainer import TrainerConfig, TrajectoryTrainer
+from diffav.models.trajectory_diffusion import (
+    DiffusionScheduleConfig,
+    TrajectoryDiffusionConfig,
+    TrajectoryDiffusionModel,
+)
+
+assert jax.device_count() == 4, f"expected 4 host devices, got {jax.device_count()}"
+mesh = DeviceMeshManager.create_device_mesh({"data": 4})
+
+cfg = TrajectoryDiffusionConfig(
+    hidden_dim=16,
+    num_heads=2,
+    num_blocks=1,
+    num_temporal_layers=1,
+    num_social_layers=1,
+    future_steps=4,
+    num_agents_max=2,
+    context_dim=8,
+    schedule=DiffusionScheduleConfig(num_timesteps=4),
+)
+model = TrajectoryDiffusionModel(cfg, rngs=nnx.Rngs(params=jax.random.key(0)))
+trainer = TrajectoryTrainer(model, TrainerConfig(num_epochs=1))
+batch_traj = jnp.ones((4, 2, 4, 4), dtype=jnp.float32)
+batch_ctx = jnp.ones((4, 2, 8), dtype=jnp.float32)
+metrics = trainer.train_step_distributed(batch_traj, batch_ctx, key=jax.random.key(1), mesh=mesh)
+assert jnp.isfinite(metrics.total_loss)
+for leaf in jax.tree.leaves(nnx.state(trainer.model, nnx.Param)):
+    assert isinstance(leaf.sharding, NamedSharding)
+    assert leaf.sharding.mesh == mesh
+    assert leaf.sharding.spec == PartitionSpec()
+
+dpo_model = TrajectoryDiffusionModel(cfg, rngs=nnx.Rngs(params=jax.random.key(2)))
+dpo_opt = nnx.Optimizer(dpo_model, optax.adam(1e-3), wrt=nnx.Param)
+dpo_trainer = DPOAlignmentTrainer(
+    dpo_model,
+    dpo_opt,
+    config=DPOAlignmentConfig(reference_free=True, num_log_prob_samples=2),
+)
+dpo_batch = {
+    "chosen": jnp.ones((4, 2, 4, 4), dtype=jnp.float32),
+    "rejected": jnp.zeros((4, 2, 4, 4), dtype=jnp.float32),
+    "scene_contexts": jnp.ones((4, 2, 8), dtype=jnp.float32),
+}
+dpo_metrics = dpo_trainer.train_step_distributed(dpo_batch, jax.random.key(3), mesh=mesh)
+assert jnp.isfinite(dpo_metrics.dpo_loss)
+for leaf in jax.tree.leaves(nnx.state(dpo_trainer.model, nnx.Param)):
+    assert isinstance(leaf.sharding, NamedSharding)
+    assert leaf.sharding.mesh == mesh
+"""
+        result = run_python(
+            program,
+            timeout=90.0,
+            env={
+                "JAX_PLATFORMS": "cpu",
+                "XLA_FLAGS": "--xla_force_host_platform_device_count=4",
+            },
+            cwd=Path(__file__).resolve().parents[2],
+        )
+        assert result.returncode == 0, (
+            f"4-device SPMD check failed:\n{result.stdout}\n{result.stderr}"
+        )

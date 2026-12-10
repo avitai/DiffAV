@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from flax import nnx
+from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 from diffav.alignment.weight_soup import make_weight_soup
 from diffav.models.trajectory_diffusion import (
@@ -47,7 +49,15 @@ class TestMakeWeightSoup:
         for s, b, t in zip(
             _param_leaves(soup), _param_leaves(base), _param_leaves(target), strict=True
         ):
-            assert jnp.allclose(s, 0.5 * b + 0.5 * t)
+            with jax.enable_x64(True):
+                b64 = jnp.asarray(np.asarray(b, dtype=np.float64))
+                t64 = jnp.asarray(np.asarray(t, dtype=np.float64))
+                ref = 0.5 * b64 + 0.5 * t64
+            if float(np.max(np.abs(np.asarray(ref)))) == 0.0:
+                np.testing.assert_array_equal(np.asarray(s), np.zeros_like(np.asarray(s)))
+            else:
+                cond = mixed_condition_number(lambda x, y: 0.5 * x + 0.5 * y, b, t)
+                assert_forward_error(s, ref, condition=cond, what="midpoint weight soup")
 
     def test_invalid_lambda_raises(self) -> None:
         base, target = _make_model(0), _make_model(1)
@@ -61,8 +71,12 @@ class TestMakeWeightSoup:
         base_before = [p.copy() for p in _param_leaves(base)]
         target_before = [p.copy() for p in _param_leaves(target)]
         make_weight_soup(base, target, 0.3)
-        assert all(jnp.array_equal(a, b) for a, b in zip(_param_leaves(base), base_before))
-        assert all(jnp.array_equal(a, b) for a, b in zip(_param_leaves(target), target_before))
+        assert all(
+            jnp.array_equal(a, b) for a, b in zip(_param_leaves(base), base_before, strict=True)
+        )
+        assert all(
+            jnp.array_equal(a, b) for a, b in zip(_param_leaves(target), target_before, strict=True)
+        )
 
     def test_soup_can_sample(self) -> None:
         base, target = _make_model(0), _make_model(1)

@@ -8,7 +8,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from datarax.core.element_batch import Batch, Element
+from datarax.core import batch_ops
+from datarax.core.element_batch import Element
 from flax import nnx
 
 from diffav.data.encoders import (
@@ -37,59 +38,88 @@ class TestAgentEncoder:
             "state/all/valid": np.ones((num_agents, history), dtype=np.int64),
         }
 
-    def test_output_shape(self, encoder, sample_data) -> None:
+    def test_output_shape(self, encoder: AgentEncoder, sample_data: dict[str, Any]) -> None:
         """Agent embeddings have correct shape [num_agents, embed_dim]."""
-        result, _, _ = encoder.apply(sample_data, {}, {})
+        result = encoder.apply(Element(data=sample_data)).data
         assert "agent_emb" in result
         assert result["agent_emb"].shape == (8, 64)
 
-    def test_gradient_flows(self, encoder, sample_data) -> None:
+    def test_gradient_flows(self, encoder: AgentEncoder, sample_data: dict[str, Any]) -> None:
         """Verify differentiability through AgentEncoder."""
         jnp_data = {k: jnp.array(v) for k, v in sample_data.items()}
 
         def loss_fn(model: AgentEncoder) -> jax.Array:
-            result, _, _ = model.apply(jnp_data, {}, {})
+            result = model.apply(Element(data=jnp_data)).data
             return jnp.sum(result["agent_emb"])
 
         grads = nnx.grad(loss_fn)(encoder)
         has_nonzero = any(jnp.any(jnp.abs(g) > 0).item() for g in jax.tree.leaves(grads))
         assert has_nonzero
 
-    def test_masked_agents_zero(self, encoder, sample_data) -> None:
+    def test_masked_agents_zero(self, encoder: AgentEncoder, sample_data: dict[str, Any]) -> None:
         """Invalid agents should produce zero embeddings."""
         sample_data["state/all/valid"] = np.zeros_like(sample_data["state/all/valid"])
-        result, _, _ = encoder.apply(sample_data, {}, {})
+        result = encoder.apply(Element(data=sample_data)).data
         assert np.allclose(result["agent_emb"], 0.0, atol=1e-6)
 
-    def test_jit_compatible(self, encoder, sample_data) -> None:
+    def test_padded_agent_slots_do_not_leak_into_valid_agents(self, encoder: AgentEncoder) -> None:
+        """Perturbing padded agent rows produces 0.0 shift on valid agent embeddings."""
+        encoder.eval()
+        num_agents, history = 4, 11
+        valid = np.zeros((num_agents, history), dtype=np.int64)
+        valid[0, :] = 1
+        base_hist = support.seeded_normal(num_agents, 128).astype(np.float32)
+        base_hist[1:] = 0.0
+        perturbed_hist = base_hist.copy()
+        perturbed_hist[1:] = 50.0
+
+        out_base = encoder.apply_deterministic(
+            Element(
+                data={"stacked_history": jnp.array(base_hist), "state/all/valid": jnp.array(valid)}
+            )
+        ).data["agent_emb"]
+        out_pert = encoder.apply_deterministic(
+            Element(
+                data={
+                    "stacked_history": jnp.array(perturbed_hist),
+                    "state/all/valid": jnp.array(valid),
+                }
+            )
+        ).data["agent_emb"]
+        np.testing.assert_array_equal(np.asarray(out_base[0]), np.asarray(out_pert[0]))
+        np.testing.assert_array_equal(np.asarray(out_pert[1:]), np.zeros((3, 64), dtype=np.float32))
+
+    def test_jit_compatible(self, encoder: AgentEncoder, sample_data: dict[str, Any]) -> None:
         """Encoder works under nnx.jit compilation."""
         jnp_data = {k: jnp.array(v) for k, v in sample_data.items()}
 
         @nnx.jit
         def jit_apply(model: AgentEncoder) -> dict[str, Any]:
-            result, _, _ = model.apply(jnp_data, {}, {})
-            return result
+            return model.apply(Element(data=jnp_data)).data
 
         result = jit_apply(encoder)
         assert result["agent_emb"].shape == (8, 64)
         assert jnp.isfinite(result["agent_emb"]).all()
 
-    def test_deterministic_output(self, encoder, sample_data) -> None:
+    def test_deterministic_output(self, encoder: AgentEncoder, sample_data: dict[str, Any]) -> None:
         """Same input produces identical output across calls."""
         jnp_data = {k: jnp.array(v) for k, v in sample_data.items()}
-        result1, _, _ = encoder.apply(jnp_data, {}, {})
-        result2, _, _ = encoder.apply(jnp_data, {}, {})
-        assert jnp.allclose(result1["agent_emb"], result2["agent_emb"])
+        result1 = encoder.apply(Element(data=jnp_data)).data
+        result2 = encoder.apply(Element(data=jnp_data)).data
+        np.testing.assert_array_equal(
+            np.asarray(result1["agent_emb"]),
+            np.asarray(result2["agent_emb"]),
+        )
 
-    def test_deterministic_attribute_toggles(self, encoder) -> None:
-        """``train()``/``eval()`` flip the encoder's ``deterministic`` flag."""
-        assert encoder.deterministic is True
-        encoder.train()
-        assert encoder.deterministic is False
+    def test_deterministic_attribute_toggles(self, encoder: AgentEncoder) -> None:
+        """``train()``/``eval()`` flip the inner attention block's ``deterministic`` flag."""
+        assert encoder.temporal_attn.attention.deterministic is False
         encoder.eval()
-        assert encoder.deterministic is True
+        assert encoder.temporal_attn.attention.deterministic is True
+        encoder.train()
+        assert encoder.temporal_attn.attention.deterministic is False
 
-    def test_dropout_noop_at_zero_rate(self, sample_data) -> None:
+    def test_dropout_noop_at_zero_rate(self, sample_data: dict[str, Any]) -> None:
         """At the default rate 0.0, train and eval modes are identical."""
         enc = AgentEncoder(
             AgentEncoderConfig(embed_dim=64, num_heads=4, mlp_hidden=128, dropout_rate=0.0),
@@ -97,29 +127,39 @@ class TestAgentEncoder:
         )
         jnp_data = {k: jnp.array(v) for k, v in sample_data.items()}
         enc.train()
-        train_out, _, _ = enc.apply(jnp_data, {}, {})
+        train_out = enc.apply(Element(data=jnp_data)).data
         enc.eval()
-        eval_out, _, _ = enc.apply(jnp_data, {}, {})
-        assert jnp.allclose(train_out["agent_emb"], eval_out["agent_emb"])
+        eval_out = enc.apply_deterministic(Element(data=jnp_data)).data
+        np.testing.assert_array_equal(
+            np.asarray(train_out["agent_emb"]),
+            np.asarray(eval_out["agent_emb"]),
+        )
 
-    def test_dropout_active_in_train_mode(self, sample_data) -> None:
-        """With rate > 0 and plain rngs, train mode is stochastic and differs
-        from eval mode; eval mode is deterministic."""
+    def test_dropout_active_in_train_mode_and_requires_key(
+        self, sample_data: dict[str, Any]
+    ) -> None:
+        """With rate > 0, train mode needs an explicit key; eval mode is deterministic."""
         enc = AgentEncoder(
             AgentEncoderConfig(embed_dim=64, num_heads=4, mlp_hidden=128, dropout_rate=0.5),
             rngs=nnx.Rngs(0),
         )
         jnp_data = {k: jnp.array(v) for k, v in sample_data.items()}
         enc.train()
-        first, _, _ = enc.apply(jnp_data, {}, {})
-        second, _, _ = enc.apply(jnp_data, {}, {})
+        with pytest.raises(ValueError, match="AgentEncoder"):
+            enc.apply(Element(data=jnp_data))
+        first = enc.apply(Element(data=jnp_data), key=jax.random.key(0)).data
+        second = enc.apply(Element(data=jnp_data), key=jax.random.key(1)).data
         enc.eval()
-        deterministic, _, _ = enc.apply(jnp_data, {}, {})
+        det_a = enc.apply_deterministic(Element(data=jnp_data)).data
+        det_b = enc.apply_deterministic(Element(data=jnp_data)).data
         assert not jnp.allclose(first["agent_emb"], second["agent_emb"])
-        assert not jnp.allclose(first["agent_emb"], deterministic["agent_emb"])
+        assert not jnp.allclose(first["agent_emb"], det_a["agent_emb"])
+        np.testing.assert_array_equal(
+            np.asarray(det_a["agent_emb"]), np.asarray(det_b["agent_emb"])
+        )
 
-    def test_dropout_train_mode_differentiable_under_jit(self, sample_data) -> None:
-        """Gradients flow through the encoder in train mode under ``nnx.jit``."""
+    def test_dropout_train_mode_differentiable_under_jit(self, sample_data: dict[str, Any]) -> None:
+        """Gradients flow through the encoder in train mode under ``nnx.jit`` with explicit key."""
         enc = AgentEncoder(
             AgentEncoderConfig(embed_dim=64, num_heads=4, mlp_hidden=128, dropout_rate=0.5),
             rngs=nnx.Rngs(0),
@@ -128,31 +168,28 @@ class TestAgentEncoder:
         jnp_data = {k: jnp.array(v) for k, v in sample_data.items()}
 
         @nnx.jit
-        def loss_fn(model: AgentEncoder) -> jax.Array:
-            result, _, _ = model.apply(jnp_data, {}, {})
+        def loss_fn(model: AgentEncoder, key: jax.Array) -> jax.Array:
+            result = model.apply(Element(data=jnp_data), key=key).data
             return jnp.sum(result["agent_emb"])
 
-        grads = nnx.grad(loss_fn)(enc)
+        grads = nnx.grad(loss_fn)(enc, jax.random.key(7))
         assert any(jnp.any(jnp.abs(g) > 0).item() for g in jax.tree.leaves(grads))
 
-    def test_state_metadata_passthrough(self, encoder, sample_data) -> None:
-        """State and metadata are passed through unchanged."""
+    def test_state_passthrough(self, encoder: AgentEncoder, sample_data: dict[str, Any]) -> None:
+        """Element state is passed through unchanged."""
         state = {"counter": 42}
-        metadata = {"source": "test"}
-        _, out_state, out_meta = encoder.apply(sample_data, state, metadata)
-        assert out_state == state
-        assert out_meta == metadata
+        out = encoder.apply(Element(data=sample_data, state=state))
+        assert out.state == state
 
-    def test_batch_call(self, encoder) -> None:
+    def test_batch_call(self, encoder: AgentEncoder) -> None:
         """Operator __call__ works with datarax Batch."""
         num_agents = 4
         data = {
-            "stacked_history": jnp.ones((num_agents, 128)),
-            "state/all/valid": jnp.ones((num_agents, 11), dtype=jnp.int64),
+            "stacked_history": jnp.ones((2, num_agents, 128)),
+            "state/all/valid": jnp.ones((2, num_agents, 11), dtype=jnp.int64),
         }
-        batch = Batch([Element(data=data, state={}) for _ in range(2)])
+        batch = batch_ops.from_arrays(data)
         result = encoder(batch)
         assert result.batch_size == 2
-        result_data = result.data.get_value()
-        assert result_data["agent_emb"].shape == (2, num_agents, 64)
-        assert jnp.isfinite(result_data["agent_emb"]).all()
+        assert result.data["agent_emb"].shape == (2, num_agents, 64)
+        assert jnp.isfinite(result.data["agent_emb"]).all()

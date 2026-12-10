@@ -246,12 +246,12 @@ CYCLIST,0.15,0.79,0.95,2.10
 
 ## End-to-End Example
 
-See the [WOD Metrics Quick Reference](../examples/evaluation/wod-metrics-quickref.md)
+See the [WOD Motion Metrics](../examples/evaluation/wod_metrics.md)
 for a complete, runnable example using real WOD TFRecord data.
 
 ## Related
 
-- [WOD Metrics Quick Reference](../examples/evaluation/wod-metrics-quickref.md)
+- [WOD Motion Metrics](../examples/evaluation/wod_metrics.md)
 - [EvaluationRunner API](../api/evaluation/runner.md)
 - [MotionMetrics API](../api/evaluation/metrics.md)
 - [MetricsDashboard API](../api/evaluation/dashboard.md)

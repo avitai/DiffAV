@@ -1,7 +1,7 @@
 # DiffAV
 
-[![Python](https://img.shields.io/badge/Python-3.11%2B-blue)](https://www.python.org/)
-[![JAX](https://img.shields.io/badge/JAX-0.6%2B-green)](https://github.com/google/jax)
+[![Python](https://img.shields.io/badge/Python-3.12%20%7C%203.13-blue)](https://www.python.org/)
+[![JAX](https://img.shields.io/badge/JAX-0.11-green)](https://github.com/jax-ml/jax)
 [![Flax](https://img.shields.io/badge/Flax-NNX-orange)](https://github.com/google/flax)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 
@@ -64,27 +64,30 @@ An RL fine-tuning stage (DPO) optimizes the generator to produce scenarios that 
 
 ```
 src/diffav/
-  core/         # Domain types, protocols, and configuration
-  data/         # WOD TFRecord loading and scene tokenization
+  core/         # Domain types, 3D FLU DrivingSceneBatch IR, Frenet math, masks, STL
+  data/         # Grain TFRecord loading and multi-modal scene tokenization
   models/       # Trajectory prediction model wrappers (diffusion)
-  physics/      # Bicycle model kinematics and constraint validation
-  alignment/    # RL fine-tuning for adversarial scenario generation
-  evaluation/   # WOSAC metrics (ADE, FDE, collision rate) and orchestration
+  physics/      # Multi-class kinematics and constraint validation
+  alignment/    # RL fine-tuning and STL rewards for scenario generation
+  evaluation/   # 10-feature WOSAC metrics, subprocess oracle, and orchestration
   occupancy/    # Fourier Neural Operator occupancy flow prediction
   sensor/       # NeRF/LiDAR sensor simulation for perception testing
+  adapters/     # Dataset converters into DrivingSceneBatch and optional diffav[wod]
   api/          # Public SDK for scenario mining and evaluation
 ```
 
 ### Sister Repositories
 
-DiffAV builds on four companion libraries in the JAX ecosystem:
+DiffAV builds on six companion libraries in the Avitai JAX ecosystem:
 
 | Repository | Role | Key Components Used |
 |---|---|---|
-| [Datarax](https://github.com/avitai/datarax) | Data pipelines | Operators, cross-modal operators, TFDS sources |
-| [Artifex](https://github.com/avitai/artifex) | Generative models | DiffusionModel (DiT), RL rewards/trainers, noise schedules |
-| [Opifex](https://github.com/avitai/opifex) | Scientific ML / Physics | Optimizers, EMA & checkpointing, error recovery, adaptive physics-weight scheduling, and multi-scale Fourier neural operators |
-| [Calibrax](https://github.com/avitai/calibrax) | Profiling / Benchmarking | Roofline analysis, memory profiling |
+| [Substrax](https://github.com/avitai/substrax) | JAX runtime, numerics & checkpoints | Singularity-safe math (`substrax.math`), SPMD sharding, Orbax format-3 checkpoints, optimizers, managed environments, notebook tooling |
+| [Calibrax](https://github.com/avitai/calibrax) | Profiling, statistics & benchmarking | Roofline/FLOPs analysis, Pareto fronts, CI regression guards |
+| [Datarax](https://github.com/avitai/datarax) | Data pipelines | Operators, cross-modal fusion operators, streaming sources |
+| [Artifex](https://github.com/avitai/artifex) | Generative models & RL | Diffusion schedules, DiT layers, EGNN, DPO/RL alignment trainers and constraint extensions |
+| [Opifex](https://github.com/avitai/opifex) | Scientific ML & physics | Adaptive physics-weight scheduling, multi-scale Fourier neural operators, neural primitives |
+| [Utilifex](https://github.com/avitai/utilifex) | Operational dev & CI tooling | Atomic file replacement, repository configuration verification, cgroup-isolated job execution |
 
 ## Installation
 
@@ -96,28 +99,35 @@ cd DiffAV
 
 # Or manually with uv (dev tooling is installed by default)
 uv sync                 # CPU
-uv sync --extra gpu     # Linux with NVIDIA GPU (CUDA 12)
+uv sync --extra cuda12  # Linux with NVIDIA GPU (CUDA 12)
+uv sync --extra wod     # Optional TensorFlow tf.data WOD converter
 ```
 
 ### Requirements
 
 - Python 3.12 or 3.13
-- JAX >= 0.11.1, < 0.12
-- Flax >= 0.12.9
-- TensorFlow >= 2.20.0 (CPU-only, for WOD proto parsing)
+- JAX >= 0.11.1, < 0.11.2
+- Flax >= 0.12.11
+- Grain >= 0.2.19
+- Optional: TensorFlow >= 2.20.0 via `diffav[wod]` (`WODSource` itself reads TFRecords natively without TensorFlow)
 - Waymo Open Dataset access (requires [license agreement](https://waymo.com/open/))
 
 ## Quick Start
 
 ```python
+import jax
+from flax import nnx
+
 from diffav.api import MinerConfig, create_scenario_miner
 
 # Configure and create the scenario miner
 config = MinerConfig(model_path="checkpoints/wod-mini")
-miner = create_scenario_miner(config)
+miner = create_scenario_miner(config, rngs=nnx.Rngs(0))
 
 # Generate scenarios and evaluate a planner
-scenarios = miner.generate("unprotected_left_turn", density="high", count=100)
+scenarios = miner.generate(
+    "unprotected_left_turn", density="high", count=100, key=jax.random.key(0)
+)
 report = miner.evaluate_planner(my_planner_fn, scenarios)
 print(report.metric_values)  # {"ade": ..., "fde": ...}
 ```
@@ -135,8 +145,8 @@ uv run pytest tests/core/ -v
 # Full test suite with coverage
 uv run pytest -v --cov=src/diffav --cov-report=term-missing
 
-# Skip tests requiring WOD data
-uv run pytest -v -m "not wod"
+# Fast unit test gate (matches CI)
+uv run pytest -m "not slow"
 ```
 
 ### Code Quality
