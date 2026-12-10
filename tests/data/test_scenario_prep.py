@@ -134,8 +134,8 @@ class TestPreparePaddedScene:
         result = prepare_padded_scene(raw, num_agents=4, history_steps=11, future_steps=10)
         assert result is not None
         _, _, reference_pose, _ = result
-        # Slots 2 and 3 are padding: their reference pose is [0, 0, 0].
-        assert np.allclose(np.asarray(reference_pose)[2:], 0.0)
+        # Slots 2 and 3 are zero-initialized padding (0 ULP constant fill).
+        assert bool(np.all(np.asarray(reference_pose)[2:] == 0.0))
 
     def test_keeps_scenarios_below_full_agent_count(self) -> None:
         """Scenarios with fewer valid agents than slots are kept and padded."""
@@ -189,10 +189,8 @@ class TestPreparePaddedScene:
         assert int((validity_np == 0.0).sum()) == 1
         broken_agent, broken_step = np.argwhere(validity_np == 0.0)[0]
         assert broken_step == 4
-        # That masked step carries the sentinel, not real data.
-        np.testing.assert_allclose(
-            np.asarray(trajectories[broken_agent, broken_step]), PAD_SENTINEL
-        )
+        # Masked step carries the exact PAD_SENTINEL constant fill (0 ULP).
+        assert bool(np.all(np.asarray(trajectories[broken_agent, broken_step]) == PAD_SENTINEL))
 
     def test_sentinel_never_appears_in_valid_positions(self) -> None:
         """Valid positions carry real data, never the padding sentinel."""

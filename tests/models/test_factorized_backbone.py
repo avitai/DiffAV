@@ -155,7 +155,10 @@ class TestGradientCheckpointing:
         leaves_standard = jax.tree_util.tree_leaves(grad_standard)
         leaves_remat = jax.tree_util.tree_leaves(grad_remat)
         assert len(leaves_standard) == len(leaves_remat)
-        assert all(jnp.allclose(a, b, atol=1e-5) for a, b in zip(leaves_standard, leaves_remat))
+        assert all(
+            jnp.allclose(a, b, atol=1e-5)
+            for a, b in zip(leaves_standard, leaves_remat, strict=True)
+        )
 
 
 class TestPerAgentConditioning:

@@ -7,6 +7,7 @@ adversarial, physically plausible edge-cases.
 
 from diffav.alignment.dpo_trainer import (
     create_reference_model,
+    DiffusionELBOScorer,
     DPOAlignmentConfig,
     DPOAlignmentMetrics,
     DPOAlignmentTrainer,
@@ -22,12 +23,12 @@ from diffav.alignment.rewards import (
     BoundaryReward,
     CollisionReward,
     ComfortReward,
+    compute_scenario_reward,
     KinematicReward,
     SafetyReward,
     SafetyRewardConfig,
 )
 from diffav.alignment.scenario_steering import (
-    compute_scenario_reward,
     ScenarioSteeringConfig,
     ScenarioSteeringTrainer,
     SteeringStrategy,
@@ -45,6 +46,7 @@ __all__ = [
     "BoundaryReward",
     "CollisionReward",
     "ComfortReward",
+    "DiffusionELBOScorer",
     "DPOAlignmentConfig",
     "DPOAlignmentMetrics",
     "DPOAlignmentTrainer",

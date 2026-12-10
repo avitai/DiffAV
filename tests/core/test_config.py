@@ -45,4 +45,5 @@ class TestValidSplits:
     """VALID_SPLITS carries the canonical dataset split names."""
 
     def test_contains_canonical_splits(self) -> None:
-        assert VALID_SPLITS == frozenset({"train", "val", "test"})
+        expected = frozenset({"train", "val", "test"})
+        assert expected == VALID_SPLITS

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+from substrax.math import safe_norm
 
 
 # Endpoints closer than this (metres) count as the same behavioural mode when
@@ -56,7 +57,7 @@ def select_representative_modes(
 
     def representative_indices(points: jax.Array) -> jax.Array:
         """Indices of ``modes`` density-selected rollouts ``(modes,)``."""
-        distances = jnp.linalg.norm(points[:, None, :] - points[None, :, :], axis=-1)
+        distances = safe_norm(points[:, None, :] - points[None, :, :], axis=-1)
         within = (distances < nms_radius).astype(jnp.float32)  # (num_rollouts, num_rollouts)
         density = within.sum(axis=-1)  # (num_rollouts,)
         # A suppression larger than any density pushes a covered basin below every

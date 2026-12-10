@@ -265,9 +265,10 @@ class TestSensorConstants:
 
     def test_nerf_camera_fov_is_sixty_degrees(self) -> None:
         """The pinhole camera model uses a 60-degree horizontal FoV."""
-        import math
+        import math  # noqa: PLC0415
 
-        assert NERF_CAMERA_HORIZONTAL_FOV_RAD == pytest.approx(math.pi / 3.0)
+        expected = pytest.approx(math.pi / 3.0)
+        assert expected == NERF_CAMERA_HORIZONTAL_FOV_RAD
 
 
 class TestMinerNormalizationConstants:

@@ -12,13 +12,13 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
+from flax import nnx
+
 from benchmarks.steer_wod_guidance import (
     GuidanceDemoConfig,
     run_guidance_demo_on_scenes,
     select_adversary_victim,
 )
-from flax import nnx
-
 from diffav.api.map_conditioned import build_map_conditioned_model, MapConditionedBuildSpec
 from diffav.core.geometry import RoadEdges
 from diffav.evaluation.map_conditioned_evaluator import ValidationScene

@@ -4,22 +4,22 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+  schedule:
+    - cron: "17 8 * * 1"
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   already_tested:
     name: Tree already tested
     runs-on: ubuntu-latest
-    # The action reads the merged pull request and its checks; a private repository's token
-    # reads them only with these, and naming them keeps a public one working if it turns private.
     permissions:
       contents: read
       pull-requests: read
@@ -28,101 +28,43 @@ jobs:
     outputs:
       skip: ${{ steps.compare.outputs.skip }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      # A merge repeats the pull request; a schedule or a manual run re-measures on purpose. When
-      # this step does not run the output is empty, which every consumer reads as "test it". The
-      # compare lives in substrax: skip only when this tree is the pull request's and every check
-      # of it succeeded.
-      - name: Compare this tree with the pull request that produced it
-        id: compare
+      - id: compare
         if: github.event_name == 'push'
-        uses: avitai/substrax/.github/actions/already-tested@a61235ad7f851081efca508285b660a9d7f921ea
+        uses: avitai/substrax/.github/actions/already-tested@5032724ca223e7a5a35c6ac2a35c17f6871dbb47
 
-  lint:
-    name: Lint
+  gates:
+    name: Gates
+    needs: already_tested
+    uses: avitai/substrax/.github/workflows/python-gates.yml@5032724ca223e7a5a35c6ac2a35c17f6871dbb47
+    with:
+      package: diffav
+      sync-args: --extra dev --extra test --extra wod
+      docs-sync-args: --extra docs
+      import-modules: diffav diffav.core diffav.data diffav.models diffav.physics diffav.occupancy diffav.sensor diffav.alignment diffav.evaluation diffav.adapters diffav.adapters.wod diffav.api
+      python-versions: '["3.12", "3.13"]'
+      test-shards: "[1, 2, 3, 4]"
+      min-collected-tests: "500"
+      already-tested: ${{ needs.already_tested.outputs.skip }}
+      only-security: ${{ github.event_name == 'schedule' }}
+
+  examples:
+    name: Examples
+    needs: already_tested
+    if: github.event_name != 'schedule'
+    uses: avitai/substrax/.github/workflows/examples.yml@5032724ca223e7a5a35c6ac2a35c17f6871dbb47
+    with:
+      sync-args: --extra dev --extra test
+      already-tested: ${{ needs.already_tested.outputs.skip }}
+
+  required:
+    name: required
+    if: always()
+    needs: [already_tested, gates, examples]
     runs-on: ubuntu-latest
-    needs: [already_tested]
-    if: needs.already_tested.outputs.skip != 'true'
-    timeout-minutes: 15
-
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v10.2.0
+      - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
         with:
-          prune-cache: true
-          enable-cache: true
-          cache-suffix: "lint"
-
-      - name: Install dependencies
-        run: uv sync --locked
-
-      - name: Run Ruff linter
-        run: uv run ruff check --output-format=github
-
-      - name: Run Ruff formatter check
-        run: uv run ruff format --check
-
-  test-fast:
-    name: Fast Tests
-    needs: [lint, already_tested]
-    if: needs.already_tested.outputs.skip != 'true'
-    runs-on: ubuntu-latest
-    # Fast PR gate: the slow tier (heavy sampling/training suites) runs in
-    # tests-extended.yml on schedule and on pushes to main.
-    timeout-minutes: 45
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v10.2.0
-        with:
-          prune-cache: true
-          enable-cache: true
-          cache-suffix: "test-fast"
-
-      - name: Install dependencies
-        run: uv sync --locked
-
-
-      - name: Run fast test tier
-        env:
-          JAX_PLATFORMS: cpu
-        # Coverage is informational here — the fast tier deliberately skips the
-        # slow suites, so the real >=94% gate runs on the full suite in
-        # tests-extended.yml.
-        run: |
-          uv run pytest -m "not slow" \
-            --cov=src --cov-report=term-missing --cov-fail-under=0
-
-  build:
-    name: Build Package
-    needs: [lint, already_tested]
-    if: needs.already_tested.outputs.skip != 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v10.2.0
-        with:
-          prune-cache: true
-          enable-cache: true
-          cache-suffix: "build"
-
-      - name: Build package
-        run: uv build
-
-      - name: Check package metadata
-        run: uvx twine check dist/*
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: package-dist
-          path: dist/
+          jobs: ${{ toJSON(needs) }}
+          allowed-skips: ${{ github.event_name != 'pull_request' && 'gates,examples' || '' }}

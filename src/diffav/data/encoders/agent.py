@@ -9,15 +9,19 @@ import jax
 import jax.numpy as jnp
 from artifex.generative_models.core.layers.transformers import TransformerEncoderBlock
 from datarax.core.config import OperatorConfig
+from datarax.core.element_batch import Element
 from datarax.core.operator import OperatorModule
 from flax import nnx
-from jaxtyping import PyTree
 
 from diffav.core.constants import (
     AGENT_EMBEDDING,
     AGENT_TOKEN_VALID,
     STACKED_HISTORY,
     STATE_VALID,
+)
+from diffav.data.encoders._dropout import (
+    enable_dropout_stream_if_needed,
+    resolve_dropout_key,
 )
 
 
@@ -37,6 +41,11 @@ class AgentEncoderConfig(OperatorConfig):
     mlp_hidden: int = 128
     dropout_rate: float = 0.0
 
+    def __post_init__(self) -> None:
+        """Configure the datarax dropout stream when ``dropout_rate > 0``."""
+        enable_dropout_stream_if_needed(self, self.dropout_rate)
+        super(AgentEncoderConfig, self).__post_init__()
+
 
 class AgentEncoder(OperatorModule):
     """Encode agent states into learned embeddings.
@@ -50,7 +59,7 @@ class AgentEncoder(OperatorModule):
         self,
         config: AgentEncoderConfig,
         *,
-        rngs: nnx.Rngs | None = None,
+        rngs: nnx.Rngs,
         name: str | None = None,
     ) -> None:
         """Initialize agent encoder.
@@ -61,8 +70,7 @@ class AgentEncoder(OperatorModule):
             name: Module name.
         """
         super().__init__(config, rngs=rngs, name=name)
-        if rngs is None:
-            rngs = nnx.Rngs(0)
+        self._cfg = config
 
         self.input_proj = nnx.Linear(config.mlp_hidden, config.embed_dim, rngs=rngs)
         self.input_norm = nnx.LayerNorm(config.embed_dim, rngs=rngs)
@@ -73,54 +81,69 @@ class AgentEncoder(OperatorModule):
             dropout_rate=config.dropout_rate,
             rngs=rngs,
         )
-        # Dropout is disabled by default; nnx ``train()``/``eval()`` toggle this
-        # flag (see ``set_attributes``), so encoder dropout activates only under
-        # ``train()`` and only when ``dropout_rate > 0``.
-        self.deterministic = True
+
+    def _encode(self, element: Element, dropout_key: jax.Array | None) -> Element:
+        """Encode agent states with padded-agent exclusion and optional dropout."""
+        data = element.data
+        history = jnp.asarray(data[STACKED_HISTORY])
+        valid = jnp.asarray(data[STATE_VALID])
+
+        agent_valid = jnp.any(valid > 0, axis=-1)
+        safe_history = jnp.where(agent_valid[:, jnp.newaxis], history, 0.0)
+
+        projected = self.input_proj(safe_history)
+        projected = self.input_norm(projected)
+        projected = nnx.relu(projected)
+        projected = jnp.where(agent_valid[:, jnp.newaxis], projected, 0.0)
+
+        num_agents = projected.shape[0]
+        attn_mask_3d = (
+            jnp.broadcast_to(agent_valid[jnp.newaxis, jnp.newaxis, :], (1, num_agents, num_agents))
+            | jnp.eye(num_agents, dtype=bool)[jnp.newaxis, :, :]
+        )
+        call_rngs = nnx.Rngs(dropout=dropout_key) if dropout_key is not None else None
+        encoded = self.temporal_attn(
+            projected[jnp.newaxis, ...],
+            mask=attn_mask_3d,
+            rngs=call_rngs,
+        )[0]
+
+        return element.update_data(
+            {
+                AGENT_EMBEDDING: jnp.where(agent_valid[:, jnp.newaxis], encoded, 0.0),
+                AGENT_TOKEN_VALID: agent_valid,
+            }
+        )
 
     def apply(
         self,
-        data: PyTree,
-        state: PyTree,
-        metadata: dict[str, Any] | None,
+        element: Element,
         key: jax.Array | None = None,
         stats: dict[str, Any] | None = None,
-    ) -> tuple[PyTree, PyTree, dict[str, Any] | None]:
+    ) -> Element:
         """Encode agent states into embeddings.
 
-        Reads ``stacked_history`` and ``state/all/valid`` from data,
-        produces ``agent_emb`` of shape ``[num_agents, embed_dim]``.
+        Reads ``stacked_history`` and ``state/all/valid`` from ``element.data``,
+        producing ``agent_emb`` of shape ``[num_agents, embed_dim]`` with
+        padded agents excluded from both projection and attention keys.
 
         Args:
-            data: Dict with stacked_history ``[num_agents, feat_dim]``.
-            state: Passed through.
-            metadata: Passed through.
-            key: Unused; the operator is deterministic.
+            element: Record carrying ``stacked_history`` and ``state/all/valid``.
+            key: Optional PRNG key supplying call-time dropout in train mode.
             stats: Unused.
 
         Returns:
-            Data dict with ``agent_emb`` added.
+            Updated element with ``agent_emb`` and ``agent_token_valid``.
         """
-        result = dict(data)
-        history = jnp.array(data[STACKED_HISTORY])
-        valid = jnp.array(data[STATE_VALID])
+        del stats
+        dropout_key = resolve_dropout_key(self, self._cfg.dropout_rate, key)
+        return self._encode(element, dropout_key)
 
-        # Per-agent validity: agent valid if any timestep valid
-        agent_valid = jnp.any(valid > 0, axis=-1).astype(jnp.float32)
-
-        # Project: [num_agents, feat_dim] -> [num_agents, embed_dim]
-        projected = self.input_proj(history)
-        projected = self.input_norm(projected)
-        projected = nnx.relu(projected)
-
-        # Self-attention: add batch dim [1, num_agents, embed_dim]
-        tokens = projected[jnp.newaxis, ...]
-        encoded = self.temporal_attn(tokens, deterministic=self.deterministic)
-        encoded = encoded[0]  # Remove batch dim
-
-        # Mask invalid agents to zero
-        result[AGENT_EMBEDDING] = encoded * agent_valid[:, jnp.newaxis]
-        # Per-agent token validity, so fusion can exclude padded agents from
-        # the backbone's map cross-attention.
-        result[AGENT_TOKEN_VALID] = agent_valid > 0
-        return result, state, metadata
+    def apply_deterministic(
+        self,
+        element: Element,
+        stats: dict[str, Any] | None = None,
+    ) -> Element:
+        """Encode agent states deterministically in eval mode."""
+        del stats
+        return self._encode(element, dropout_key=None)

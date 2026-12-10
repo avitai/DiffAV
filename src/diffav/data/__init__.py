@@ -23,7 +23,12 @@ from diffav.data.scenario_prep import (
     prepare_full_horizon_scene,
     prepare_padded_scene,
 )
-from diffav.data.tokenizer import SceneTokenizer, TokenizerConfig
+from diffav.data.tokenizer import (
+    ModalityBudgetConfig,
+    ModalitySelectionConfig,
+    SceneTokenizer,
+    TokenizerConfig,
+)
 from diffav.data.wod_source import resolve_wod_tfrecord_path, WODSource, WODSourceConfig
 
 
@@ -32,6 +37,8 @@ __all__ = [
     "AgentNormalizationOperator",
     "MapCroppingConfig",
     "MapCroppingOperator",
+    "ModalityBudgetConfig",
+    "ModalitySelectionConfig",
     "SceneTokenizer",
     "TemporalStackingConfig",
     "TemporalStackingOperator",

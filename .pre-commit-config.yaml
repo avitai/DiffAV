@@ -1,203 +1,129 @@
-# DiffAV pre-commit configuration.
-# Layered strictness:
-# - src/: strict blocking rules
-# - tests/: strict core correctness rules (without docstring burden)
-# - scripts/examples/docs: lower-noise quality checks + dedicated validators
-
+ci:
+  autofix_prs: false
+  autoupdate_schedule: weekly
 repos:
-  - repo: local
-    hooks:
-      - id: sort_pyproject
-        name: sort_pyproject
-        entry: toml-sort
-        language: python
-        args: [-i, --sort-table-keys, --sort-inline-tables, pyproject.toml]
-        files: ^pyproject\.toml$
-        additional_dependencies: ["toml-sort==0.23.1"]
-
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
     hooks:
       - id: trailing-whitespace
-        exclude: ^memory-bank/
+        # Generated example pages keep trailing whitespace from notebook outputs and SHA-256 hashes.
+        exclude: ^docs/examples/
       - id: end-of-file-fixer
-        exclude: ^memory-bank/
       - id: check-yaml
         args: [--unsafe]
-        exclude: ^memory-bank/
-      - id: check-added-large-files
-        args: ["--maxkb=2000"]
-        exclude: ^memory-bank/
-      - id: check-merge-conflict
       - id: check-toml
       - id: check-json
-        exclude: ^memory-bank/
+      - id: check-merge-conflict
+      - id: detect-private-key
+      - id: check-added-large-files
+        args: [--maxkb=2000]
       - id: debug-statements
-        exclude: ^memory-bank/
       - id: mixed-line-ending
-        exclude: ^memory-bank/
-
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.15.5
-    hooks:
-      - id: ruff
-        args: [--fix, --unsafe-fixes]
-        exclude: ^memory-bank/
-        types_or: [python, pyi, jupyter, toml]
-      - id: ruff-format
-        exclude: ^memory-bank/
-        types_or: [python, pyi, jupyter, toml]
-
   - repo: https://github.com/Yelp/detect-secrets
     rev: v1.5.0
     hooks:
       - id: detect-secrets
         args: ["--baseline", ".secrets.baseline"]
-        exclude: ^(memory-bank/|uv\.lock$|.*\.ipynb$)
-
+        exclude: ^(uv\.lock$|.*\.ipynb$|docs/examples/.*\.md$)
+  - repo: https://github.com/avitai/substrax
+    rev: 5032724ca223e7a5a35c6ac2a35c17f6871dbb47 # pragma: allowlist secret
+    hooks:
+      - id: no-dependabot-config
   - repo: local
     hooks:
-      - id: check-file-length
-        name: check-file-length (warn >1500, fail >2000 lines)
-        entry: bash
-        args:
-          - -c
-          - |
-            for file in "$@"; do
-              lines=$(wc -l < "$file" 2>/dev/null || echo 0)
-              if [ "$lines" -gt 2000 ]; then
-                echo "ERROR: $file has $lines lines (limit: 2000)"
-                exit 1
-              elif [ "$lines" -gt 1500 ]; then
-                echo "WARNING: $file has $lines lines (approaching limit of 2000)"
-              fi
-            done
-          - --
+      - id: sort-pyproject
+        name: sort-pyproject
+        entry: uv run --no-sync toml-sort --in-place --all
         language: system
-        types: [python]
-        exclude: ^(memory-bank|tests)/
-
-      - id: ruff-src-blocking
-        name: ruff-src-blocking
-        entry: uv run ruff check src --select=E,F,I,W,UP,B006,E722,B904,BLE001,D
+        files: '^pyproject\.toml$'
+        pass_filenames: true
+      - id: validate-pyproject
+        name: validate-pyproject
+        entry: uv run --no-sync validate-pyproject
         language: system
+        files: '^pyproject\.toml$'
+        pass_filenames: true
+      - id: ruff
+        name: ruff
+        entry: uv run --no-sync ruff check --fix
+        language: system
+        files: '\.py$'
+        pass_filenames: true
+      - id: ruff-format
+        name: ruff-format
+        entry: uv run --no-sync ruff format
+        language: system
+        files: '\.py$'
+        pass_filenames: true
+      - id: pyright
+        name: pyright
+        entry: uv run --no-sync pyright --warnings
+        language: system
+        files: '^(src|tests)/.*\.py$'
         pass_filenames: false
-
-      - id: ruff-tests-blocking
-        name: ruff-tests-blocking
-        entry: uv run ruff check tests --select=E,F,I,W,UP,B006,E722,B904,BLE001
+      - id: lint-imports
+        name: lint-imports
+        entry: uv run --no-sync lint-imports
         language: system
+        files: '^(src/|pyproject\.toml$|\.importlinter$)'
         pass_filenames: false
-
-      - id: ruff-support-advisory
-        name: ruff-support-advisory
-        entry: bash
-        args:
-          - -c
-          - |
-            uv run ruff check scripts docs benchmarks --select=E,F,I,W,UP || exit 1
-            uv run ruff check examples --select=E,F,I,W,UP --ignore=E402 || true
-          - --
+      - id: interrogate
+        name: interrogate
+        entry: uv run --no-sync interrogate -c pyproject.toml src/
         language: system
+        files: '^src/.*\.py$'
         pass_filenames: false
-
-      - id: pyright-src-blocking
-        name: pyright-src-blocking
-        entry: uv run pyright src
+      - id: pydoclint
+        name: pydoclint
+        entry: uv run --no-sync pydoclint src/
         language: system
+        files: '^src/.*\.py$'
         pass_filenames: false
-
-      - id: pyright-tests-blocking
-        name: pyright-tests-blocking
-        entry: uv run pyright tests
+      - id: xenon
+        name: xenon
+        entry: uv run --no-sync xenon --max-absolute B --max-modules A --max-average A src/
         language: system
+        files: '^src/.*\.py$'
         pass_filenames: false
-
-      - id: pyright-benchmarks-blocking
-        name: pyright-benchmarks-blocking
-        entry: uv run pyright benchmarks
+      - id: pylint-structure
+        name: pylint-structure
+        entry: uv run --no-sync pylint --disable=all --enable=duplicate-code,too-many-public-methods,too-many-instance-attributes,too-many-ancestors --reports=no --score=no src/
         language: system
+        files: '^src/.*\.py$'
         pass_filenames: false
-
-      - id: bandit-src-blocking
-        name: bandit-src-blocking
-        entry: uv run bandit -r src -ll
+      - id: vulture
+        name: vulture
+        entry: uv run --no-sync vulture src/ --min-confidence 80
         language: system
+        files: '^src/.*\.py$'
         pass_filenames: false
-
-      - id: import-linter-blocking
-        name: import-linter-blocking
-        entry: uv run --with import-linter lint-imports
+      - id: codespell
+        name: codespell
+        entry: uv run --no-sync codespell src/ tests/ docs/ README.md CHANGELOG.md CLAUDE.md mkdocs.yml
         language: system
+        files: '\.(py|md|yml|yaml)$'
         pass_filenames: false
-
-      - id: interrogate-src-blocking
-        name: interrogate-src-blocking
-        entry: uv run interrogate src --fail-under=95
+      - id: deptry
+        name: deptry
+        entry: uv run --no-sync deptry .
         language: system
+        files: '^(src/|pyproject\.toml$)'
         pass_filenames: false
-
-      - id: radon-cc-src-blocking
-        name: radon-cc-src-blocking
-        entry: bash
-        args:
-          - -c
-          - |
-            out=$(uv run radon cc src -n C)
-            if [ -n "$out" ]; then
-              echo "$out"
-              echo "Complexity rank C or worse detected."
-              exit 1
-            fi
-          - --
+      - id: dataclass-policy
+        name: dataclass-policy
+        entry: uv run --no-sync python scripts/check_dataclass_policy.py
         language: system
+        files: '^src/.*\.py$'
         pass_filenames: false
-
-      - id: pylint-duplicate-src-blocking
-        name: pylint-duplicate-src-blocking
-        entry: uv run pylint --disable=all --enable=duplicate-code src
+      - id: validate-docs
+        name: validate-docs
+        entry: uv run --no-sync python scripts/validate_docs.py --check-only
         language: system
+        files: '^(docs/|mkdocs\.yml$)'
         pass_filenames: false
-
-      - id: dataclass-policy-blocking
-        name: dataclass-policy-blocking
-        entry: uv run python scripts/check_dataclass_policy.py
+      - id: bandit
+        name: bandit
+        entry: uv run --no-sync bandit -c pyproject.toml -r src/diffav -ll -q
         language: system
+        files: '^src/.*\.py$'
         pass_filenames: false
-
-      - id: validate-docs-blocking
-        name: validate-docs-blocking
-        entry: uv run python scripts/validate_docs.py --check-only
-        language: system
-        pass_filenames: false
-
-      - id: validate-examples-blocking
-        name: validate-examples-blocking
-        entry: uv run python scripts/validate_examples.py --path examples
-        language: system
-        pass_filenames: false
-
-      # Sibling convention: hooks never rewrite notebooks. The validate
-      # command is content-level and read-only; when it fails, resync
-      # manually with scripts/jupytext_converter.py sync <file>.
-      - id: validate-example-notebook-sync
-        name: validate-example-notebook-sync
-        entry: uv run python scripts/jupytext_converter.py validate examples
-        language: system
-        pass_filenames: false
-
-      - id: mkdocs-strict-blocking
-        name: mkdocs-strict-blocking
-        entry: uv run mkdocs build --strict -d /tmp/diffav-mkdocs-precommit
-        language: system
-        pass_filenames: false
-
-ci:
-  autofix_commit_msg: |
-    [pre-commit.ci] auto fixes from pre-commit.com hooks
-  autofix_prs: false
-  autoupdate_branch: ""
-  autoupdate_commit_msg: "[pre-commit.ci] pre-commit autoupdate"
-  autoupdate_schedule: weekly
-  skip: []
-  submodules: false

@@ -19,9 +19,12 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 from artifex.generative_models.training.rl.rewards import CompositeReward, RewardFunction
+from substrax.math import safe_norm
 
 from diffav.core.constants import WOD_STEP_DURATION_SECONDS
-from diffav.core.geometry import mean_offroad_penalty
+from diffav.core.geometry import mean_offroad_penalty, wrap_angle
+from diffav.core.stl import Always, And, ApproxMethod, Eventually, minish, Predicate, STLFormula
+from diffav.core.types import ScenarioType
 from diffav.physics.kinematics import BicycleModelConfig, BicycleModelConstraint
 
 
@@ -74,14 +77,14 @@ def _compute_collision_penalty(
 
     # Pairwise distances: (A, A, T)
     diff = positions[:, None, :, :] - positions[None, :, :, :]
-    dist = jnp.sqrt(jnp.sum(diff**2, axis=-1) + 1e-8)
+    dist = safe_norm(diff, axis=-1)
 
     # Soft penalty: max(0, threshold - dist)^2
     penalty = jnp.maximum(0.0, threshold - dist) ** 2
 
     # Zero out self-pairs
-    mask = 1.0 - jnp.eye(num_agents)[:, :, None]
-    penalty = penalty * mask
+    not_self = ~jnp.eye(num_agents, dtype=bool)[:, :, None]
+    penalty = jnp.where(not_self, penalty, 0.0)
 
     # Mean over all pairs and timesteps
     return jnp.sum(penalty) / jnp.maximum(num_agents * (num_agents - 1) * positions.shape[1], 1.0)
@@ -313,3 +316,156 @@ class SafetyReward:
             Combined safety rewards ``(batch,)``.
         """
         return self._composite(samples, conditions, **kwargs)
+
+
+_LANE_WIDTH_M: float = 3.5
+_STL_SMOOTH_TEMP: float = 4.0
+
+
+def _build_stl_signal(
+    trajectories: jax.Array,
+    *,
+    approx_method: ApproxMethod = "true",
+    temperature: float = _STL_SMOOTH_TEMP,
+) -> jax.Array:
+    """Assemble ``(num_agents, T, 6)`` STL trace ``[dx, dy, dh, speed, y, min_dist]``."""
+    x = trajectories[..., 0]
+    y = trajectories[..., 1]
+    heading = trajectories[..., 2]
+    velocity = trajectories[..., 3]
+    dx = x - x[..., 0:1]
+    dy = y - y[..., 0:1]
+    dh = wrap_angle(heading - heading[..., 0:1])
+
+    num_agents = trajectories.shape[0]
+    if num_agents >= 2:
+        xy = trajectories[..., :2]
+        pairwise = safe_norm(xy[:, None, :, :] - xy[None, :, :, :], axis=-1)
+        not_self = ~jnp.eye(num_agents, dtype=bool)[:, :, None]
+        min_dist = minish(
+            pairwise,
+            axis=1,
+            approx_method=approx_method,
+            temperature=temperature,
+            mask=not_self,
+        )
+    else:
+        min_dist = safe_norm(trajectories[..., :2], axis=-1)
+    return jnp.stack([dx, dy, dh, velocity, y, min_dist], axis=-1)
+
+
+def _scenario_stl_formula(
+    scenario: ScenarioType,
+    speed_ref: jax.Array,
+    horizon_progress: jax.Array,
+) -> STLFormula:
+    """Return the Signal Temporal Logic specification for a ``ScenarioType``."""
+    formulas: dict[ScenarioType, STLFormula] = {
+        ScenarioType.FORWARD: And(
+            left=Eventually(subformula=Predicate(fn=lambda s: s[..., 0] / horizon_progress - 0.15)),
+            right=Always(subformula=Predicate(fn=lambda s: s[..., 3] / speed_ref - 0.1)),
+        ),
+        ScenarioType.LANE_CHANGE: And(
+            left=Eventually(
+                subformula=Predicate(
+                    fn=lambda s: jnp.sqrt(s[..., 1] ** 2 + 0.01) / _LANE_WIDTH_M - 0.8
+                )
+            ),
+            right=Always(subformula=Predicate(fn=lambda s: s[..., 0] / horizon_progress + 0.2)),
+        ),
+        ScenarioType.UNPROTECTED_LEFT_TURN: And(
+            left=Eventually(subformula=Predicate(fn=lambda s: s[..., 2] / (jnp.pi / 3.0) - 0.5)),
+            right=Eventually(subformula=Predicate(fn=lambda s: s[..., 1] / _LANE_WIDTH_M - 0.5)),
+        ),
+        ScenarioType.RIGHT_TURN: And(
+            left=Eventually(subformula=Predicate(fn=lambda s: -s[..., 2] / (jnp.pi / 3.0) - 0.5)),
+            right=Eventually(subformula=Predicate(fn=lambda s: -s[..., 1] / _LANE_WIDTH_M - 0.5)),
+        ),
+        ScenarioType.MERGING: And(
+            left=Eventually(
+                subformula=Predicate(
+                    fn=lambda s: 0.5 - jnp.sqrt(s[..., 4] ** 2 + 0.01) / _LANE_WIDTH_M
+                )
+            ),
+            right=Always(
+                subformula=Predicate(
+                    fn=lambda s: 1.0 - jnp.sqrt((s[..., 3] - speed_ref) ** 2 + 0.01) / speed_ref
+                )
+            ),
+        ),
+        ScenarioType.ROUNDABOUT: And(
+            left=Eventually(subformula=Predicate(fn=lambda s: (s[..., 2] ** 2) / 1.5 - 0.4)),
+            right=Always(
+                subformula=Predicate(
+                    fn=lambda s: (
+                        1.0 - jnp.sqrt((s[..., 3] - 0.6 * speed_ref) ** 2 + 0.01) / speed_ref
+                    )
+                )
+            ),
+        ),
+        ScenarioType.CROSSWALK_YIELD: And(
+            left=Eventually(subformula=Predicate(fn=lambda s: 0.4 - s[..., 3] / speed_ref)),
+            right=Always(
+                subformula=Predicate(
+                    fn=lambda s: 1.0 - jnp.sqrt(s[..., 1] ** 2 + 0.01) / (2.0 * _LANE_WIDTH_M)
+                )
+            ),
+        ),
+        ScenarioType.ADVERSARIAL: And(
+            left=Eventually(subformula=Predicate(fn=lambda s: (4.0 - s[..., 5]) / 4.0)),
+            right=Always(subformula=Predicate(fn=lambda s: 1.2 - s[..., 3] / (1.5 * speed_ref))),
+        ),
+    }
+    return formulas[scenario]
+
+
+def compute_scenario_reward(
+    trajectories: jax.Array,
+    target_scenario: str,
+    *,
+    reference_speed: float,
+    approx_method: ApproxMethod = "true",
+    temperature: float = _STL_SMOOTH_TEMP,
+) -> jax.Array:
+    """Compute STL quantitative robustness reward in ``[-1.0, 1.0]``.
+
+    Evaluates a Signal Temporal Logic specification tailored to each of the
+    eight :class:`~diffav.core.types.ScenarioType` traffic rules, squashed via
+    ``(2 / pi) * arctan(r)`` so values lie strictly in ``[-1.0, 1.0]`` while
+    preserving exact sign and float32 rank ordering over large robustness
+    magnitudes (avoiding the float32 saturation collapse of ``tanh`` for
+    ``|r| >= 9``). Defaults to exact semantics (``approx_method="true"``) so
+    ranking and preference labeling are free of horizon-dependent
+    ``log(T) / temperature`` sign bias; smooth test-time guidance callers can
+    pass ``approx_method="softmax"`` for simplex-bounded gradients across all
+    timesteps.
+
+    Args:
+        trajectories: Predicted trajectories ``(num_agents, T, state_dim)``.
+        target_scenario: Target scenario type label dispatched at trace time.
+        reference_speed: Reference speed in m/s used to normalise progress and speed.
+        approx_method: STL reduction mode (``"true"``, ``"softmax"``, or ``"logsumexp"``).
+        temperature: Positive smoothing scale used when ``approx_method != "true"``.
+
+    Returns:
+        Scalar reward in ``[-1.0, 1.0]``; higher indicates stronger STL satisfaction.
+    """
+    try:
+        scenario_enum = ScenarioType(target_scenario)
+    except ValueError:
+        all_finite = jnp.all(jnp.isfinite(trajectories))
+        bounded = jnp.max(jnp.abs(trajectories[..., :2])) <= 200.0
+        return jnp.where(all_finite & bounded, jnp.array(1.0), jnp.array(-1.0))
+
+    speed_ref = jnp.maximum(jnp.abs(jnp.asarray(reference_speed, dtype=trajectories.dtype)), 1.0)
+    num_steps = trajectories.shape[-2]
+    horizon_progress = jnp.maximum(speed_ref * num_steps * WOD_STEP_DURATION_SECONDS, 1.0)
+
+    signal = _build_stl_signal(trajectories, approx_method=approx_method, temperature=temperature)
+    formula = _scenario_stl_formula(scenario_enum, speed_ref, horizon_progress)
+    trace_rob = formula.robustness(
+        signal,
+        approx_method=approx_method,
+        temperature=temperature,
+    )
+    return (2.0 / jnp.pi) * jnp.arctan(jnp.mean(trace_rob[..., 0]))

@@ -6,7 +6,7 @@ pipeline.
 
 All operators use JAX operations for vmap/JIT compatibility inside the
 datarax CompositeOperatorModule DAG. Config values accessed via
-``self.config.*`` are static (not traced), so they work safely under JIT.
+``self._cfg.*`` are static (not traced), so they work safely under JIT.
 """
 
 from __future__ import annotations
@@ -17,8 +17,10 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 from datarax.core.config import OperatorConfig
+from datarax.core.element_batch import Element
 from datarax.core.operator import OperatorModule
-from jaxtyping import PyTree
+from flax import nnx
+from substrax.math import safe_hypot
 
 from diffav.core.constants import (
     ROADGRAPH_DIR,
@@ -34,15 +36,14 @@ from diffav.core.constants import (
     WOD_CURRENT_TIME_INDEX,
     WOD_HISTORY_STEPS,
 )
+from diffav.core.geometry import wrap_angle
 
 
 def _get_ego_position(
-    data: dict,
+    data: dict[str, Any],
     step_idx: int,
 ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Extract SDC index and position at a given timestep.
-
-    Uses JAX operations for vmap/JIT compatibility.
 
     Args:
         data: WOD scenario dict with state/is_sdc and state/all/* arrays.
@@ -69,43 +70,30 @@ class AgentNormalizationConfig(OperatorConfig):
 
 
 class AgentNormalizationOperator(OperatorModule):
-    """Center coordinates on ego vehicle and rotate to ego heading frame.
+    """Center coordinates on ego vehicle and rotate to ego heading frame."""
 
-    Translates all positions so ego is at origin, rotates so ego faces +x,
-    and adjusts headings and velocities accordingly. Operates on WOD
-    scenario dicts with state/all/* arrays, and on the roadgraph geometry
-    (roadgraph_samples/{xyz,dir}) when present so the map shares the agent
-    frame. The transform is idempotent: re-normalizing a normalized scene
-    (ego already at the origin with zero heading) is a no-op.
-    """
-
-    config: AgentNormalizationConfig
+    def __init__(
+        self,
+        config: AgentNormalizationConfig,
+        *,
+        rngs: nnx.Rngs | None = None,
+        name: str | None = None,
+    ) -> None:
+        """Initialize normalization operator."""
+        super().__init__(config, rngs=rngs, name=name)
+        self._cfg = config
 
     def apply(
         self,
-        data: PyTree,
-        state: PyTree,
-        metadata: dict[str, Any] | None,
+        element: Element,
         key: jax.Array | None = None,
         stats: dict[str, Any] | None = None,
-    ) -> tuple[PyTree, PyTree, dict[str, Any] | None]:
-        """Apply ego-centric normalization.
-
-        Centers all coordinates on the SDC position at current_step_idx and
-        rotates into the SDC heading frame so that ego faces +x direction.
-
-        Args:
-            data: Raw WOD scenario dict with state/all/* arrays.
-            state: Pass-through state dict.
-            metadata: Pass-through metadata dict.
-            key: Unused; the operator is deterministic.
-            stats: Unused.
-
-        Returns:
-            Tuple of (normalized_data, state, metadata).
-        """
+    ) -> Element:
+        """Apply ego-centric normalization."""
+        del key, stats
+        data = element.data
         result = dict(data)
-        t = self.config.current_step_idx
+        t = self._cfg.current_step_idx
 
         sdc_idx, ego_x, ego_y = _get_ego_position(data, t)
         ego_yaw = jnp.asarray(data[STATE_BBOX_YAW])[sdc_idx, t]
@@ -119,16 +107,13 @@ class AgentNormalizationOperator(OperatorModule):
         result[STATE_X] = x_centered * cos_yaw - y_centered * sin_yaw
         result[STATE_Y] = x_centered * sin_yaw + y_centered * cos_yaw
 
-        result[STATE_BBOX_YAW] = jnp.asarray(data[STATE_BBOX_YAW]) - ego_yaw
+        result[STATE_BBOX_YAW] = wrap_angle(jnp.asarray(data[STATE_BBOX_YAW]) - ego_yaw)
 
         vx = jnp.asarray(data[STATE_VELOCITY_X])
         vy = jnp.asarray(data[STATE_VELOCITY_Y])
         result[STATE_VELOCITY_X] = vx * cos_yaw - vy * sin_yaw
         result[STATE_VELOCITY_Y] = vx * sin_yaw + vy * cos_yaw
 
-        # Roadgraph geometry shares the state frame, so recentre and rotate it
-        # too when present; otherwise the map stays in world coordinates while
-        # the agents are ego-centred, and map cropping/encoding break.
         if ROADGRAPH_XYZ in data:
             xyz = jnp.asarray(data[ROADGRAPH_XYZ])
             rg_x = xyz[:, 0] - ego_x
@@ -150,7 +135,7 @@ class AgentNormalizationOperator(OperatorModule):
                 .set(d_x * sin_yaw + d_y * cos_yaw)
             )
 
-        return result, state, metadata
+        return element.replace(data=result)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -167,52 +152,42 @@ class MapCroppingConfig(OperatorConfig):
 
 
 class MapCroppingOperator(OperatorModule):
-    """Crop roadgraph samples to a radius around the ego vehicle.
+    """Crop roadgraph samples to a radius around the ego vehicle."""
 
-    Marks roadgraph points beyond crop_radius from the SDC position
-    at current_step_idx as invalid (valid=0).
-    """
-
-    config: MapCroppingConfig
+    def __init__(
+        self,
+        config: MapCroppingConfig,
+        *,
+        rngs: nnx.Rngs | None = None,
+        name: str | None = None,
+    ) -> None:
+        """Initialize map cropping operator."""
+        super().__init__(config, rngs=rngs, name=name)
+        self._cfg = config
 
     def apply(
         self,
-        data: PyTree,
-        state: PyTree,
-        metadata: dict[str, Any] | None,
+        element: Element,
         key: jax.Array | None = None,
         stats: dict[str, Any] | None = None,
-    ) -> tuple[PyTree, PyTree, dict[str, Any] | None]:
-        """Crop map to radius around ego.
-
-        Computes Euclidean distance from each roadgraph point to the SDC
-        position and marks points beyond crop_radius as invalid.
-
-        Args:
-            data: Raw WOD scenario dict with roadgraph_samples/* and state/* arrays.
-            state: Pass-through state dict.
-            metadata: Pass-through metadata dict.
-            key: Unused; the operator is deterministic.
-            stats: Unused.
-
-        Returns:
-            Tuple of (cropped_data, state, metadata).
-        """
-        result = dict(data)
-        t = self.config.current_step_idx
+    ) -> Element:
+        """Crop map to radius around ego."""
+        del key, stats
+        data = element.data
+        t = self._cfg.current_step_idx
 
         _, ego_x, ego_y = _get_ego_position(data, t)
 
         xyz = jnp.asarray(data[ROADGRAPH_XYZ])
         dx = xyz[:, 0] - ego_x
         dy = xyz[:, 1] - ego_y
-        dist = jnp.sqrt(dx**2 + dy**2)
+        dist = safe_hypot(dx, dy)
 
-        within_radius = (dist <= self.config.crop_radius).astype(jnp.int64)
+        within_radius = (dist <= self._cfg.crop_radius).astype(jnp.int64)
         existing_valid = jnp.asarray(data[ROADGRAPH_VALID]).flatten()
-        result[ROADGRAPH_VALID] = (existing_valid * within_radius).reshape(-1, 1)
-
-        return result, state, metadata
+        return element.update_data(
+            {ROADGRAPH_VALID: (existing_valid * within_radius).reshape(-1, 1)}
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -229,48 +204,38 @@ class TemporalStackingConfig(OperatorConfig):
 
 
 class TemporalStackingOperator(OperatorModule):
-    """Stack historical timesteps into a feature vector.
+    """Stack historical timesteps into a feature vector."""
 
-    Extracts the first history_steps from temporal arrays and concatenates
-    them into a single feature dimension. Also separates future steps into
-    dedicated output fields.
-    """
-
-    config: TemporalStackingConfig
+    def __init__(
+        self,
+        config: TemporalStackingConfig,
+        *,
+        rngs: nnx.Rngs | None = None,
+        name: str | None = None,
+    ) -> None:
+        """Initialize temporal stacking operator."""
+        super().__init__(config, rngs=rngs, name=name)
+        self._cfg = config
 
     def apply(
         self,
-        data: PyTree,
-        state: PyTree,
-        metadata: dict[str, Any] | None,
+        element: Element,
         key: jax.Array | None = None,
         stats: dict[str, Any] | None = None,
-    ) -> tuple[PyTree, PyTree, dict[str, Any] | None]:
-        """Stack history and separate future.
-
-        For each feature field, extracts history_steps into a concatenated
-        stacked_history array and remaining steps into future_* fields.
-
-        Args:
-            data: Raw WOD scenario dict with temporal feature arrays.
-            state: Pass-through state dict.
-            metadata: Pass-through metadata dict.
-            key: Unused; the operator is deterministic.
-            stats: Unused.
-
-        Returns:
-            Tuple of (stacked_data, state, metadata).
-        """
-        result = dict(data)
-        h = self.config.history_steps
+    ) -> Element:
+        """Stack history and separate future."""
+        del key, stats
+        data = element.data
+        updates: dict[str, Any] = {}
+        h = self._cfg.history_steps
 
         history_parts: list[jnp.ndarray] = []
-        for field_name in self.config.feature_fields:
+        for field_name in self._cfg.feature_fields:
             arr = jnp.asarray(data[field_name])
             history_parts.append(arr[:, :h])
             future_key = f"future_{field_name.split('/')[-1]}"
-            result[future_key] = arr[:, h:]
+            updates[future_key] = arr[:, h:]
 
-        result[STACKED_HISTORY] = jnp.concatenate(history_parts, axis=-1)
+        updates[STACKED_HISTORY] = jnp.concatenate(history_parts, axis=-1)
 
-        return result, state, metadata
+        return element.update_data(updates)

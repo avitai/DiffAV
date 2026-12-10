@@ -32,6 +32,7 @@ import jax.numpy as jnp
 import numpy as np
 from calibrax.core.models import Metric, Point, Run
 from calibrax.exporters import PublicationGenerator
+from flax import nnx
 
 from diffav.alignment.scenario_steering import ScenarioSteeringConfig, SteeringStrategy
 from diffav.alignment.steering_spine import candidate_offroad_fractions
@@ -164,18 +165,19 @@ def run_steering_bakeoff(config: BakeoffConfig) -> list[BakeoffCell]:
     Returns:
         One ``BakeoffCell`` per (strategy, strength) pair, in grid order.
     """
-    miner = create_scenario_miner(config.miner_config)
+    base_key = jax.random.key(config.seed)
+    init_key, sample_key = jax.random.split(base_key)
+    miner = create_scenario_miner(config.miner_config, rngs=nnx.Rngs(params=init_key))
     road_edges = _probe_road_edges()
     physics_loss = DiffAVPhysicsLoss()
     metametric = WosacMetametric()
-    base_key = jax.random.key(config.seed)
 
     reference = _stack_rollouts(
         miner.generate(
             config.target_scenario,
             "medium",
             count=config.num_rollouts,
-            key=jax.random.fold_in(base_key, 0),
+            key=jax.random.fold_in(sample_key, 0),
         )
     )
 

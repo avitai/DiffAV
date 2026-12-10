@@ -10,7 +10,11 @@ from diffav.physics.kinematics import (
     compute_kinematic_validity,
     KinematicValidationResult,
 )
-from diffav.physics.losses import DiffAVPhysicsConfig, DiffAVPhysicsLoss
+from diffav.physics.losses import (
+    DiffAVPhysicsConfig,
+    DiffAVPhysicsLoss,
+    PhysicsWeightSchedule,
+)
 
 
 __all__ = [
@@ -24,4 +28,5 @@ __all__ = [
     "KinematicValidationResult",
     "DiffAVPhysicsConfig",
     "DiffAVPhysicsLoss",
+    "PhysicsWeightSchedule",
 ]

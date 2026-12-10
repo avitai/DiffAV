@@ -7,15 +7,25 @@ TFRecords required.
 
 from __future__ import annotations
 
+import gzip
+import struct
+from pathlib import Path
 from typing import Any, cast
 
+import google_crc32c
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from datarax.typing import Element
+from datarax.core.data_source import RecordIdentity
+from datarax.core.element_batch import Element
+from datarax.core.index_words import low_words
 
 from diffav.core.types import DatasetMode
-from diffav.data.wod_source import WODSource, WODSourceConfig
+from diffav.data.wod_source import (
+    decode_example_wire_bytes,
+    WODSource,
+    WODSourceConfig,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -125,20 +135,20 @@ class TestWODSource:
 
     def test_construction_from_dicts(
         self,
-        raw_wod_dict: dict,
+        raw_wod_dict: dict[str, Any],
     ) -> None:
         """WODSource can be constructed from pre-loaded raw dicts."""
         cfg = WODSourceConfig(wod_path="/mock", split="train", max_agents=32)
         source = WODSource(config=cfg, raw_scenarios=[raw_wod_dict])
         assert len(source) == 1
 
-    def test_len(self, raw_wod_dict: dict) -> None:
+    def test_len(self, raw_wod_dict: dict[str, Any]) -> None:
         """__len__ returns the number of loaded scenarios."""
         cfg = WODSourceConfig(wod_path="/mock", split="train", max_agents=32)
         source = WODSource(config=cfg, raw_scenarios=[raw_wod_dict, raw_wod_dict])
         assert len(source) == 2
 
-    def test_getitem_returns_element(self, raw_wod_dict: dict) -> None:
+    def test_getitem_returns_element(self, raw_wod_dict: dict[str, Any]) -> None:
         """__getitem__ returns a datarax Element wrapping the scenario."""
         cfg = WODSourceConfig(wod_path="/mock", split="train", max_agents=32)
         source = WODSource(config=cfg, raw_scenarios=[raw_wod_dict])
@@ -146,25 +156,24 @@ class TestWODSource:
         assert isinstance(elem, Element)
         assert "state/all/x" in elem.data
 
-    def test_getitem_metadata(self, raw_wod_dict: dict) -> None:
-        """Element metadata contains scenario index and ID."""
+    def test_getitem_index_and_host_provenance(self, raw_wod_dict: dict[str, Any]) -> None:
+        """Element index and WODSource host provenance expose scenario index and ID."""
         cfg = WODSourceConfig(wod_path="/mock", split="train", max_agents=32)
         source = WODSource(config=cfg, raw_scenarios=[raw_wod_dict])
         elem = source[0]
         assert elem is not None
-        assert elem.metadata is not None
-        assert elem.metadata.index == 0
-        assert elem.metadata.entry_key == "test_scenario_001"
-        assert elem.metadata.source_info is not None
-        assert elem.metadata.source_info["split"] == "train"
+        assert elem.index is not None
+        assert int(low_words(jnp.asarray(elem.index)[None, :], len(source))[0]) == 0
+        assert source.scenario_id_for(0) == "test_scenario_001"
+        assert source.record_identity is RecordIdentity.INDEXED
 
-    def test_getitem_out_of_bounds(self, raw_wod_dict: dict) -> None:
+    def test_getitem_out_of_bounds(self, raw_wod_dict: dict[str, Any]) -> None:
         """__getitem__ returns None for out-of-bounds (datarax convention)."""
         cfg = WODSourceConfig(wod_path="/mock", split="train", max_agents=32)
         source = WODSource(config=cfg, raw_scenarios=[raw_wod_dict])
         assert source[5] is None
 
-    def test_iter_yields_elements(self, raw_wod_dict: dict) -> None:
+    def test_iter_yields_elements(self, raw_wod_dict: dict[str, Any]) -> None:
         """__iter__/__next__ yields Element objects."""
         cfg = WODSourceConfig(wod_path="/mock", split="train", max_agents=32)
         source = WODSource(config=cfg, raw_scenarios=[raw_wod_dict, raw_wod_dict])
@@ -173,7 +182,7 @@ class TestWODSource:
         assert all(isinstance(e, Element) for e in elements)
         assert "state/all/x" in elements[0].data
 
-    def test_iter_resets(self, raw_wod_dict: dict) -> None:
+    def test_iter_resets(self, raw_wod_dict: dict[str, Any]) -> None:
         """Calling __iter__ again resets the iteration."""
         cfg = WODSourceConfig(wod_path="/mock", split="train", max_agents=32)
         source = WODSource(config=cfg, raw_scenarios=[raw_wod_dict])
@@ -181,7 +190,7 @@ class TestWODSource:
         second_pass = list(source)
         assert len(first_pass) == len(second_pass) == 1
 
-    def test_config_accessible(self, raw_wod_dict: dict) -> None:
+    def test_config_accessible(self, raw_wod_dict: dict[str, Any]) -> None:
         """Source exposes its config."""
         cfg = WODSourceConfig(wod_path="/mock", split="val", max_agents=16)
         source = WODSource(config=cfg, raw_scenarios=[raw_wod_dict])
@@ -195,7 +204,7 @@ class TestWODSource:
         assert len(source) == 0
         assert list(source) == []
 
-    def test_reset(self, raw_wod_dict: dict) -> None:
+    def test_reset(self, raw_wod_dict: dict[str, Any]) -> None:
         """reset() allows re-iteration."""
         cfg = WODSourceConfig(wod_path="/mock", split="train", max_agents=32)
         source = WODSource(config=cfg, raw_scenarios=[raw_wod_dict])
@@ -203,7 +212,7 @@ class TestWODSource:
         source.reset()
         assert len(list(source)) == 1
 
-    def test_get_batch(self, raw_wod_dict: dict) -> None:
+    def test_get_batch(self, raw_wod_dict: dict[str, Any]) -> None:
         """get_batch returns a list of Elements."""
         cfg = WODSourceConfig(wod_path="/mock", split="train", max_agents=32)
         source = WODSource(config=cfg, raw_scenarios=[raw_wod_dict, raw_wod_dict, raw_wod_dict])
@@ -211,28 +220,29 @@ class TestWODSource:
         assert len(batch) == 2
         assert all(isinstance(e, Element) for e in batch)
 
-    def test_get_by_scenario_id(self, raw_wod_dict: dict) -> None:
+    def test_get_by_scenario_id(self, raw_wod_dict: dict[str, Any]) -> None:
         """get_by_scenario_id returns the matching Element."""
         cfg = WODSourceConfig(wod_path="/mock", split="train", max_agents=32)
         source = WODSource(config=cfg, raw_scenarios=[raw_wod_dict])
         elem = source.get_by_scenario_id("test_scenario_001")
         assert isinstance(elem, Element)
-        assert elem.metadata is not None
-        assert elem.metadata.entry_key == "test_scenario_001"
+        assert elem.index is not None
+        assert int(low_words(jnp.asarray(elem.index)[None, :], len(source))[0]) == 0
+        assert source.scenario_id_for(0) == "test_scenario_001"
 
-    def test_get_by_scenario_id_not_found(self, raw_wod_dict: dict) -> None:
+    def test_get_by_scenario_id_not_found(self, raw_wod_dict: dict[str, Any]) -> None:
         """get_by_scenario_id returns None when not found."""
         cfg = WODSourceConfig(wod_path="/mock", split="train", max_agents=32)
         source = WODSource(config=cfg, raw_scenarios=[raw_wod_dict])
         assert source.get_by_scenario_id("nonexistent") is None
 
-    def test_scenario_ids_property(self, raw_wod_dict: dict) -> None:
+    def test_scenario_ids_property(self, raw_wod_dict: dict[str, Any]) -> None:
         """scenario_ids property lists all loaded IDs."""
         cfg = WODSourceConfig(wod_path="/mock", split="train", max_agents=32)
         source = WODSource(config=cfg, raw_scenarios=[raw_wod_dict])
         assert len(source.scenario_ids) == 1
 
-    def test_repr(self, raw_wod_dict: dict) -> None:
+    def test_repr(self, raw_wod_dict: dict[str, Any]) -> None:
         """__repr__ includes mode, split, and scenario count."""
         cfg = WODSourceConfig(wod_path="/mock", split="val", max_agents=32)
         source = WODSource(config=cfg, raw_scenarios=[raw_wod_dict])
@@ -240,7 +250,7 @@ class TestWODSource:
         assert "val" in r
         assert "eager" in r
 
-    def test_epoch_increments_on_iter(self, raw_wod_dict: dict) -> None:
+    def test_epoch_increments_on_iter(self, raw_wod_dict: dict[str, Any]) -> None:
         """Epoch counter increments on each __iter__ call."""
         cfg = WODSourceConfig(wod_path="/mock", split="train", max_agents=32)
         source = WODSource(config=cfg, raw_scenarios=[raw_wod_dict])
@@ -256,7 +266,7 @@ class TestWODSource:
 # ---------------------------------------------------------------------------
 
 
-def _scenario_variant(raw_wod_dict: dict, index: int) -> dict:
+def _scenario_variant(raw_wod_dict: dict[str, Any], index: int) -> dict[str, Any]:
     """Return a copy of the mock scenario with distinct x values and ID."""
     variant = dict(raw_wod_dict)
     variant["state/all/x"] = raw_wod_dict["state/all/x"] + float(index) * 100.0
@@ -268,7 +278,7 @@ class TestWODSourceIndexedAccess:
     """Tests for the stateless get_batch_at / element_spec contract."""
 
     @pytest.fixture()
-    def source(self, raw_wod_dict: dict) -> WODSource:
+    def source(self, raw_wod_dict: dict[str, Any]) -> WODSource:
         """Eager source with three distinguishable scenarios."""
         cfg = WODSourceConfig(wod_path="/mock", split="train", max_agents=32)
         scenarios = [_scenario_variant(raw_wod_dict, i) for i in range(3)]
@@ -308,22 +318,28 @@ class TestWODSourceIndexedAccess:
         assert "scenario/id" not in batch
 
     def test_get_batch_at_values_match_scenarios(
-        self, source: WODSource, raw_wod_dict: dict
+        self, source: WODSource, raw_wod_dict: dict[str, Any]
     ) -> None:
         """Rows come from the scenarios at the requested logical positions."""
         batch = source.get_batch_at(1, 2)
         expected_row0 = raw_wod_dict["state/all/x"] + 100.0
         expected_row1 = raw_wod_dict["state/all/x"] + 200.0
-        np.testing.assert_allclose(np.asarray(batch["state/all/x"][0]), expected_row0)
-        np.testing.assert_allclose(np.asarray(batch["state/all/x"][1]), expected_row1)
+        # Pure indexed slice extraction without arithmetic (0 ULP).
+        np.testing.assert_array_equal(np.asarray(batch["state/all/x"][0]), expected_row0)
+        np.testing.assert_array_equal(np.asarray(batch["state/all/x"][1]), expected_row1)
 
-    def test_get_batch_at_wraps_around(self, source: WODSource, raw_wod_dict: dict) -> None:
+    def test_get_batch_at_wraps_around(
+        self,
+        source: WODSource,
+        raw_wod_dict: dict[str, Any],
+    ) -> None:
         """Indices wrap modulo the dataset length."""
         batch = source.get_batch_at(2, 2)
         expected_row0 = raw_wod_dict["state/all/x"] + 200.0
         expected_row1 = raw_wod_dict["state/all/x"]
-        np.testing.assert_allclose(np.asarray(batch["state/all/x"][0]), expected_row0)
-        np.testing.assert_allclose(np.asarray(batch["state/all/x"][1]), expected_row1)
+        # Pure modulo-indexed slice extraction without arithmetic (0 ULP).
+        np.testing.assert_array_equal(np.asarray(batch["state/all/x"][0]), expected_row0)
+        np.testing.assert_array_equal(np.asarray(batch["state/all/x"][1]), expected_row1)
 
     def test_get_batch_at_stateless(self, source: WODSource) -> None:
         """Repeated calls return identical data and do not advance iteration state."""
@@ -356,10 +372,10 @@ class TestWODSourceIndexedAccess:
         spec = source.element_spec()
         batch = source.get_batch_at(0, 1)
         assert set(spec) == set(batch)
-        for key, struct in spec.items():
-            assert isinstance(struct, jax.ShapeDtypeStruct)
-            assert batch[key].shape == (1, *struct.shape), key
-            assert batch[key].dtype == struct.dtype, key
+        for key, item_spec in spec.items():
+            assert isinstance(item_spec, jax.ShapeDtypeStruct)
+            assert batch[key].shape == (1, *item_spec.shape), key
+            assert batch[key].dtype == item_spec.dtype, key
 
     def test_element_spec_empty_raises(self) -> None:
         """An empty eager source cannot derive a spec."""
@@ -384,14 +400,17 @@ class TestFeaturesDescriptionCache:
 
     def test_features_description_built_once(
         self,
-        raw_wod_dict: dict,
+        raw_wod_dict: dict[str, Any],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Repeated schema requests reuse one built description."""
         calls = {"count": 0}
         sentinel = {"schema": "sentinel"}
 
-        def fake_builder(max_num_objects: int = 0, max_num_rg_points: int = 0) -> dict:
+        def fake_builder(
+            max_num_objects: int = 0,
+            max_num_rg_points: int = 0,
+        ) -> dict[str, Any]:
             del max_num_objects, max_num_rg_points
             calls["count"] += 1
             return sentinel
@@ -400,9 +419,105 @@ class TestFeaturesDescriptionCache:
         cfg = WODSourceConfig(wod_path="/mock", split="train", max_agents=32)
         source = WODSource(config=cfg, raw_scenarios=[raw_wod_dict])
 
-        first = source._features_description()
-        second = source._features_description()
+        first = source._features_description()  # pyright: ignore[reportPrivateUsage]
+        second = source._features_description()  # pyright: ignore[reportPrivateUsage]
 
         assert first is sentinel
         assert second is sentinel
         assert calls["count"] == 1
+
+
+def _masked_crc32c(data: bytes) -> int:
+    crc = int(google_crc32c.value(data))
+    return (((crc >> 15) | (crc << 17)) + 0xA282EAD8) & 0xFFFFFFFF
+
+
+def _tfrecord_frame(payload: bytes) -> bytes:
+    length_bytes = struct.pack("<Q", len(payload))
+    return (
+        length_bytes
+        + struct.pack("<I", _masked_crc32c(length_bytes))
+        + payload
+        + struct.pack("<I", _masked_crc32c(payload))
+    )
+
+
+def _encode_varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _encode_len_field(field_num: int, payload: bytes) -> bytes:
+    return _encode_varint((field_num << 3) | 2) + _encode_varint(len(payload)) + payload
+
+
+def _minimal_example_bytes(scenario_id: str) -> bytes:
+    bytes_list = _encode_len_field(1, scenario_id.encode("utf-8"))
+    feature = _encode_len_field(1, bytes_list)
+    entry = _encode_len_field(1, b"scenario/id") + _encode_len_field(2, feature)
+    features = _encode_len_field(1, entry)
+    return _encode_len_field(1, features)
+
+
+class TestWODSourceIntegrityAndCompression:
+    """Verify GZIP auto-decompression, CRC32C verification, and protobuf bounds checks."""
+
+    def test_gzip_compressed_tfrecord_shard_reads_cleanly(self, tmp_path: Path) -> None:
+        from tests.adapters.test_wod_decoupling import (
+            _write_synthetic_wod_tfrecord,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        raw_shard = tmp_path / "raw.tfrecord"
+        _write_synthetic_wod_tfrecord(raw_shard)
+        shard = tmp_path / "validation" / "part-00000.tfrecord.gz"
+        shard.parent.mkdir(parents=True, exist_ok=True)
+        shard.write_bytes(gzip.compress(raw_shard.read_bytes()))
+
+        source = WODSource(
+            WODSourceConfig(
+                wod_path=str(tmp_path),
+                split="val",
+                mode=DatasetMode.EAGER,
+                max_agents=4,
+                max_num_rg_points=16,
+            )
+        )
+        assert len(source) == 2
+        assert source.scenario_id_for(0) == "tf_free_scene_0"
+        assert source.scenario_id_for(1) == "tf_free_scene_1"
+
+    def test_corrupted_crc32c_payload_raises_value_error(self, tmp_path: Path) -> None:
+        shard = tmp_path / "validation" / "part-00000.tfrecord"
+        shard.parent.mkdir(parents=True, exist_ok=True)
+        frame = bytearray(_tfrecord_frame(_minimal_example_bytes("bad_crc_scene")))
+        # Flip one bit inside the payload after the 12-byte header.
+        frame[14] ^= 0xFF
+        shard.write_bytes(bytes(frame))
+
+        with pytest.raises(ValueError, match="CRC"):
+            WODSource(
+                WODSourceConfig(
+                    wod_path=str(tmp_path),
+                    split="val",
+                    mode=DatasetMode.EAGER,
+                    max_agents=2,
+                    max_num_rg_points=4,
+                )
+            )
+
+    def test_truncated_packed_float_list_raises_value_error(self) -> None:
+        # Declare 8 bytes of packed floats in FloatList, but supply only 5 bytes.
+        bad_float_list = _encode_varint((1 << 3) | 2) + _encode_varint(8) + b"\x00\x00\x80\x3f\x00"
+        feature = _encode_len_field(2, bad_float_list)
+        entry = _encode_len_field(1, b"state/current/x") + _encode_len_field(2, feature)
+        features = _encode_len_field(1, entry)
+        example = _encode_len_field(1, features)
+        with pytest.raises(ValueError, match="Truncated"):
+            decode_example_wire_bytes(example)

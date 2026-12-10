@@ -7,17 +7,44 @@ soft momentum-variation regularizer.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import cast
 
 import jax
 import jax.numpy as jnp
 from opifex.core.physics.losses import AdaptiveWeightScheduler
+from substrax.math import safe_norm
 
 from diffav.core.config import validate_positive
 from diffav.core.geometry import RoadEdges, signed_distances_to_road_edges
 from diffav.core.types import PhysicsScheduleType
 from diffav.physics.kinematics import BicycleModelConfig, BicycleModelConstraint
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PhysicsWeightSchedule:
+    """Curriculum schedule configuration for adaptive physics loss weighting.
+
+    Attributes:
+        enabled: Enable adaptive physics weight scheduling.
+        schedule_type: Weight schedule type (``"exponential"`` or ``"linear"``).
+        initial_weight: Starting weight for physics loss.
+        final_weight: Final weight for physics loss.
+        transition_epochs: Epochs over which weight transitions.
+    """
+
+    enabled: bool = True
+    schedule_type: PhysicsScheduleType = PhysicsScheduleType.EXPONENTIAL
+    initial_weight: float = 0.01
+    final_weight: float = 1.0
+    transition_epochs: int = 100
+
+    def __post_init__(self) -> None:
+        """Validate curriculum schedule constraints."""
+        PhysicsScheduleType(self.schedule_type)
+        validate_positive("initial_physics_weight", self.initial_weight)
+        validate_positive("final_physics_weight", self.final_weight)
+        validate_positive("transition_epochs", self.transition_epochs)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -29,22 +56,9 @@ class DiffAVPhysicsConfig:
         collision_weight: Weight for pairwise collision penalty.
         collision_threshold: Minimum safe distance between agents (metres).
         road_boundary_weight: Weight for road boundary violation.
-        offroad_chunk_size: Optional polyline-chunk size bounding peak memory of
-            the boundary term's closest-segment search (see
-            :func:`~diffav.core.geometry.signed_distance_to_polylines`). The
-            penalty is independent of it; ``None`` evaluates every road-edge
-            polyline at once. Set it (e.g. 8) when the exact full-resolution
-            boundary would otherwise exceed device memory in a batched step.
-        adaptive_weighting: Enable adaptive physics weight scheduling.
-        schedule_type: Weight schedule type (``"exponential"`` or ``"linear"``).
-        initial_physics_weight: Starting weight for physics loss.
-        final_physics_weight: Final weight for physics loss.
-        transition_epochs: Epochs over which weight transitions.
-        momentum_variation_weight: Weight for the momentum-variation penalty, a
-            soft regularizer that discourages large swings in the scene's total
-            momentum over time. This is a smoothness prior, not a physical
-            conservation law (traffic momentum is not conserved under tire and
-            road forces).
+        offroad_chunk_size: Optional polyline-chunk size bounding peak memory.
+        momentum_variation_weight: Weight for the momentum-variation penalty.
+        weight_schedule: Curriculum schedule for adaptive physics weighting.
     """
 
     kinematic_weight: float = 1.0
@@ -52,12 +66,8 @@ class DiffAVPhysicsConfig:
     collision_threshold: float = 2.0
     road_boundary_weight: float = 1.0
     offroad_chunk_size: int | None = None
-    adaptive_weighting: bool = True
-    schedule_type: PhysicsScheduleType = PhysicsScheduleType.EXPONENTIAL
-    initial_physics_weight: float = 0.01
-    final_physics_weight: float = 1.0
-    transition_epochs: int = 100
     momentum_variation_weight: float = 0.1
+    weight_schedule: PhysicsWeightSchedule = field(default_factory=PhysicsWeightSchedule)
 
     def __post_init__(self) -> None:
         """Validate configuration constraints."""
@@ -74,10 +84,6 @@ class DiffAVPhysicsConfig:
         if self.offroad_chunk_size is not None and self.offroad_chunk_size <= 0:
             msg = f"offroad_chunk_size must be positive when set, got {self.offroad_chunk_size}"
             raise ValueError(msg)
-        PhysicsScheduleType(self.schedule_type)
-        validate_positive("initial_physics_weight", self.initial_physics_weight)
-        validate_positive("final_physics_weight", self.final_physics_weight)
-        validate_positive("transition_epochs", self.transition_epochs)
         if self.momentum_variation_weight < 0:
             msg = (
                 f"momentum_variation_weight must be non-negative, "
@@ -107,12 +113,13 @@ class DiffAVPhysicsLoss:
 
         # Adaptive weight scheduler (opifex) — the sole shared building block.
         self._scheduler: AdaptiveWeightScheduler | None = None
-        if self.config.adaptive_weighting:
+        schedule = self.config.weight_schedule
+        if schedule.enabled:
             self._scheduler = AdaptiveWeightScheduler(
-                schedule_type=self.config.schedule_type,
-                initial_physics_weight=self.config.initial_physics_weight,
-                final_physics_weight=self.config.final_physics_weight,
-                transition_epochs=self.config.transition_epochs,
+                schedule_type=schedule.schedule_type,
+                initial_physics_weight=schedule.initial_weight,
+                final_physics_weight=schedule.final_weight,
+                transition_epochs=schedule.transition_epochs,
             )
 
     def compute_loss(
@@ -155,7 +162,7 @@ class DiffAVPhysicsLoss:
         boundary_loss = self._compute_boundary_loss(trajectories, road_edges, valid_mask)
 
         # Momentum conservation
-        momentum_loss = self._compute_momentum_loss(trajectories)
+        momentum_loss = self._compute_momentum_loss(trajectories, valid_mask)
 
         # Get physics weight for this epoch
         physics_weight = self.get_current_weight(epoch)
@@ -221,23 +228,24 @@ class DiffAVPhysicsLoss:
         # Pairwise distances: (num_agents, num_agents, future_steps)
         # positions[:, None] => (A, 1, T, 2), positions[None, :] => (1, A, T, 2)
         diff = positions[:, None, :, :] - positions[None, :, :, :]
-        dist = jnp.sqrt(jnp.sum(diff**2, axis=-1) + 1e-8)
+        dist = safe_norm(diff, axis=-1)
 
         # Soft penalty: max(0, threshold - dist)^2
         penalty = jnp.maximum(0.0, self.config.collision_threshold - dist) ** 2
 
         # Zero out self-pairs.
-        self_mask = 1.0 - jnp.eye(num_agents)[:, :, None]
-        penalty = penalty * self_mask
+        not_self = ~jnp.eye(num_agents, dtype=bool)[:, :, None]
+        penalty = jnp.where(not_self, penalty, 0.0)
 
         if valid_mask is None:
             # Mean over all ordered pairs and timesteps.
             return jnp.sum(penalty) / (num_agents * (num_agents - 1) * positions.shape[1])
 
         # A pair contributes at step t only when both agents are valid there.
-        agent_step = valid_mask.astype(penalty.dtype)
-        pair_valid = agent_step[:, None, :] * agent_step[None, :, :] * self_mask
-        return jnp.sum(penalty * pair_valid) / jnp.maximum(jnp.sum(pair_valid), 1.0)
+        step_bool = valid_mask.astype(bool)
+        pair_bool = step_bool[:, None, :] & step_bool[None, :, :] & not_self
+        pair_valid = pair_bool.astype(penalty.dtype)
+        return jnp.sum(jnp.where(pair_bool, penalty, 0.0)) / jnp.maximum(jnp.sum(pair_valid), 1.0)
 
     def _compute_boundary_loss(
         self,
@@ -269,18 +277,25 @@ class DiffAVPhysicsLoss:
         penalty = jnp.maximum(signed, 0.0) ** 2
         if valid_mask is None:
             return jnp.mean(penalty)
-        mask = valid_mask.reshape(-1).astype(penalty.dtype)
-        return jnp.sum(penalty * mask) / jnp.maximum(jnp.sum(mask), 1.0)
+        mask_bool = valid_mask.reshape(-1).astype(bool)
+        mask = mask_bool.astype(penalty.dtype)
+        return jnp.sum(jnp.where(mask_bool, penalty, 0.0)) / jnp.maximum(jnp.sum(mask), 1.0)
 
-    def _compute_momentum_loss(self, trajectories: jax.Array) -> jax.Array:
+    def _compute_momentum_loss(
+        self,
+        trajectories: jax.Array,
+        valid_mask: jax.Array | None = None,
+    ) -> jax.Array:
         """Compute the momentum-variation penalty.
 
         Penalizes the variance over time of the scene's total momentum — a soft
-        smoothness prior discouraging large collective momentum swings. This is
-        a regularizer, not a physical conservation law.
+        smoothness prior discouraging large collective momentum swings. Padded
+        agents and invalid timesteps are masked via ``double-where`` so they
+        contribute zero momentum and zero gradient.
 
         Args:
             trajectories: Shape ``(num_agents, future_steps, 4)``.
+            valid_mask: Optional per-step validity ``(num_agents, future_steps)``.
 
         Returns:
             Scalar momentum-variation loss (zero when the weight is disabled).
@@ -288,15 +303,25 @@ class DiffAVPhysicsLoss:
         if self.config.momentum_variation_weight <= 0:
             return jnp.array(0.0)
 
-        # Momentum = velocity * heading_direction per agent
-        velocity = trajectories[:, :, 3:4]  # (A, T, 1)
-        heading = trajectories[:, :, 2:3]  # (A, T, 1)
-        momentum = velocity * jnp.concatenate(
-            [jnp.cos(heading), jnp.sin(heading)], axis=-1
-        )  # (A, T, 2)
+        velocity = trajectories[:, :, 3:4]
+        heading = trajectories[:, :, 2:3]
+        momentum = velocity * jnp.concatenate([jnp.cos(heading), jnp.sin(heading)], axis=-1)
 
-        # Total momentum per timestep: (T, 2)
-        total_momentum = jnp.sum(momentum, axis=0)
+        if valid_mask is None:
+            total_momentum = jnp.sum(momentum, axis=0)
+            return jnp.mean(jnp.var(total_momentum, axis=0))
 
-        # Penalize variation over time in the scene's total momentum.
-        return jnp.mean(jnp.var(total_momentum, axis=0))
+        step_bool = valid_mask.astype(bool)
+        safe_momentum = jnp.where(step_bool[:, :, None], momentum, 0.0)
+        total_momentum = jnp.sum(safe_momentum, axis=0)
+        any_valid_t = jnp.any(step_bool, axis=0)
+        count_t = jnp.maximum(jnp.sum(any_valid_t.astype(total_momentum.dtype)), 1.0)
+        mean_mom = (
+            jnp.sum(jnp.where(any_valid_t[:, None], total_momentum, 0.0), axis=0, keepdims=True)
+            / count_t
+        )
+        var_mom = (
+            jnp.sum(jnp.where(any_valid_t[:, None], (total_momentum - mean_mom) ** 2, 0.0), axis=0)
+            / count_t
+        )
+        return jnp.mean(var_mom)

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from flax import nnx
+from substrax.testing.accuracy import assert_forward_error
 
 from diffav.core.types import TrajectoryPrediction
 from diffav.models.sampling_utils import stratified_timestep
@@ -38,9 +40,9 @@ class TestTrajectoryDiffusionConfig:
         cfg = TrajectoryDiffusionConfig()
         assert cfg.model_type == "diffusion"
         assert cfg.hidden_dim == 128
-        assert cfg.num_timesteps == 1000
-        assert cfg.loss_type == "mse"
-        assert cfg.noise_schedule_type == "cosine"
+        assert cfg.schedule.num_timesteps == 1000
+        assert cfg.schedule.loss_type == "mse"
+        assert cfg.schedule.noise_schedule_type == "cosine"
 
     def test_invalid_model_type(self) -> None:
         """Non-diffusion model_type raises."""
@@ -103,7 +105,7 @@ class TestQSample:
         traj, _ = _sample_data()
         noise = jax.random.normal(jax.random.key(0), traj.shape)
         noisy_t0 = model.q_sample(traj, 0, noise)
-        t_max = model.config.num_timesteps - 1
+        t_max = model.config.schedule.num_timesteps - 1
         noisy_tmax = model.q_sample(traj, t_max, noise)
         diff_t0 = jnp.mean(jnp.abs(noisy_t0 - traj))
         diff_tmax = jnp.mean(jnp.abs(noisy_tmax - traj))
@@ -114,7 +116,7 @@ class TestQSample:
         model = _make_model()
         traj, _ = _sample_data()
         noise = jax.random.normal(jax.random.key(0), traj.shape)
-        t_max = model.config.num_timesteps - 1
+        t_max = model.config.schedule.num_timesteps - 1
         noisy = model.q_sample(traj, t_max, noise)
         max_diff = jnp.max(jnp.abs(noisy - traj))
         assert max_diff > 0.5
@@ -269,7 +271,7 @@ class TestMaskedComputeLoss:
         mask = jnp.ones(traj.shape[:2])
         masked = model.compute_loss(traj, ctx, key=key, valid_mask=mask)
         unmasked = model.compute_loss(traj, ctx, key=key)
-        assert jnp.allclose(masked, unmasked)
+        assert_forward_error(masked, unmasked, condition=1.0, what="all-ones mask vs unmasked")
 
     def test_fully_invalid_agent_contributes_zero(self) -> None:
         """Zeroing an agent's mask row matches the loss over the valid rows only."""
@@ -352,7 +354,7 @@ class TestComputeLossAndPrediction:
         key = jax.random.key(42)
         loss_only = model.compute_loss(traj, ctx, key=key)
         loss_pair, _ = model.compute_loss_and_prediction(traj, ctx, key=key)
-        assert jnp.allclose(loss_only, loss_pair)
+        np.testing.assert_array_equal(np.asarray(loss_only), np.asarray(loss_pair))
 
     def test_prediction_carries_model_gradients(self) -> None:
         """Functions of the prediction differentiate w.r.t. model params."""
@@ -387,7 +389,7 @@ class TestComputeLossAndPrediction:
         """
         model = _make_model()
         traj, ctx = _sample_data()
-        num_timesteps = model.config.num_timesteps
+        num_timesteps = model.config.schedule.num_timesteps
         count = num_timesteps  # one stratum per bin
         for i in range(count):
             key = jax.random.fold_in(jax.random.key(5), i)
@@ -422,13 +424,13 @@ class TestComputeLossOutputs:
         """
         model = _make_model()
         traj, ctx = _sample_data()
-        num_timesteps = model.config.num_timesteps
+        num_timesteps = model.config.schedule.num_timesteps
         for i in (0, num_timesteps // 2, num_timesteps - 1):
             outputs = model.compute_loss_outputs(
                 traj, ctx, key=jax.random.key(3), timestep_stratum=(i, num_timesteps)
             )
             expected = model.noise_schedule.alphas_cumprod[i]
-            assert jnp.allclose(outputs.alpha_bar_t, expected)
+            np.testing.assert_array_equal(np.asarray(outputs.alpha_bar_t), np.asarray(expected))
 
     def test_alpha_bar_is_finite_scalar(self) -> None:
         """ᾱ_t is a finite scalar in (0, 1]."""
@@ -457,7 +459,7 @@ class TestSnrGammaWeighting:
         base = _make_model()
         weighted = _make_model(config=_small_config(snr_gamma=gamma))
         traj, ctx = _sample_data()
-        num_timesteps = base.config.num_timesteps
+        num_timesteps = base.config.schedule.num_timesteps
         for i in (0, num_timesteps // 2, num_timesteps - 1):
             key = jax.random.key(11)
             stratum = (i, num_timesteps)
@@ -645,7 +647,7 @@ class TestSampleScan:
 
         loop_key, init_key = jax.random.split(key)
         x_t = jax.random.normal(init_key, (num_agents, TEST_FUTURE, TEST_STATE_DIM))
-        for t_val in range(model.config.num_timesteps - 1, -1, -1):
+        for t_val in range(model.config.schedule.num_timesteps - 1, -1, -1):
             step_key = jax.random.fold_in(loop_key, t_val)
             x_t = model.p_sample_step(x_t, t_val, ctx, key=step_key)
 
@@ -735,7 +737,25 @@ class TestGuidance:
             guidance=GuidanceSpec(reward_fn=lambda x: jnp.sum(jnp.sqrt(x)), scale=10.0),
         )
         assert bool(jnp.all(jnp.isfinite(guided.trajectories)))
-        assert jnp.array_equal(plain.trajectories, guided.trajectories)
+        # Separately compiled lax.scan programs (with/without guidance ops) can differ
+        # by O(num_timesteps * eps_f32) due to XLA fusion; verify exact single-step skip
+        # and problem-conditioned forward error across the full scan.
+        assert_forward_error(
+            guided.trajectories,
+            plain.trajectories,
+            condition=float(model.config.schedule.num_timesteps),
+            what="nonfinite reward gradient skipped across reverse scan",
+        )
+        x0 = jnp.full((ctx.shape[0], model.config.future_steps, model.config.state_dim), -1.0)
+        plain_step = model.p_sample_step(x0, 1, ctx, key=key)
+        guided_step = model.p_sample_step(
+            x0,
+            1,
+            ctx,
+            key=key,
+            guidance=GuidanceSpec(reward_fn=lambda x: jnp.sum(jnp.sqrt(x)), scale=10.0),
+        )
+        assert jnp.array_equal(plain_step, guided_step)
 
     def test_guided_sampling_jit_compatible(self) -> None:
         """Guidance compiles under jit and keeps its directional effect.
@@ -781,7 +801,7 @@ class TestStateNormalization:
             _small_config(state_offsets=(0.0,) * 4, state_scales=(50.0, 0.0, 1.0, 1.0))
 
     def test_offsets_without_scales_raises(self) -> None:
-        with pytest.raises(ValueError, match="state_offsets"):
+        with pytest.raises(TypeError, match="scales"):
             _small_config(state_offsets=(0.0,) * 4)
 
     def test_sample_bounded_by_descaled_clip(self) -> None:
@@ -937,8 +957,8 @@ class TestPredictionType:
         noise = jax.random.normal(jax.random.key(1), x0.shape)
         t = jnp.asarray(3)
         x_t = model.q_sample(x0, t, noise)
-        target = model._prediction_target(x0, noise, t)
-        x0_hat = model._predict_x0_from_output(x_t, t, target)
+        target = model._prediction_target(x0, noise, t)  # pyright: ignore[reportPrivateUsage]
+        x0_hat = model._predict_x0_from_output(x_t, t, target)  # pyright: ignore[reportPrivateUsage]
         assert jnp.allclose(x0_hat, x0, atol=1e-4)
 
     @pytest.mark.parametrize("prediction_type", ["epsilon", "x0", "v"])
@@ -964,7 +984,10 @@ class TestPredictionType:
         model = _make_model(_small_config(prediction_type="x0"))
         x_t = jax.random.normal(jax.random.key(4), (TEST_AGENTS, TEST_FUTURE, TEST_STATE_DIM))
         output = jax.random.normal(jax.random.key(5), x_t.shape)
-        assert jnp.array_equal(model._predict_x0_from_output(x_t, jnp.asarray(2), output), output)
+        reconstructed = model._predict_x0_from_output(  # pyright: ignore[reportPrivateUsage]
+            x_t, jnp.asarray(2), output
+        )
+        assert jnp.array_equal(reconstructed, output)
 
 
 class TestTemperatureSampling:
@@ -990,7 +1013,7 @@ class TestTemperatureSampling:
         traj, ctx = _sample_data()
         a = model.p_sample_step(traj, 5, ctx, key=jax.random.key(1), temperature=0.0)
         b = model.p_sample_step(traj, 5, ctx, key=jax.random.key(2), temperature=0.0)
-        assert jnp.allclose(a, b)
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
     def test_temperature_scales_step_noise_std(self) -> None:
         """The per-step noise std scales linearly with temperature: halving the

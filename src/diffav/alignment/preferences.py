@@ -277,7 +277,7 @@ class PreferencePairBuilder:
         """
         all_pairs: list[PreferencePair] = []
         for i, (candidates, conditions) in enumerate(
-            zip(candidates_per_scene, conditions_per_scene)
+            zip(candidates_per_scene, conditions_per_scene, strict=True)
         ):
             ctx = scene_contexts[i] if scene_contexts is not None else None
             scores = self.score_candidates(candidates, conditions, **kwargs)

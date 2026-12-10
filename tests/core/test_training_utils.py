@@ -49,7 +49,8 @@ class TestNanSafeGradientsClean:
         loss, grads = _make_clean_loss_and_grads(grad_value=0.42)
         safe_grads, _ = nan_safe_gradients(loss, grads)
         for key in grads:
-            assert jnp.allclose(safe_grads[key], grads[key])
+            # Finite path selects the input leaf unchanged (0 ULP IEEE-754 select).
+            assert jnp.array_equal(safe_grads[key], grads[key])
 
     def test_has_nan_false_for_clean_inputs(self) -> None:
         """has_nan is False when neither loss nor gradients contain NaN."""

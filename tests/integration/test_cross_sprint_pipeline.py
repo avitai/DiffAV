@@ -15,7 +15,7 @@ import jax.numpy as jnp
 import pytest
 from flax import nnx
 
-from diffav.api import create_scenario_miner, MinerConfig
+from diffav.api import create_scenario_miner, MinerConfig, ScenarioMiner
 from diffav.core.types import MetricsReport, TrajectoryPrediction
 from diffav.evaluation.metrics import MotionMetrics, MotionMetricsConfig
 from diffav.evaluation.runner import EvaluationRunner
@@ -161,7 +161,7 @@ class TestSdkGeneratesEvaluableScenarios:
     """Verify that SDK-generated scenarios can be fed directly into EvaluationRunner."""
 
     @pytest.fixture(scope="class")
-    def miner(self):
+    def miner(self) -> ScenarioMiner:
         """Create a small ScenarioMiner with minimal config.
 
         Returns:
@@ -174,9 +174,9 @@ class TestSdkGeneratesEvaluableScenarios:
             context_dim=8,
             num_diffusion_steps=2,
         )
-        return create_scenario_miner(config)
+        return create_scenario_miner(config, rngs=nnx.Rngs(params=jax.random.key(0)))
 
-    def test_sdk_generates_evaluable_scenarios(self, miner) -> None:
+    def test_sdk_generates_evaluable_scenarios(self, miner: ScenarioMiner) -> None:
         """Generate one scenario, evaluate with EvaluationRunner, check MetricsReport.
 
         Generates a single scenario via ``ScenarioMiner.generate()``, extracts the
@@ -260,8 +260,6 @@ class TestOccupancyIntegratesWithEvaluation:
             hidden_channels=4,
             modes_per_scale=(2, 1),
             num_layers_per_scale=(1, 1),
-            use_cross_scale_attention=True,
-            attention_heads=2,
             use_gradient_checkpointing=False,
         )
         rngs = nnx.Rngs(params=jax.random.key(7))

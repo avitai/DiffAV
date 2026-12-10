@@ -22,6 +22,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import optax
 from flax import nnx
 from substrax.optim import create_optimizer, OptimizerConfig
 
@@ -228,7 +229,7 @@ def build_dpo_arm(
     *,
     learning_rate: float = 1e-6,
     gradient_clip: float = 1.0,
-) -> tuple[MapConditionedTrajectoryModel, MapConditionedTrajectoryModel, nnx.Optimizer]:
+) -> tuple[MapConditionedTrajectoryModel, MapConditionedTrajectoryModel, nnx.Optimizer[Any]]:
     """Clone the fine-tuning policy and frozen reference for one ablation arm.
 
     Both arms of the freeze-vs-learnable ablation share this construction; they
@@ -312,7 +313,7 @@ def _slice_scene_batch(batch: Mapping[str, Any], start: int, stop: int) -> dict[
 def map_conditioned_dpo_step(
     policy_model: MapConditionedTrajectoryModel,
     reference_model: MapConditionedTrajectoryModel | None,
-    optimizer: nnx.Optimizer,
+    optimizer: nnx.Optimizer[Any],
     batch: Mapping[str, Any],
     key: jax.Array,
     *,
@@ -393,9 +394,9 @@ def map_conditioned_dpo_step(
         for name, value in aux.items():
             aggregated[name] = aggregated.get(name, jnp.array(0.0)) + weight * value
 
-    grad_leaves = jax.tree_util.tree_leaves(accumulated)
-    squared_norms = [jnp.sum(g**2) for g in grad_leaves if hasattr(g, "shape")]
-    grad_norm = jnp.sqrt(sum(squared_norms)) if squared_norms else jnp.array(0.0)
+    grad_norm = (
+        jnp.asarray(optax.tree.norm(accumulated)) if accumulated is not None else jnp.array(0.0)
+    )
 
     safe_grads, has_nan = nan_safe_gradients(total_loss, accumulated)
     optimizer.update(policy_model, safe_grads)

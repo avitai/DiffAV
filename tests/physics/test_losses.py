@@ -10,7 +10,11 @@ import numpy as np
 import pytest
 
 from diffav.core.geometry import RoadEdges
-from diffav.physics.losses import DiffAVPhysicsConfig, DiffAVPhysicsLoss
+from diffav.physics.losses import (
+    DiffAVPhysicsConfig,
+    DiffAVPhysicsLoss,
+    PhysicsWeightSchedule,
+)
 from tests.physics.helpers import FUTURE_STEPS as _FUTURE_STEPS, STATE_DIM as _STATE_DIM
 
 
@@ -81,9 +85,9 @@ class TestDiffAVPhysicsConfig:
         cfg = DiffAVPhysicsConfig()
         assert cfg.kinematic_weight == 1.0
         assert cfg.collision_threshold == 2.0
-        assert cfg.adaptive_weighting is True
-        assert cfg.schedule_type == "exponential"
-        assert cfg.transition_epochs == 100
+        assert cfg.weight_schedule.enabled is True
+        assert cfg.weight_schedule.schedule_type == "exponential"
+        assert cfg.weight_schedule.transition_epochs == 100
 
     def test_negative_kinematic_weight_raises(self) -> None:
         """Negative kinematic weight raises ValueError."""
@@ -103,7 +107,9 @@ class TestDiffAVPhysicsConfig:
     def test_invalid_schedule_type_raises(self) -> None:
         """Invalid schedule type raises ValueError."""
         with pytest.raises(ValueError, match="is not a valid PhysicsScheduleType"):
-            DiffAVPhysicsConfig(schedule_type=cast(Any, "cosine"))
+            DiffAVPhysicsConfig(
+                weight_schedule=PhysicsWeightSchedule(schedule_type=cast(Any, "cosine"))
+            )
 
     def test_non_positive_offroad_chunk_size_raises(self) -> None:
         """A zero or negative offroad_chunk_size raises ValueError."""
@@ -250,7 +256,7 @@ class TestDiffAVPhysicsLoss:
 
     def test_disabled_adaptive_weighting(self) -> None:
         """Disabled adaptive weighting returns constant weight."""
-        cfg = DiffAVPhysicsConfig(adaptive_weighting=False)
+        cfg = DiffAVPhysicsConfig(weight_schedule=PhysicsWeightSchedule(enabled=False))
         loss_fn = DiffAVPhysicsLoss(cfg)
         w0 = float(loss_fn.get_current_weight(0))
         w100 = float(loss_fn.get_current_weight(100))
@@ -359,4 +365,24 @@ class TestValidityAwarePhysics:
         _, unchunked_components = unchunked.compute_loss(traj, epoch=0, road_edges=edges)
         assert float(chunked_components["boundary_loss"]) == pytest.approx(
             float(unchunked_components["boundary_loss"]), rel=1e-6
+        )
+
+    def test_safe_norm_analytical_and_origin_gradients(self) -> None:
+        """Double-where safe_norm gives exact [0.6, 0.8] on [3, 4] and exact [0, 0] at origin."""
+        import numpy as np
+        from substrax.math import safe_norm
+        from substrax.testing.accuracy import assert_forward_error
+
+        grad_fn = jax.grad(lambda v: safe_norm(v, axis=-1))
+        grad_nonzero = grad_fn(jnp.array([3.0, 4.0], dtype=jnp.float32))
+        assert_forward_error(
+            grad_nonzero,
+            np.array([0.6, 0.8], dtype=np.float64),
+            condition=1.0,
+            what="safe_norm gradient at [3, 4]",
+        )
+        grad_origin = grad_fn(jnp.array([0.0, 0.0], dtype=jnp.float32))
+        np.testing.assert_array_equal(
+            np.asarray(grad_origin),
+            np.array([0.0, 0.0], dtype=np.float32),
         )

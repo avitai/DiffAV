@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from flax import nnx
 
@@ -24,7 +27,7 @@ from tests.alignment.helpers import BATCH_SIZE, CONTEXT_DIM, NUM_AGENTS
 # ---------------------------------------------------------------------------
 
 
-def _make_optimizer(model: TrajectoryDiffusionModel) -> nnx.Optimizer:
+def _make_optimizer(model: TrajectoryDiffusionModel) -> nnx.Optimizer[Any]:
     """Create a small optimizer for testing."""
     return support.make_adam_optimizer(model)
 
@@ -143,8 +146,8 @@ class TestCreateReferenceModel:
         ref_leaves = jax.tree_util.tree_leaves(ref_params)
 
         # Initially equal
-        for p, r in zip(policy_leaves, ref_leaves):
-            assert jnp.allclose(p, r)
+        for p, r in zip(policy_leaves, ref_leaves, strict=True):
+            np.testing.assert_array_equal(np.asarray(r), np.asarray(p))
 
     def test_return_type(self, small_diffusion_model: TrajectoryDiffusionModel) -> None:
         """Returns a TrajectoryDiffusionModel."""
@@ -277,7 +280,7 @@ class TestDPOLoss:
     ) -> None:
         """DPO loss is a finite scalar."""
         trainer = _make_trainer(small_diffusion_model)
-        loss, aux = trainer.compute_dpo_loss(dpo_batch, jax.random.key(0))
+        loss, _ = trainer.compute_dpo_loss(dpo_batch, jax.random.key(0))
         assert loss.shape == ()
         assert jnp.isfinite(loss)
 
@@ -342,7 +345,7 @@ class TestDPOLoss:
         def compute(key: jax.Array) -> tuple[jax.Array, dict[str, jax.Array]]:
             return trainer.compute_dpo_loss(dpo_batch, key)
 
-        loss, aux = compute(jax.random.key(0))
+        loss, _ = compute(jax.random.key(0))
         assert jnp.isfinite(loss)
 
 
@@ -437,7 +440,9 @@ class TestTrainStep:
         trainer.train_step(dpo_batch, jax.random.key(0))
         params_after = jax.tree_util.tree_leaves(nnx.state(trainer.model, nnx.Param))
 
-        any_changed = any(not jnp.allclose(p, a) for p, a in zip(params_before, params_after))
+        any_changed = any(
+            not jnp.allclose(p, a) for p, a in zip(params_before, params_after, strict=True)
+        )
         assert any_changed
 
     def test_multiple_steps_no_nan(
@@ -481,8 +486,8 @@ class TestReferenceModelModes:
         trainer.train_step(dpo_batch, jax.random.key(0))
 
         ref_params_after = jax.tree_util.tree_leaves(nnx.state(ref, nnx.Param))
-        for before, after in zip(ref_params_before, ref_params_after):
-            assert jnp.allclose(before, after)
+        for before, after in zip(ref_params_before, ref_params_after, strict=True):
+            np.testing.assert_array_equal(np.asarray(after), np.asarray(before))
 
     def test_reference_free_mode(
         self,
@@ -645,7 +650,7 @@ class TestReferenceAlignedBehaviour:
         config = DPOAlignmentConfig(beta=0.5)
         trainer = _make_trainer(small_diffusion_model, config=config)
         key = jax.random.key(11)
-        loss, aux = trainer.compute_dpo_loss(dpo_batch, key)
+        _, aux = trainer.compute_dpo_loss(dpo_batch, key)
 
         policy_c = trainer.compute_trajectory_log_prob(
             trainer.model, dpo_batch["chosen"], dpo_batch["scene_contexts"], key
@@ -672,18 +677,18 @@ class TestReferenceAlignedBehaviour:
         """train_step must route through the prebuilt jitted step."""
         trainer = _make_trainer(small_diffusion_model)
         calls: list[bool] = []
-        original = trainer._jitted_dpo_step
+        original = trainer._jitted_dpo_step  # pyright: ignore[reportPrivateUsage]
 
         def spy(
             model: TrajectoryDiffusionModel,
-            optimizer: nnx.Optimizer,
+            optimizer: nnx.Optimizer[Any],
             batch: dict[str, jax.Array],
             key: jax.Array,
         ) -> tuple[jax.Array, dict[str, jax.Array]]:
             calls.append(True)
             return original(model, optimizer, batch, key)
 
-        trainer._jitted_dpo_step = spy  # type: ignore[method-assign]
+        trainer._jitted_dpo_step = spy  # type: ignore[method-assign]  # pyright: ignore[reportPrivateUsage]
         metrics = trainer.train_step(dpo_batch, jax.random.key(0))
         assert calls, "train_step bypassed the compiled step"
         assert jnp.isfinite(metrics.dpo_loss)

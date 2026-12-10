@@ -16,6 +16,9 @@ WOD-style state dict. Two extraction policies live here:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -29,7 +32,7 @@ PAD_SENTINEL: float = -1.0
 
 
 def prepare_full_horizon_scene(
-    raw: dict,
+    raw: Mapping[str, Any],
     *,
     num_agents: int,
     history_steps: int,
@@ -93,7 +96,7 @@ def prepare_full_horizon_scene(
 
 
 def prepare_padded_scene(
-    raw: dict,
+    raw: Mapping[str, Any],
     *,
     num_agents: int,
     history_steps: int,

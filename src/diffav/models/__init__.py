@@ -11,6 +11,8 @@ from diffav.models.factorized_backbone import (
     FactorizedSceneBackboneConfig,
 )
 from diffav.models.trainer import (
+    StabilityConfig,
+    StepProfile,
     TrainerConfig,
     TrainingMetrics,
     TrajectoryTrainer,
@@ -18,6 +20,8 @@ from diffav.models.trainer import (
 from diffav.models.trajectory_diffusion import (
     create_trajectory_model,
     DiffusionLossOutputs,
+    DiffusionScheduleConfig,
+    StateNormalizationConfig,
     TrajectoryDiffusionConfig,
     TrajectoryDiffusionModel,
 )
@@ -27,9 +31,13 @@ __all__ = [
     "CheckpointConfig",
     "CheckpointCorruptError",
     "DiffusionLossOutputs",
+    "DiffusionScheduleConfig",
     "FactorizedSceneBackbone",
     "FactorizedSceneBackboneConfig",
     "DiffAVCheckpointManager",
+    "StabilityConfig",
+    "StateNormalizationConfig",
+    "StepProfile",
     "TrainerConfig",
     "TrainingMetrics",
     "TrainingState",

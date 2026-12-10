@@ -89,8 +89,15 @@ class TestRoadEdgesFromWodDict:
         assert edges is not None
         median = np.asarray(edges.polylines[1])
         # Two valid points then a zero-validity pad row.
-        np.testing.assert_allclose(median[0, :3], [0.0, 5.0, 20.0])
-        np.testing.assert_allclose(median[1, :3], [2.0, 5.0, 20.0])
+        # Pure valid-row packing without arithmetic (0 ULP).
+        np.testing.assert_array_equal(
+            median[0, :3],
+            np.array([0.0, 5.0, 20.0], dtype=median.dtype),
+        )
+        np.testing.assert_array_equal(
+            median[1, :3],
+            np.array([2.0, 5.0, 20.0], dtype=median.dtype),
+        )
         assert median[2, 3] == 0.0
         assert not np.any(np.isclose(median[:, :3], 99.0).all(axis=-1))
 
@@ -99,7 +106,11 @@ class TestRoadEdgesFromWodDict:
         edges = road_edges_from_wod_dict(typed_roadgraph_dict)
         assert edges is not None
         boundary = np.asarray(edges.polylines[0])
-        np.testing.assert_allclose(boundary[:3, 2], [20.0, 20.5, 21.0])
+        # Pure z-channel packing without arithmetic (0 ULP).
+        np.testing.assert_array_equal(
+            boundary[:3, 2],
+            np.array([20.0, 20.5, 21.0], dtype=boundary.dtype),
+        )
 
     def test_returns_none_without_road_edges(self) -> None:
         """A stop-sign-only roadgraph (type 17) yields no road edges."""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import MagicMock
 
 import jax
@@ -42,7 +43,7 @@ def _make_batch(
     t: int = _T,
     *,
     include_road_edges: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     return {
         # One context row per agent: the model infers the agent count.
         "scene_context": jnp.zeros((n, _CTX_DIM)),

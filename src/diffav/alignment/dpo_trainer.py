@@ -17,16 +17,28 @@ The trainer supports:
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from functools import partial
+from typing import Any
 
 import jax
 import jax.numpy as jnp
+import optax
+from artifex.generative_models.training.rl import (
+    DPOConfig,
+    DPOTrainer,
+    GeneratedSequenceBatch,
+)
 from flax import nnx
+from jax.sharding import NamedSharding, PartitionSpec
+from substrax.spmd.data_parallel import (
+    create_data_parallel_sharding,
+    place_batch_on_shards,
+)
 
 from diffav.core.config import validate_positive
-from diffav.core.training_utils import nan_safe_gradients
-from diffav.models.sampling_utils import stratified_timestep
+from diffav.core.training_utils import nan_safe_gradients, replicate_module_on_mesh
 from diffav.models.trajectory_diffusion import TrajectoryDiffusionModel
 from diffav.physics.losses import DiffAVPhysicsLoss
 
@@ -96,7 +108,7 @@ class DPOAlignmentMetrics:
     grad_norm: float
 
 
-def _build_alignment_metrics(
+def build_alignment_metrics(
     loss: jax.Array,
     aux: dict[str, jax.Array],
     grad_norm: float,
@@ -208,49 +220,118 @@ def _compute_single_log_prob(
     trajectory: jax.Array,
     scene_ctx: jax.Array,
     key: jax.Array,
+    valid_mask: jax.Array | None = None,
+    *,
     num_samples: int,
 ) -> jax.Array:
     """Estimate log p(trajectory) for a single scene via Monte Carlo.
 
-    Averages negative MSE over ``num_samples`` (timestep, noise) draws with
-    timesteps stratified across the diffusion schedule: draw ``i`` falls in
-    schedule bin ``i`` (see :func:`stratified_timestep`), so one estimator
-    call always covers early, middle, and late noise levels instead of
-    clustering wherever K uniform draws happen to land.
+    Averages the negative denoising loss over ``num_samples`` stratified
+    (timestep, noise) draws by delegating to
+    :meth:`TrajectoryDiffusionModel.compute_loss_outputs`. Delegating ensures
+    state normalization, prediction parameterization (``epsilon`` / ``x0`` /
+    ``v``), ``snr_gamma`` weighting, and optional ``valid_mask`` masking stay
+    identical to supervised diffusion training.
 
     Args:
-        model: Diffusion model for noise prediction.
+        model: Diffusion model for denoising loss evaluation.
         trajectory: Single scene trajectories ``(num_agents, future_steps, 4)``.
         scene_ctx: Per-agent scene context ``(num_agents, ctx_dim)`` —
             one row per agent.
         key: JAX random key.
+        valid_mask: Optional per-step validity mask ``(num_agents, future_steps)``.
         num_samples: Number of Monte Carlo samples (K).
 
     Returns:
         Scalar log-probability proxy (non-positive).
     """
-    num_timesteps = model.config.num_timesteps
+    eval_model = nnx.view(
+        model,
+        deterministic=True,
+        use_running_average=True,
+        raise_if_not_found=False,
+    )
 
-    # Checkpoint the per-sample MSE so differentiating the Monte Carlo
-    # loop recomputes each sample's activations in the backward pass
-    # instead of storing all of them: memory stays O(1) in num_samples
-    # (a DPO step evaluates policy and reference on both pair sides, so
-    # uncheckpointed activations scale 4x num_samples x batch).
     @jax.checkpoint
-    def sample_mse(sample_index: jax.Array, step_key: jax.Array) -> jax.Array:
-        t_key, noise_key = jax.random.split(step_key)
-        t = stratified_timestep(t_key, sample_index, num_samples, num_timesteps)
-        noise = jax.random.normal(noise_key, trajectory.shape)
-        noisy = model.q_sample(trajectory, t, noise)
-        pred = model.predict_noise(noisy, t, scene_ctx, deterministic=True)
-        return jnp.mean((noise - pred) ** 2)
+    def sample_loss(sample_index: jax.Array, step_key: jax.Array) -> jax.Array:
+        outputs = eval_model.compute_loss_outputs(
+            trajectory,
+            scene_ctx,
+            key=step_key,
+            valid_mask=valid_mask,
+            timestep_stratum=(sample_index, num_samples),
+        )
+        return outputs.loss
 
     def body_fn(i: jax.Array, carry: jax.Array) -> jax.Array:
-        """Accumulate MSE for one (timestep, noise) sample."""
-        return carry + sample_mse(i, jax.random.fold_in(key, i))
+        """Accumulate denoising loss for one stratified (timestep, noise) draw."""
+        return carry + sample_loss(i, jax.random.fold_in(key, i))
 
-    total_mse = jax.lax.fori_loop(0, num_samples, body_fn, jnp.array(0.0))
-    return -(total_mse / num_samples)
+    total_loss = jax.lax.fori_loop(0, num_samples, body_fn, jnp.array(0.0, dtype=trajectory.dtype))
+    return -(total_loss / num_samples)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DiffusionELBOScorer:
+    """Stratified Monte Carlo diffusion ELBO scorer implementing ``LogProbScorer``.
+
+    Attributes:
+        num_samples: Number of stratified diffusion timestep draws ``K``.
+        eval_key: Optional explicit PRNG key used when batch conditioning omits ``eval_key``.
+        model: Bound :class:`TrajectoryDiffusionModel` (set via :meth:`bind`).
+    """
+
+    num_samples: int = 4
+    eval_key: jax.Array | None = None
+    model: TrajectoryDiffusionModel | None = None
+
+    def __post_init__(self) -> None:
+        """Validate positive Monte Carlo sample count."""
+        validate_positive("num_samples", self.num_samples)
+
+    def bind(self, model: TrajectoryDiffusionModel) -> DiffusionELBOScorer:
+        """Return a copy bound to ``model`` for transform-safe ``artifex.DPOTrainer``."""
+        return replace(self, model=model)
+
+    def sequence_log_probs(self, batch: GeneratedSequenceBatch) -> jax.Array:
+        """Estimate stratified diffusion ELBO proxies ``(batch,)``."""
+        if self.model is None:
+            msg = "DiffusionELBOScorer must be bound via .bind(model) before scoring"
+            raise ValueError(msg)
+        trajectories = batch.sequences
+        cond = batch.conditioning
+        key = self.eval_key
+        valid_mask: jax.Array | None = None
+        if isinstance(cond, Mapping):
+            scene_contexts = jnp.asarray(cond["scene_contexts"])
+            if "eval_key" in cond:
+                key = jnp.asarray(cond["eval_key"])
+            if cond.get("valid_mask") is not None:
+                valid_mask = jnp.asarray(cond["valid_mask"])
+        elif cond is not None:
+            scene_contexts = jnp.asarray(cond)
+        else:
+            msg = "GeneratedSequenceBatch.conditioning must supply scene_contexts"
+            raise ValueError(msg)
+
+        if key is None:
+            msg = "DiffusionELBOScorer requires eval_key on the scorer or in conditioning"
+            raise ValueError(msg)
+
+        batch_size = trajectories.shape[0]
+        batch_keys = (
+            key
+            if key.ndim >= 1 and key.shape[0] == batch_size
+            else jax.random.split(key, batch_size)
+        )
+        compute_fn = partial(
+            _compute_single_log_prob,
+            self.model,
+            num_samples=self.num_samples,
+        )
+        if valid_mask is None:
+            return jax.vmap(compute_fn)(trajectories, scene_contexts, batch_keys)
+        return jax.vmap(compute_fn)(trajectories, scene_contexts, batch_keys, valid_mask)
 
 
 class DPOAlignmentTrainer:
@@ -267,7 +348,7 @@ class DPOAlignmentTrainer:
     def __init__(
         self,
         model: TrajectoryDiffusionModel,
-        optimizer: nnx.Optimizer,
+        optimizer: nnx.Optimizer[Any],
         config: DPOAlignmentConfig | None = None,
         reference_model: TrajectoryDiffusionModel | None = None,
         physics: DiffAVPhysicsLoss | None = None,
@@ -287,10 +368,28 @@ class DPOAlignmentTrainer:
         self.config = config or DPOAlignmentConfig()
         self.reference_model = reference_model
         self.physics = physics
+        base_scorer = DiffusionELBOScorer(num_samples=self.config.num_log_prob_samples)
+        self._policy_scorer = base_scorer.bind(self.model)
+        self._reference_scorer = (
+            None if self.reference_model is None else base_scorer.bind(self.reference_model)
+        )
+        self.artifex_trainer = DPOTrainer(
+            model=self.model,
+            reference_model=self.reference_model,
+            optimizer=self.optimizer,
+            config=DPOConfig(
+                beta=self.config.beta,
+                label_smoothing=self.config.label_smoothing,
+                reference_free=self.config.reference_free,
+            ),
+            policy_adapter=self._policy_scorer,
+            reference_adapter=self._reference_scorer,
+        )
 
         # Compiled distributed step, built once (a fresh nnx.jit wrapper
         # per call would retrace and recompile on every step)
         self._jitted_dpo_step = nnx.jit(self.compute_dpo_step)
+        self._sharded_mesh: jax.sharding.Mesh | None = None
 
     def compute_trajectory_log_prob(
         self,
@@ -298,34 +397,38 @@ class DPOAlignmentTrainer:
         trajectories: jax.Array,
         scene_contexts: jax.Array,
         key: jax.Array,
+        *,
+        valid_mask: jax.Array | None = None,
     ) -> jax.Array:
         """Estimate diffusion log-probabilities for batched trajectories.
 
-        Uses the Diffusion-DPO Monte Carlo estimator: averages negative
-        noise prediction MSE over K (timestep, noise) samples, with
-        timesteps stratified across the diffusion schedule (one draw per
-        schedule bin) to reduce estimator variance without bias.
+        Routes through :class:`DiffusionELBOScorer` so standalone log-prob
+        evaluation, :meth:`compute_dpo_loss`, and :attr:`artifex_trainer`
+        execute the exact same stratified Monte Carlo ELBO path.
 
         Args:
-            model: Diffusion model for noise prediction.
+            model: Diffusion model for denoising loss evaluation.
             trajectories: Batched trajectories
                 ``(batch, num_agents, future_steps, 4)``.
             scene_contexts: Batched per-agent scene contexts
                 ``(batch, num_agents, ctx_dim)`` — one row per agent.
             key: JAX random key.
+            valid_mask: Optional per-step validity mask
+                ``(batch, num_agents, future_steps)``.
 
         Returns:
             Log-probability proxies ``(batch,)``, non-positive.
         """
-        num_samples = self.config.num_log_prob_samples
-        batch_keys = jax.random.split(key, trajectories.shape[0])
-
-        compute_fn = partial(
-            _compute_single_log_prob,
-            model,
-            num_samples=num_samples,
-        )
-        return jax.vmap(compute_fn)(trajectories, scene_contexts, batch_keys)
+        batch_size = trajectories.shape[0]
+        conditioning: dict[str, jax.Array] = {
+            "scene_contexts": scene_contexts,
+            "eval_key": jax.random.split(key, batch_size),
+        }
+        if valid_mask is not None:
+            conditioning["valid_mask"] = valid_mask
+        seq_batch = GeneratedSequenceBatch.from_sequences(trajectories, conditioning=conditioning)
+        scorer = self._policy_scorer if model is self.model else self._policy_scorer.bind(model)
+        return scorer.sequence_log_probs(seq_batch)
 
     def compute_dpo_loss(
         self,
@@ -336,8 +439,8 @@ class DPOAlignmentTrainer:
         """Compute the DPO loss with optional physics regularisation.
 
         Args:
-            batch: Dict with ``"chosen"``, ``"rejected"``, and
-                ``"scene_contexts"`` arrays.
+            batch: Dict with ``"chosen"``, ``"rejected"``, ``"scene_contexts"``,
+                and optional ``"valid_mask"`` arrays.
             key: JAX random key.
             policy_model: Policy model to compute log-probs with.
                 Defaults to ``self.model`` when ``None``. Passed
@@ -354,6 +457,7 @@ class DPOAlignmentTrainer:
         if scene_contexts is None:
             msg = "batch must contain 'scene_contexts' for DPO log-prob estimation"
             raise ValueError(msg)
+        valid_mask = batch.get("valid_mask")
 
         # ONE key everywhere: Diffusion-DPO evaluates policy/reference AND
         # chosen/rejected on the SAME (timestep, noise) draws so per-sample
@@ -364,12 +468,14 @@ class DPOAlignmentTrainer:
             chosen,
             scene_contexts,
             key,
+            valid_mask=valid_mask,
         )
         policy_rejected_lp = self.compute_trajectory_log_prob(
             model,
             rejected,
             scene_contexts,
             key,
+            valid_mask=valid_mask,
         )
 
         # Reference log-ratios (skipped in reference-free mode).
@@ -384,12 +490,14 @@ class DPOAlignmentTrainer:
                 chosen,
                 scene_contexts,
                 key,
+                valid_mask=valid_mask,
             )
             ref_rejected_lp = self.compute_trajectory_log_prob(
                 self.reference_model,
                 rejected,
                 scene_contexts,
                 key,
+                valid_mask=valid_mask,
             )
 
         total_loss, dpo_aux = dpo_loss_from_log_probs(
@@ -404,11 +512,14 @@ class DPOAlignmentTrainer:
         physics_loss = jnp.array(0.0)
         if self.physics is not None and self.config.physics_weight > 0:
             # vmap over batch: compute_loss expects (A, T, 4) not batched
-            def single_physics(traj: jax.Array) -> jax.Array:
-                loss, _ = self.physics.compute_loss(traj, epoch=0)  # type: ignore[union-attr]
+            def single_physics(traj: jax.Array, mask: jax.Array | None) -> jax.Array:
+                loss, _ = self.physics.compute_loss(traj, epoch=0, valid_mask=mask)  # type: ignore[union-attr]
                 return loss
 
-            per_scene_physics = jax.vmap(single_physics)(chosen)
+            if valid_mask is None:
+                per_scene_physics = jax.vmap(lambda traj: single_physics(traj, None))(chosen)
+            else:
+                per_scene_physics = jax.vmap(single_physics)(chosen, valid_mask)
             physics_loss = jnp.mean(per_scene_physics)
             total_loss = total_loss + self.config.physics_weight * physics_loss
 
@@ -420,7 +531,7 @@ class DPOAlignmentTrainer:
     def compute_dpo_step(
         self,
         model: TrajectoryDiffusionModel,
-        optimizer: nnx.Optimizer,
+        optimizer: nnx.Optimizer[Any],
         batch: dict[str, jax.Array],
         key: jax.Array,
     ) -> tuple[jax.Array, dict[str, jax.Array]]:
@@ -463,10 +574,7 @@ class DPOAlignmentTrainer:
 
         (loss, aux), grads = nnx.value_and_grad(loss_fn, has_aux=True)(model)
 
-        # Gradient norm (JIT-compatible)
-        grad_leaves = jax.tree_util.tree_leaves(grads)
-        squared_norms = [jnp.sum(g**2) for g in grad_leaves if hasattr(g, "shape")]
-        grad_norm = jnp.sqrt(sum(squared_norms)) if squared_norms else jnp.array(0.0)
+        grad_norm = jnp.asarray(optax.tree.norm(grads))
 
         safe_grads, has_nan = nan_safe_gradients(loss, grads)
         optimizer.update(model, safe_grads)
@@ -500,7 +608,17 @@ class DPOAlignmentTrainer:
         if bool(aux["has_nan"]):
             logger.warning("NaN detected in DPO step, gradients zeroed")
 
-        return _build_alignment_metrics(loss, aux, float(aux["grad_norm"]))
+        return build_alignment_metrics(loss, aux, float(aux["grad_norm"]))
+
+    def _ensure_replicated_on_mesh(self, mesh: jax.sharding.Mesh) -> None:
+        """Place policy, optimizer, and reference NNX state onto ``mesh`` once per mesh."""
+        if self._sharded_mesh == mesh:
+            return
+        replicate_module_on_mesh(self.model, mesh)
+        replicate_module_on_mesh(self.optimizer, mesh)
+        if self.reference_model is not None:
+            replicate_module_on_mesh(self.reference_model, mesh)
+        self._sharded_mesh = mesh
 
     def train_step_distributed(
         self,
@@ -508,37 +626,43 @@ class DPOAlignmentTrainer:
         key: jax.Array,
         *,
         mesh: jax.sharding.Mesh,
+        data_axis: str = "data",
     ) -> DPOAlignmentMetrics:
         """Execute a distributed DPO training step using SPMD via ``nnx.jit``.
 
-        Compiles :meth:`compute_dpo_step` with ``nnx.jit`` and executes it
-        inside a :func:`jax.set_mesh` context.  XLA's SPMD partitioner
-        automatically replicates parameters and all-reduces gradients across
-        the mesh — the batch needs no manual placement.
-
-        On a single-device mesh this is functionally identical to
-        :meth:`train_step`.
+        Replicates policy, optimizer, and optional reference NNX state onto
+        ``mesh`` via :func:`substrax.spmd.data_parallel.place_nnx_state_on_shards`
+        and shards batch arrays along ``data_axis`` via
+        :func:`substrax.spmd.data_parallel.place_batch_on_shards` whenever the
+        leading batch dimension is divisible by the mesh axis size.
 
         Args:
             batch: DPO batch dict from ``PreferenceBatch.to_dpo_batch()``.
             key: JAX random key.
             mesh: JAX device mesh, for data parallelism
                 ``substrax.mesh.DeviceMeshManager.create_device_mesh({"data": n})``.
+            data_axis: Mesh axis name used to partition batched inputs.
 
         Returns:
             DPO alignment metrics for this step.
         """
+        self._ensure_replicated_on_mesh(mesh)
+        replicated = NamedSharding(mesh, PartitionSpec())
+        axis_size = mesh.shape.get(data_axis, 1)
+        batch_size = int(batch["chosen"].shape[0])
+        use_data_sharding = data_axis in mesh.shape and batch_size % axis_size == 0
+        batch_sharding = (
+            create_data_parallel_sharding(mesh, data_axis) if use_data_sharding else replicated
+        )
+        sharded_batch = place_batch_on_shards(batch, batch_sharding)
+        sharded_key = jax.device_put(key, replicated)
+
         with jax.set_mesh(mesh):
-            loss, aux = self._jitted_dpo_step(self.model, self.optimizer, batch, key)
+            loss, aux = self._jitted_dpo_step(
+                self.model, self.optimizer, sharded_batch, sharded_key
+            )
 
         if bool(aux["has_nan"]):
             logger.warning("NaN detected in distributed DPO step, gradients zeroed")
 
-        return DPOAlignmentMetrics(
-            dpo_loss=float(loss),
-            policy_chosen_log_prob=float(aux["policy_chosen_log_prob"]),
-            policy_rejected_log_prob=float(aux["policy_rejected_log_prob"]),
-            reward_accuracy=float(aux["reward_accuracy"]),
-            reward_margin=float(aux["reward_margin"]),
-            grad_norm=float(aux["grad_norm"]),
-        )
+        return build_alignment_metrics(loss, aux, float(aux["grad_norm"]))

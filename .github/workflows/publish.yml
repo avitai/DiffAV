@@ -1,101 +1,124 @@
-# Publish to PyPI when a GitHub Release is published; run a manual TestPyPI dry
-# run via workflow_dispatch (target: testpypi). Authentication uses PyPI API
-# tokens stored as environment-scoped secrets (matching the sister repos):
-#   - environment `pypi`     -> secret PYPI_API_TOKEN
-#   - environment `testpypi` -> secret TEST_PYPI_API_TOKEN
-
 name: Publish
 
 on:
   release:
     types: [published]
+
   workflow_dispatch:
     inputs:
       target:
-        description: "Target index for a manual publish"
+        description: "Target operation"
         required: true
-        default: "testpypi"
+        default: "github-release"
         type: choice
         options:
+          - github-release
           - testpypi
           - pypi
+      version_tag:
+        description: "Existing vX.Y.Z tag for target=github-release"
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  validate:
+    name: CI on the released commit
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+
+  check-release:
+    name: The version matches the tag
+    needs: validate
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-
+    if: github.event_name == 'release' || github.event.inputs.target == 'pypi' || github.event.inputs.target == 'github-release'
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v10.2.0
+      - name: Download the distributions CI built
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          prune-cache: true
-          enable-cache: true
-          cache-suffix: "publish"
-
-      - name: Build package
-        run: uv build
-
-      - name: Verify package metadata
-        run: uvx twine check dist/*
-
-      - name: Upload distribution
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-dist
+          name: python-package-distributions
           path: dist/
+
+      - name: Check distributions and tag
+        uses: avitai/substrax/.github/actions/check-release@5032724ca223e7a5a35c6ac2a35c17f6871dbb47
+        with:
+          dist-dir: dist
+          run-ref: ${{ github.ref }}
+          target: ${{ github.event.inputs.target || '' }}
+          version-tag: ${{ github.event.inputs.version_tag || '' }}
+
+  create-github-release:
+    name: Create GitHub Release
+    needs: check-release
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'github-release'
+    permissions:
+      contents: write
+    steps:
+      - name: Download the distributions CI built
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Create release with generated notes and attached distributions
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        with:
+          tag_name: ${{ github.event.inputs.version_tag }}
+          generate_release_notes: true
+          files: dist/*
 
   publish-testpypi:
     name: Publish to TestPyPI
-    needs: build
+    needs: validate
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    if: github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'testpypi'
-
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'testpypi' && vars.ENABLE_PUBLIC_RELEASES == 'true'
     environment:
       name: testpypi
       url: https://test.pypi.org/project/diffav/
-
+    permissions:
+      id-token: write
     steps:
-      - name: Download distribution
-        uses: actions/download-artifact@v4
+      - name: Download the distributions CI built
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-dist
+          name: python-package-distributions
           path: dist/
 
       - name: Publish to TestPyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
-          user: __token__
-          password: ${{ secrets.TEST_PYPI_API_TOKEN }}
           repository-url: https://test.pypi.org/legacy/
+          verbose: true
           skip-existing: true
 
   publish-pypi:
     name: Publish to PyPI
-    needs: build
+    needs:
+      - validate
+      - check-release
+      - create-github-release
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'pypi')
-
+    if: always() && vars.ENABLE_PUBLIC_RELEASES == 'true' && needs.check-release.result == 'success' && (needs.create-github-release.result == 'success' || needs.create-github-release.result == 'skipped')
     environment:
       name: pypi
       url: https://pypi.org/project/diffav/
-
+    permissions:
+      id-token: write
     steps:
-      - name: Download distribution
-        uses: actions/download-artifact@v4
+      - name: Download the distributions CI built
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-dist
+          name: python-package-distributions
           path: dist/
 
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
-          user: __token__
-          password: ${{ secrets.PYPI_API_TOKEN }}
+          verbose: true

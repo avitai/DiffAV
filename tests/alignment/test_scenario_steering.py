@@ -6,6 +6,8 @@ and the ScenarioSteeringTrainer built on model-generated ranked pairs.
 
 from __future__ import annotations
 
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 import pytest
@@ -17,8 +19,8 @@ from diffav.alignment.dpo_trainer import (
     DPOAlignmentMetrics,
     DPOAlignmentTrainer,
 )
+from diffav.alignment.rewards import compute_scenario_reward
 from diffav.alignment.scenario_steering import (
-    compute_scenario_reward,
     ScenarioSteeringConfig,
     ScenarioSteeringTrainer,
     SteeringStrategy,
@@ -35,7 +37,7 @@ from tests.alignment.helpers import CONTEXT_DIM, FUTURE_STEPS, NUM_AGENTS
 # ---------------------------------------------------------------------------
 
 
-def _make_optimizer(model: TrajectoryDiffusionModel) -> nnx.Optimizer:
+def _make_optimizer(model: TrajectoryDiffusionModel) -> nnx.Optimizer[Any]:
     """Create a small optimizer for testing."""
     return support.make_adam_optimizer(model)
 
@@ -123,10 +125,7 @@ class TestComputeScenarioReward:
         dt = 0.1
         t = jnp.arange(FUTURE_STEPS) * dt
         x = t * 10.0  # 10 m/s forward
-        if lateral_motion:
-            y = t * 3.0  # lateral drift
-        else:
-            y = jnp.zeros(FUTURE_STEPS)
+        y = t * 3.0 if lateral_motion else jnp.zeros(FUTURE_STEPS)
         heading = jnp.zeros(FUTURE_STEPS)
         velocity = jnp.full(FUTURE_STEPS, 10.0)
         single = jnp.stack([x, y, heading, velocity], axis=-1)
@@ -212,7 +211,9 @@ class TestScenarioSteeringTrainer:
         trainer.steer_step(_probe_contexts(), jax.random.key(0), num_agents=NUM_AGENTS)
         params_after = jax.tree_util.tree_leaves(nnx.state(dpo_trainer.model, nnx.Param))
 
-        any_changed = any(not jnp.allclose(p, a) for p, a in zip(params_before, params_after))
+        any_changed = any(
+            not jnp.allclose(p, a) for p, a in zip(params_before, params_after, strict=True)
+        )
         assert any_changed
 
     def test_zero_pressure_matches_plain_dpo(self) -> None:
@@ -262,7 +263,7 @@ class TestScenarioSteeringTrainer:
         forward_params = updated_params("forward")
         lane_change_params = updated_params("lane_change")
         any_different = any(
-            not jnp.allclose(a, b) for a, b in zip(forward_params, lane_change_params)
+            not jnp.allclose(a, b) for a, b in zip(forward_params, lane_change_params, strict=True)
         )
         assert any_different
 

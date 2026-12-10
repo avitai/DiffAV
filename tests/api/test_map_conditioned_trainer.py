@@ -22,8 +22,8 @@ from diffav.api.map_conditioned_trainer import (
     TrainingConfig,
 )
 from diffav.core.types import ModalityMode
-from diffav.data.tokenizer import TokenizerConfig
-from diffav.models.trajectory_diffusion import TrajectoryDiffusionConfig
+from diffav.data.tokenizer import ModalityBudgetConfig, ModalitySelectionConfig, TokenizerConfig
+from diffav.models.trajectory_diffusion import DiffusionScheduleConfig, TrajectoryDiffusionConfig
 
 
 _AGENTS = 2
@@ -36,9 +36,11 @@ def _model(*, gradient_checkpointing: bool = False) -> MapConditionedTrajectoryM
         embed_dim=_EMBED,
         num_heads=4,
         num_egnn_layers=1,
-        max_polylines=8,
-        lidar_modality=ModalityMode.OFF,
-        camera_modality=ModalityMode.OFF,
+        budgets=ModalityBudgetConfig(max_polylines=8),
+        modalities=ModalitySelectionConfig(
+            lidar=ModalityMode.OFF,
+            camera=ModalityMode.OFF,
+        ),
     )
     diffusion = TrajectoryDiffusionConfig(
         hidden_dim=_EMBED,
@@ -48,7 +50,7 @@ def _model(*, gradient_checkpointing: bool = False) -> MapConditionedTrajectoryM
         num_social_layers=1,
         future_steps=_STEPS,
         num_agents_max=8,
-        num_timesteps=10,
+        schedule=DiffusionScheduleConfig(num_timesteps=10),
         context_dim=_EMBED,
         scene_token_dim=_EMBED,
         use_map_cross_attention=True,
@@ -167,7 +169,8 @@ class TestMapConditionedTrainer:
         assert len(eval_calls) == 2
         assert history[1]["val_offroad"] == 0.5
         assert "val_offroad" not in history[0]
-        assert trainer.ema.state is not None
+        assert isinstance(trainer.ema, nnx.EMA)
+        assert trainer.ema.params is not None
 
     def test_fit_restores_eval_mode(self) -> None:
         """fit trains in train mode but leaves the model deterministic on exit,

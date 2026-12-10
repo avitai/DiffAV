@@ -36,8 +36,7 @@ def _rollouts(num_rollouts: int, speed: float = 5.0, lateral_offset: float = 0.0
     traj = jnp.zeros((num_rollouts, _AGENTS, _STEPS, 4))
     traj = traj.at[:, :, :, 0].set(x[jnp.newaxis, jnp.newaxis, :])
     traj = traj.at[:, 1, :, 1].set(20.0 + lateral_offset)
-    traj = traj.at[:, :, :, 3].set(speed)
-    return traj
+    return traj.at[:, :, :, 3].set(speed)
 
 
 class TestComputeMetametricFeatures:

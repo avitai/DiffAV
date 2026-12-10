@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 import pytest
+from datarax.core.element_batch import Element
 from flax import nnx
 
 from diffav.sensor.weather import (
@@ -25,20 +28,20 @@ class TestRainAugmentation:
     def test_output_shape_unchanged(self) -> None:
         cfg = RainConfig(field_key="image", intensity=0.3, stochastic=False)
         op = RainAugmentation(cfg, rngs=nnx.Rngs(0))
-        out, _, _ = op.apply({"image": _IMAGE}, {}, {})
+        out = op.apply(Element(data={"image": _IMAGE})).data
         assert out["image"].shape == (_H, _W, 3)
 
     def test_output_clipped_to_unit(self) -> None:
         cfg = RainConfig(field_key="image", intensity=0.5, stochastic=False)
         op = RainAugmentation(cfg, rngs=nnx.Rngs(0))
-        out, _, _ = op.apply({"image": _IMAGE}, {}, {})
+        out = op.apply(Element(data={"image": _IMAGE})).data
         assert float(jnp.min(out["image"])) >= 0.0
         assert float(jnp.max(out["image"])) <= 1.0
 
     def test_output_differs_from_input(self) -> None:
         cfg = RainConfig(field_key="image", intensity=0.5, stochastic=False)
         op = RainAugmentation(cfg, rngs=nnx.Rngs(0))
-        out, _, _ = op.apply({"image": _IMAGE}, {}, {})
+        out = op.apply(Element(data={"image": _IMAGE})).data
         assert not jnp.allclose(out["image"], _IMAGE)
 
 
@@ -46,20 +49,20 @@ class TestFogAugmentation:
     def test_output_shape_unchanged(self) -> None:
         cfg = FogConfig(field_key="image", intensity=0.4, stochastic=False)
         op = FogAugmentation(cfg, rngs=nnx.Rngs(0))
-        out, _, _ = op.apply({"image": _IMAGE}, {}, {})
+        out = op.apply(Element(data={"image": _IMAGE})).data
         assert out["image"].shape == (_H, _W, 3)
 
     def test_fog_brightens_dark_image(self) -> None:
         dark = jnp.zeros((_H, _W, 3))
         cfg = FogConfig(field_key="image", intensity=0.8, stochastic=False)
         op = FogAugmentation(cfg, rngs=nnx.Rngs(0))
-        out, _, _ = op.apply({"image": dark}, {}, {})
+        out = op.apply(Element(data={"image": dark})).data
         assert float(jnp.mean(out["image"])) > 0.0
 
     def test_output_clipped_to_unit(self) -> None:
         cfg = FogConfig(field_key="image", intensity=0.4, stochastic=False)
         op = FogAugmentation(cfg, rngs=nnx.Rngs(0))
-        out, _, _ = op.apply({"image": _IMAGE}, {}, {})
+        out = op.apply(Element(data={"image": _IMAGE})).data
         assert float(jnp.min(out["image"])) >= 0.0
         assert float(jnp.max(out["image"])) <= 1.0
 
@@ -68,20 +71,20 @@ class TestGlareAugmentation:
     def test_output_shape_unchanged(self) -> None:
         cfg = GlareConfig(field_key="image", intensity=0.3, stochastic=False)
         op = GlareAugmentation(cfg, rngs=nnx.Rngs(0))
-        out, _, _ = op.apply({"image": _IMAGE}, {}, {})
+        out = op.apply(Element(data={"image": _IMAGE})).data
         assert out["image"].shape == (_H, _W, 3)
 
     def test_output_clipped_to_unit(self) -> None:
         cfg = GlareConfig(field_key="image", intensity=0.3, stochastic=False)
         op = GlareAugmentation(cfg, rngs=nnx.Rngs(0))
-        out, _, _ = op.apply({"image": _IMAGE}, {}, {})
+        out = op.apply(Element(data={"image": _IMAGE})).data
         assert float(jnp.min(out["image"])) >= 0.0
         assert float(jnp.max(out["image"])) <= 1.0
 
     def test_glare_increases_brightness(self) -> None:
         cfg = GlareConfig(field_key="image", intensity=0.5, stochastic=False)
         op = GlareAugmentation(cfg, rngs=nnx.Rngs(0))
-        out, _, _ = op.apply({"image": _IMAGE}, {}, {})
+        out = op.apply(Element(data={"image": _IMAGE})).data
         assert float(jnp.mean(out["image"])) >= float(jnp.mean(_IMAGE))
 
 
@@ -100,7 +103,7 @@ class TestStreakDensitySemantics:
             stochastic=False,
         )
         op = RainAugmentation(cfg, rngs=nnx.Rngs(0))
-        out, _, _ = op.apply({"image": image}, {}, {})
+        out = op.apply(Element(data={"image": image})).data
         streak_mask = (out["image"][:, :, 0] > 1e-3).astype(jnp.int32)
         return int(jnp.sum(jnp.abs(jnp.diff(streak_mask, axis=1))))
 
@@ -116,8 +119,12 @@ class TestStochasticIntensity:
     """In stochastic mode each record's intensity is drawn from the key its caller passes."""
 
     @staticmethod
-    def _operators() -> list:
-        stochastic = {"field_key": "image", "stochastic": True, "stream_name": "weather"}
+    def _operators() -> list[Any]:
+        stochastic: dict[str, Any] = {
+            "field_key": "image",
+            "stochastic": True,
+            "stream_name": "weather",
+        }
         rngs = nnx.Rngs(0, weather=1)
         return [
             RainAugmentation(RainConfig(**stochastic), rngs=rngs),
@@ -128,20 +135,20 @@ class TestStochasticIntensity:
     def test_a_stochastic_operator_refuses_a_missing_key(self) -> None:
         for op in self._operators():
             with pytest.raises(ValueError, match=type(op).__name__):
-                op.apply({"image": _IMAGE}, {}, {})
+                op.apply(Element(data={"image": _IMAGE}))
 
     def test_the_draw_follows_the_key(self) -> None:
         for op in self._operators():
-            first, _, _ = op.apply({"image": _IMAGE}, {}, {}, jax.random.key(1))
-            again, _, _ = op.apply({"image": _IMAGE}, {}, {}, jax.random.key(1))
-            other, _, _ = op.apply({"image": _IMAGE}, {}, {}, jax.random.key(2))
+            first = op.apply(Element(data={"image": _IMAGE}), key=jax.random.key(1)).data
+            again = op.apply(Element(data={"image": _IMAGE}), key=jax.random.key(1)).data
+            other = op.apply(Element(data={"image": _IMAGE}), key=jax.random.key(2)).data
             assert jnp.array_equal(first["image"], again["image"])
             assert not jnp.array_equal(first["image"], other["image"])
 
     def test_a_deterministic_operator_ignores_the_key(self) -> None:
         op = FogAugmentation(FogConfig(field_key="image", intensity=0.4), rngs=nnx.Rngs(0))
-        keyed, _, _ = op.apply({"image": _IMAGE}, {}, {}, jax.random.key(3))
-        plain, _, _ = op.apply({"image": _IMAGE}, {}, {})
+        keyed = op.apply(Element(data={"image": _IMAGE}), key=jax.random.key(3)).data
+        plain = op.apply(Element(data={"image": _IMAGE})).data
         assert jnp.array_equal(keyed["image"], plain["image"])
 
 
@@ -157,7 +164,7 @@ class TestStatsKwarg:
             GlareAugmentation(GlareConfig(field_key="image"), rngs=nnx.Rngs(0)),
         ]
         for op in operators:
-            out, _, _ = op.apply({"image": image}, {}, {}, stats={"unused": 1})
+            out = op.apply(Element(data={"image": image}), stats={"unused": 1}).data
             assert out["image"].shape == image.shape
 
 
@@ -169,13 +176,10 @@ class TestWeatherTransformCompatibility:
         image = jnp.full((16, 16, 3), 0.5)
 
         def augment(img: jax.Array) -> jax.Array:
-            out, _, _ = op.apply({"image": img}, {}, {})
-            return out["image"]
+            return op.apply(Element(data={"image": img})).data["image"]
 
         eager = augment(image)
         jitted = jax.jit(augment)(image)
-        # Small absolute tolerance: GPU kernel fusion reorders the mask
-        # arithmetic slightly at streak edges.
         assert jnp.allclose(eager, jitted, rtol=1e-5, atol=1e-5)
 
     def test_fog_gradient_flows_to_image(self) -> None:
@@ -183,8 +187,7 @@ class TestWeatherTransformCompatibility:
         image = jnp.full((8, 8, 3), 0.5)
 
         def brightness(img: jax.Array) -> jax.Array:
-            out, _, _ = op.apply({"image": img}, {}, {})
-            return jnp.mean(out["image"])
+            return jnp.mean(op.apply(Element(data={"image": img})).data["image"])
 
         grad = jax.grad(brightness)(image)
         assert bool(jnp.all(jnp.isfinite(grad)))

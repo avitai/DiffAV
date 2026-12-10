@@ -7,7 +7,7 @@ reused by config dataclasses across the package.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol, TypedDict
+from typing import Protocol
 
 from diffav.core.constants import (
     DEFAULT_NUM_BLOCKS,
@@ -92,25 +92,6 @@ class FactorizedBackboneLikeConfig(Protocol):
     def gradient_checkpointing(self) -> bool:
         """Whether backbone blocks rematerialize activations to save memory."""
         ...
-
-
-class FactorizedBackboneConfigKwargs(TypedDict):
-    """Keyword arguments shared by factorized-scene-backbone constructors."""
-
-    hidden_dim: int
-    num_blocks: int
-    num_temporal_layers: int
-    num_social_layers: int
-    num_heads: int
-    state_dim: int
-    num_agents_max: int
-    future_steps: int
-    context_dim: int
-    mlp_ratio: float
-    use_social_interaction: bool
-    use_map_cross_attention: bool
-    scene_token_dim: int | None
-    gradient_checkpointing: bool
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -249,39 +230,16 @@ def validate_factorized_backbone_config(
     extra_positive: dict[str, int | float] | None = None,
 ) -> None:
     """Validate a factorized-backbone-like config object."""
-    kwargs = factorized_backbone_config_kwargs(config)
     validate_factorized_backbone_fields(
-        hidden_dim=int(kwargs["hidden_dim"]),
-        num_heads=int(kwargs["num_heads"]),
-        num_blocks=int(kwargs["num_blocks"]),
-        num_temporal_layers=int(kwargs["num_temporal_layers"]),
-        num_social_layers=int(kwargs["num_social_layers"]),
-        state_dim=int(kwargs["state_dim"]),
-        num_agents_max=int(kwargs["num_agents_max"]),
-        future_steps=int(kwargs["future_steps"]),
-        context_dim=int(kwargs["context_dim"]),
-        mlp_ratio=float(kwargs["mlp_ratio"]),
+        hidden_dim=config.hidden_dim,
+        num_heads=config.num_heads,
+        num_blocks=config.num_blocks,
+        num_temporal_layers=config.num_temporal_layers,
+        num_social_layers=config.num_social_layers,
+        state_dim=config.state_dim,
+        num_agents_max=config.num_agents_max,
+        future_steps=config.future_steps,
+        context_dim=config.context_dim,
+        mlp_ratio=config.mlp_ratio,
         extra_positive=extra_positive,
     )
-
-
-def factorized_backbone_config_kwargs(
-    config: FactorizedBackboneLikeConfig,
-) -> FactorizedBackboneConfigKwargs:
-    """Build kwargs shared by factorized-backbone-compatible configs."""
-    return {
-        "hidden_dim": config.hidden_dim,
-        "num_blocks": config.num_blocks,
-        "num_temporal_layers": config.num_temporal_layers,
-        "num_social_layers": config.num_social_layers,
-        "num_heads": config.num_heads,
-        "state_dim": config.state_dim,
-        "num_agents_max": config.num_agents_max,
-        "future_steps": config.future_steps,
-        "context_dim": config.context_dim,
-        "mlp_ratio": config.mlp_ratio,
-        "use_social_interaction": config.use_social_interaction,
-        "use_map_cross_attention": config.use_map_cross_attention,
-        "scene_token_dim": config.scene_token_dim,
-        "gradient_checkpointing": config.gradient_checkpointing,
-    }

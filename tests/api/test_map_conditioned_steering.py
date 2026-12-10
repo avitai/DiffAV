@@ -20,7 +20,11 @@ from diffav.api.map_conditioned_steering import (
 )
 from diffav.core.geometry import RoadEdges
 from diffav.evaluation.map_conditioned_evaluator import ValidationScene
-from tests.api.test_map_conditioned import _agent_rows, _model, _scene
+from tests.api.test_map_conditioned import (
+    _agent_rows,  # pyright: ignore[reportPrivateUsage]
+    _model,  # pyright: ignore[reportPrivateUsage]
+    _scene,  # pyright: ignore[reportPrivateUsage]
+)
 
 
 _FUTURE = 4
@@ -81,7 +85,7 @@ class TestSampleSceneCandidates:
         scene = _validation_scene(road_half=5.0)
         first = sample_scene_candidates(_model(), scene, num_candidates=4, key=jax.random.key(3))
         second = sample_scene_candidates(_model(), scene, num_candidates=4, key=jax.random.key(3))
-        assert jnp.allclose(first, second)
+        np.testing.assert_array_equal(np.asarray(second), np.asarray(first))
 
 
 class TestScoreSceneCandidates:

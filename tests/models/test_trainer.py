@@ -6,6 +6,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import optax
 import pytest
 from flax import nnx
@@ -15,11 +16,13 @@ from diffav.core.constants import SCENE_BACKBONE_ARCHITECTURE_VERSION
 from diffav.models.checkpointing import CheckpointConfig, CheckpointCorruptError
 from diffav.models.sampling_utils import stratified_timestep
 from diffav.models.trainer import (
+    StabilityConfig,
+    StepProfile,
     TrainerConfig,
     TrainingMetrics,
     TrajectoryTrainer,
 )
-from diffav.physics.losses import DiffAVPhysicsConfig
+from diffav.physics.losses import DiffAVPhysicsConfig, PhysicsWeightSchedule
 from tests.models.helpers import (
     make_model as _make_model,
     sample_data as _sample_data,
@@ -38,7 +41,7 @@ class TestTrainerConfig:
         cfg = TrainerConfig()
         assert cfg.num_epochs == 100
         assert cfg.log_interval == 50
-        assert cfg.nan_detection is True
+        assert cfg.stability.nan_detection is True
         assert cfg.physics_config is None
         assert cfg.checkpoint_config is None
 
@@ -75,7 +78,7 @@ class TestTrainerConfig:
     def test_negative_loss_explosion_threshold_raises(self) -> None:
         """Non-positive loss_explosion_threshold raises ValueError."""
         with pytest.raises(ValueError, match="loss_explosion_threshold"):
-            TrainerConfig(loss_explosion_threshold=0.0)
+            TrainerConfig(stability=StabilityConfig(loss_explosion_threshold=0.0))
 
     def test_with_physics_config(self) -> None:
         """Physics config can be set."""
@@ -110,7 +113,7 @@ class TestTrainingMetrics:
             grad_norm=0.5,
             learning_rate=1e-4,
             has_nan=False,
-            wall_clock_sec=0.1,
+            profile=StepProfile(wall_clock_sec=0.1),
         )
         assert m.step == 0
         assert m.total_loss == 1.0
@@ -128,7 +131,7 @@ class TestTrainingMetrics:
             grad_norm=0.5,
             learning_rate=1e-4,
             has_nan=False,
-            wall_clock_sec=0.1,
+            profile=StepProfile(wall_clock_sec=0.1),
         )
         with pytest.raises(AttributeError):
             m.step = 1  # type: ignore[misc]
@@ -169,13 +172,13 @@ class TestTrajectoryTrainer:
         trainer = TrajectoryTrainer(model, TrainerConfig())
         traj, ctx = _sample_data()
         calls: list[bool] = []
-        original = trainer._jitted_step
+        original = trainer._jitted_step  # pyright: ignore[reportPrivateUsage]
 
         def spy(*args: Any, **kwargs: Any) -> tuple[jax.Array, dict[str, jax.Array]]:
             calls.append(True)
             return original(*args, **kwargs)
 
-        trainer._jitted_step = spy  # type: ignore[method-assign]
+        trainer._jitted_step = spy  # type: ignore[method-assign]  # pyright: ignore[reportPrivateUsage]
         metrics = trainer.train_step(traj, ctx, key=jax.random.key(0))
         assert calls, "train_step bypassed the compiled step"
         assert jnp.isfinite(metrics.total_loss)
@@ -224,7 +227,7 @@ class TestTrajectoryTrainer:
         key = jax.random.key(42)
 
         metrics = trainer.train_step(traj, ctx, key=key)
-        assert metrics.wall_clock_sec > 0
+        assert metrics.profile.wall_clock_sec > 0
 
     def test_no_physics_loss_by_default(self) -> None:
         """Without physics config, physics loss is zero."""
@@ -254,8 +257,10 @@ class TestTrajectoryTrainer:
         model = _make_model()
         cfg = TrainerConfig(
             physics_config=DiffAVPhysicsConfig(
-                adaptive_weighting=True,
-                transition_epochs=10,
+                weight_schedule=PhysicsWeightSchedule(
+                    enabled=True,
+                    transition_epochs=10,
+                ),
             ),
         )
         trainer = TrajectoryTrainer(model, cfg)
@@ -284,7 +289,9 @@ class TestTrajectoryTrainer:
     def test_nan_detection_flags_nan(self) -> None:
         """NaN in scene context triggers has_nan=True."""
         model = _make_model()
-        trainer = TrajectoryTrainer(model, TrainerConfig(nan_detection=True))
+        trainer = TrajectoryTrainer(
+            model, TrainerConfig(stability=StabilityConfig(nan_detection=True))
+        )
         traj, _ = _sample_data()
         nan_ctx = jnp.full((traj.shape[0], TEST_CTX_DIM), jnp.nan)
         key = jax.random.key(42)
@@ -295,7 +302,9 @@ class TestTrajectoryTrainer:
     def test_nan_detection_disabled(self) -> None:
         """When nan_detection=False, has_nan is always False."""
         model = _make_model()
-        trainer = TrajectoryTrainer(model, TrainerConfig(nan_detection=False))
+        trainer = TrajectoryTrainer(
+            model, TrainerConfig(stability=StabilityConfig(nan_detection=False))
+        )
         traj, ctx = _sample_data()
         key = jax.random.key(42)
 
@@ -304,18 +313,22 @@ class TestTrajectoryTrainer:
 
     def test_uses_error_recovery_manager(self) -> None:
         """Trainer composes opifex ErrorRecoveryManager for stability."""
-        from opifex.core.training.components.recovery import (
+        from opifex.core.training.components.recovery import (  # noqa: PLC0415
             ErrorRecoveryManager,
         )
 
         model = _make_model()
-        trainer = TrajectoryTrainer(model, TrainerConfig(nan_detection=True))
+        trainer = TrajectoryTrainer(
+            model, TrainerConfig(stability=StabilityConfig(nan_detection=True))
+        )
         assert isinstance(trainer.recovery_manager, ErrorRecoveryManager)
 
     def test_no_recovery_manager_when_disabled(self) -> None:
         """No ErrorRecoveryManager when nan_detection is disabled."""
         model = _make_model()
-        trainer = TrajectoryTrainer(model, TrainerConfig(nan_detection=False))
+        trainer = TrajectoryTrainer(
+            model, TrainerConfig(stability=StabilityConfig(nan_detection=False))
+        )
         assert trainer.recovery_manager is None
 
     def test_checkpoint_integration(self, tmp_path: object) -> None:
@@ -412,18 +425,17 @@ class TestTrajectoryTrainer:
             ),
         )
         traj, ctx = _sample_data()
-        first = TrajectoryTrainer(_make_model(), cfg)
-        for i in range(3):
-            first.train_step(traj, ctx, key=jax.random.key(i))
-        first.close()
+        with TrajectoryTrainer(_make_model(), cfg) as first:
+            for i in range(3):
+                first.train_step(traj, ctx, key=jax.random.key(i))
 
-        resumed = TrajectoryTrainer(_make_model(), cfg)
-        resumed.restore_latest()
-        metrics = [resumed.train_step(traj, ctx, key=jax.random.key(i)) for i in (2, 3)]
+        with TrajectoryTrainer(_make_model(), cfg) as resumed:
+            resumed.restore_latest()
+            metrics = [resumed.train_step(traj, ctx, key=jax.random.key(i)) for i in (2, 3)]
 
-        assert [m.step for m in metrics] == [2, 3]
-        assert resumed.checkpoint_manager is not None
-        assert resumed.checkpoint_manager.list_steps() == [2, 4]
+            assert [m.step for m in metrics] == [2, 3]
+            assert resumed.checkpoint_manager is not None
+            assert resumed.checkpoint_manager.list_steps() == [2, 4]
 
     def test_train_epoch_returns_list(self) -> None:
         """train_epoch returns a list of TrainingMetrics."""
@@ -504,22 +516,22 @@ class TestTrajectoryTrainer:
         assert len(all_metrics) == 4
         assert all(isinstance(m, TrainingMetrics) for m in all_metrics)
 
-    def test_close_without_checkpoint(self) -> None:
-        """close() succeeds when no checkpoint manager is configured."""
+    def test_context_manager_without_checkpoint(self) -> None:
+        """Context manager succeeds when no checkpoint manager is configured."""
         model = _make_model()
-        trainer = TrajectoryTrainer(model, TrainerConfig())
-        trainer.close()  # should not raise
+        with TrajectoryTrainer(model, TrainerConfig()) as trainer:
+            assert trainer.checkpoint_manager is None
 
-    def test_close_with_checkpoint(self, tmp_path: object) -> None:
-        """close() releases checkpoint resources."""
+    def test_context_manager_with_checkpoint(self, tmp_path: object) -> None:
+        """Context manager releases checkpoint resources on exit."""
         model = _make_model()
         cfg = TrainerConfig(
             checkpoint_config=CheckpointConfig(
                 checkpoint_dir=str(tmp_path),
             ),
         )
-        trainer = TrajectoryTrainer(model, cfg)
-        trainer.close()  # should not raise
+        with TrajectoryTrainer(model, cfg) as trainer:
+            assert trainer.checkpoint_manager is not None
 
     def test_compute_train_step_jit_compatible(self) -> None:
         """compute_train_step can be JIT-compiled via nnx.jit."""
@@ -605,7 +617,9 @@ class TestTrajectoryTrainer:
         gradients rather than being a constant of the batch.
         """
         cfg = TrainerConfig(
-            physics_config=DiffAVPhysicsConfig(adaptive_weighting=False),
+            physics_config=DiffAVPhysicsConfig(
+                weight_schedule=PhysicsWeightSchedule(enabled=False)
+            ),
         )
         traj, ctx = _sample_data()
         key = jax.random.key(42)
@@ -623,8 +637,10 @@ class TestTrajectoryTrainer:
         """The adaptive physics weight advances across epochs under one jit."""
         cfg = TrainerConfig(
             physics_config=DiffAVPhysicsConfig(
-                adaptive_weighting=True,
-                transition_epochs=10,
+                weight_schedule=PhysicsWeightSchedule(
+                    enabled=True,
+                    transition_epochs=10,
+                ),
             ),
         )
         model = _make_model()
@@ -653,7 +669,7 @@ class TestStabilityPolicy:
 
     def test_persistent_loss_explosion_raises(self) -> None:
         """Unrecoverable instability surfaces as RuntimeError, not silence."""
-        config = TrainerConfig(loss_explosion_threshold=1e-12)
+        config = TrainerConfig(stability=StabilityConfig(loss_explosion_threshold=1e-12))
         trainer = TrajectoryTrainer(_make_model(), config)
         traj, ctx = _sample_data()
 
@@ -684,7 +700,9 @@ class TestStabilityPolicy:
 
     def test_nan_detection_true_keeps_params_finite(self) -> None:
         """With nan_detection on, a NaN batch zeroes gradients (params stay finite)."""
-        trainer = TrajectoryTrainer(_make_model(), TrainerConfig(nan_detection=True))
+        trainer = TrajectoryTrainer(
+            _make_model(), TrainerConfig(stability=StabilityConfig(nan_detection=True))
+        )
         traj, ctx = _sample_data()
         nan_traj = traj.at[0, 0, 0].set(jnp.nan)
 
@@ -695,7 +713,9 @@ class TestStabilityPolicy:
 
     def test_nan_detection_false_applies_raw_gradients(self) -> None:
         """With nan_detection off, gradients are applied untouched — honestly."""
-        trainer = TrajectoryTrainer(_make_model(), TrainerConfig(nan_detection=False))
+        trainer = TrajectoryTrainer(
+            _make_model(), TrainerConfig(stability=StabilityConfig(nan_detection=False))
+        )
         traj, ctx = _sample_data()
         nan_traj = traj.at[0, 0, 0].set(jnp.nan)
 
@@ -761,15 +781,15 @@ class TestFlopsProfiling:
         m0 = trainer.train_step(traj, ctx, key=jax.random.key(0))
         m1 = trainer.train_step(traj, ctx, key=jax.random.key(1))
 
-        assert m0.flops_per_step > 0.0
-        assert m1.flops_per_step == m0.flops_per_step
+        assert m0.profile.flops_per_step > 0.0
+        assert m1.profile.flops_per_step == m0.profile.flops_per_step
 
     def test_flops_zero_when_disabled(self) -> None:
         """The default reports an honest 0.0 (profiling off), never a fake count."""
         trainer = TrajectoryTrainer(_make_model(), TrainerConfig())
         traj, ctx = _sample_data()
         metrics = trainer.train_step(traj, ctx, key=jax.random.key(0))
-        assert metrics.flops_per_step == 0.0
+        assert metrics.profile.flops_per_step == 0.0
 
 
 class TestBatchedTrainStep:
@@ -839,7 +859,7 @@ class TestBatchedTrainStep:
 
     def test_batched_scenes_draw_distinct_schedule_strata(self) -> None:
         """A B-scene batch spreads its diffusion timesteps across B strata."""
-        num_timesteps = _make_model().config.num_timesteps
+        num_timesteps = _make_model().config.schedule.num_timesteps
         batch_size = num_timesteps  # one stratum per timestep bin
         key = jax.random.key(3)
         scene_keys = jax.random.split(key, batch_size)
@@ -885,7 +905,7 @@ class TestPhysicsAlphaBarAnnealing:
             physics_config=DiffAVPhysicsConfig(
                 kinematic_weight=1.0,
                 collision_weight=1.0,
-                adaptive_weighting=False,
+                weight_schedule=PhysicsWeightSchedule(enabled=False),
             ),
             physics_x0_annealing=annealing,
         )
@@ -899,7 +919,7 @@ class TestPhysicsAlphaBarAnnealing:
     @staticmethod
     def _reference_outputs_and_physics() -> tuple[jax.Array, jax.Array]:
         """Recompute (ᾱ_t, unannealed physics loss) with matched seed/key."""
-        from diffav.physics.losses import DiffAVPhysicsLoss
+        from diffav.physics.losses import DiffAVPhysicsLoss  # noqa: PLC0415
 
         reference_model = _make_model()
         traj, ctx = _sample_data()
@@ -908,7 +928,7 @@ class TestPhysicsAlphaBarAnnealing:
             DiffAVPhysicsConfig(
                 kinematic_weight=1.0,
                 collision_weight=1.0,
-                adaptive_weighting=False,
+                weight_schedule=PhysicsWeightSchedule(enabled=False),
             )
         )
         physics_total, _ = physics.compute_loss(outputs.prediction, 0)
@@ -937,4 +957,20 @@ class TestPhysicsAlphaBarAnnealing:
         """The anneal touches only the physics term."""
         aux_on = self._step_aux(annealing=True)
         aux_off = self._step_aux(annealing=False)
-        assert jnp.allclose(aux_on["diffusion_loss"], aux_off["diffusion_loss"])
+        np.testing.assert_array_equal(
+            np.asarray(aux_on["diffusion_loss"]),
+            np.asarray(aux_off["diffusion_loss"]),
+        )
+
+    def test_valid_mask_isolates_padded_agent_slot_in_train_step(self) -> None:
+        """Perturbing a masked-out agent row does not change diffusion loss or update."""
+        traj, ctx = _sample_data()
+        # Mask out agent slot 1 across all timesteps (unbatched 3-D and batched 4-D).
+        valid_mask = jnp.ones(traj.shape[:2], dtype=jnp.float32).at[1, :].set(0.0)
+        traj_perturbed = traj.at[1, :, :].set(999.0)
+
+        t_a = TrajectoryTrainer(_make_model(), TrainerConfig())
+        t_b = TrajectoryTrainer(_make_model(), TrainerConfig())
+        m_a = t_a.train_step(traj, ctx, key=jax.random.key(55), valid_mask=valid_mask)
+        m_b = t_b.train_step(traj_perturbed, ctx, key=jax.random.key(55), valid_mask=valid_mask)
+        assert m_a.diffusion_loss == pytest.approx(m_b.diffusion_loss, rel=1e-5, abs=1e-6)

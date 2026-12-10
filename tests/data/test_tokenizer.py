@@ -8,11 +8,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from datarax.core.element_batch import Batch, Element
+from datarax.core import batch_ops
+from datarax.core.element_batch import Element
 from flax import nnx
 
 from diffav.core.types import Modality, ModalityMode
 from diffav.data.tokenizer import (
+    ModalityBudgetConfig,
+    ModalitySelectionConfig,
     resolve_active_modalities,
     SceneTokenizer,
     TokenizerConfig,
@@ -63,12 +66,27 @@ def _wod_motion_data() -> dict[str, Any]:
 
 def _small_config(**overrides: Any) -> TokenizerConfig:
     """Tokenizer config with small dims for test speed."""
+    budget_kwargs: dict[str, Any] = {
+        "max_polylines": overrides.pop("max_polylines", 16),
+        "num_lidar_points": overrides.pop("num_lidar_points", 64),
+    }
+    if "crop_radius" in overrides:
+        budget_kwargs["crop_radius"] = overrides.pop("crop_radius")
+
+    modality_kwargs: dict[str, Any] = {}
+    for name in ("agent", "map", "ego", "lidar", "camera"):
+        legacy = f"{name}_modality"
+        if legacy in overrides:
+            modality_kwargs[name] = overrides.pop(legacy)
+        elif name in overrides:
+            modality_kwargs[name] = overrides.pop(name)
+
     defaults: dict[str, Any] = {
         "embed_dim": 64,
         "num_heads": 4,
         "num_egnn_layers": 2,
-        "max_polylines": 16,
-        "num_lidar_points": 64,
+        "budgets": ModalityBudgetConfig(**budget_kwargs),
+        "modalities": ModalitySelectionConfig(**modality_kwargs),
     }
     defaults.update(overrides)
     return TokenizerConfig(**defaults)
@@ -94,8 +112,7 @@ class TestModalityNegotiation:
             element_spec=_wod_motion_spec(),
             rngs=nnx.Rngs(0),
         )
-        result, _, _ = tokenizer.apply(_wod_motion_data(), {}, {})
-        # 4 agents + 16 map polylines + 1 ego = 21 tokens
+        result = tokenizer.apply(Element(data=_wod_motion_data())).data
         assert result["scene_embedding"].shape == (21, 64)
         assert "lidar_emb" not in result
         assert "camera_emb" not in result
@@ -116,7 +133,7 @@ class TestModalityNegotiation:
         data = _wod_motion_data()
         data["lidar/points"] = np.zeros((128, 3), dtype=np.float32)
         data["camera/images"] = np.zeros((5, 32, 32, 3), dtype=np.float32)
-        result, _, _ = tokenizer.apply(data, {}, {})
+        result = tokenizer.apply(Element(data=data)).data
         assert result["scene_embedding"].shape == (21, 64)
         assert "lidar_emb" not in result
         assert "camera_emb" not in result
@@ -163,7 +180,7 @@ class TestModalityNegotiation:
         jnp_data = {k: jnp.array(v) for k, v in _wod_motion_data().items()}
 
         def loss_fn(model: SceneTokenizer) -> jax.Array:
-            result, _, _ = model.apply(jnp_data, {}, {})
+            result = model.apply(Element(data=jnp_data)).data
             return jnp.sum(result["scene_embedding"])
 
         grads = nnx.grad(loss_fn)(tokenizer)
@@ -182,8 +199,7 @@ class TestModalityNegotiation:
 
         @nnx.jit
         def jit_apply(model: SceneTokenizer) -> dict[str, Any]:
-            result, _, _ = model.apply(jnp_data, {}, {})
-            return result
+            return model.apply(Element(data=jnp_data)).data
 
         first = jit_apply(tokenizer)
         second = jit_apply(tokenizer)
@@ -192,55 +208,37 @@ class TestModalityNegotiation:
         assert jnp.array_equal(first["scene_embedding"], second["scene_embedding"])
 
     def test_jit_matches_eager_at_double_precision(self) -> None:
-        """The jitted graph is semantically identical to the eager pipeline.
+        """The jitted graph is semantically identical to the eager pipeline."""
+        with jax.enable_x64(True), jax.default_device(jax.devices("cpu")[0]):
+            tokenizer = SceneTokenizer(
+                _small_config(),
+                element_spec=_wod_motion_spec(),
+                rngs=nnx.Rngs(0),
+            )
+            state = nnx.state(tokenizer)
+            state = jax.tree.map(
+                lambda x: x.astype(jnp.float64) if jnp.issubdtype(x.dtype, jnp.floating) else x,
+                state,
+            )
+            nnx.update(tokenizer, state)
+            jnp_data = {
+                k: (jnp.asarray(v, dtype=jnp.float64) if v.dtype.kind == "f" else jnp.asarray(v))
+                for k, v in _wod_motion_data().items()
+            }
+            eager = tokenizer.apply(Element(data=jnp_data)).data
 
-        Bit-level f32 agreement between eager and jit is not a JAX
-        contract: the GPU backend compiles fused attention kernels whose
-        internal precision and reduction order differ per compile
-        (``jax.nn.dot_product_attention`` computes at reduced internal
-        precision on GPU even for f64 inputs). Run the comparison in
-        float64 on CPU instead, where rounding shrinks to machine epsilon:
-        the two paths must then agree tightly, while a logic divergence
-        introduced by tracing would not shrink with precision.
-        """
-        x64_was_enabled = bool(getattr(jax.config, "jax_enable_x64"))
-        jax.config.update("jax_enable_x64", True)
-        try:
-            with jax.default_device(jax.devices("cpu")[0]):
-                tokenizer = SceneTokenizer(
-                    _small_config(),
-                    element_spec=_wod_motion_spec(),
-                    rngs=nnx.Rngs(0),
-                )
-                state = nnx.state(tokenizer)
-                state = jax.tree.map(
-                    lambda x: x.astype(jnp.float64) if jnp.issubdtype(x.dtype, jnp.floating) else x,
-                    state,
-                )
-                nnx.update(tokenizer, state)
-                jnp_data = {
-                    k: (
-                        jnp.asarray(v, dtype=jnp.float64) if v.dtype.kind == "f" else jnp.asarray(v)
-                    )
-                    for k, v in _wod_motion_data().items()
-                }
-                eager, _, _ = tokenizer.apply(jnp_data, {}, {})
+            @nnx.jit
+            def jit_apply(model: SceneTokenizer) -> dict[str, Any]:
+                return model.apply(Element(data=jnp_data)).data
 
-                @nnx.jit
-                def jit_apply(model: SceneTokenizer) -> dict[str, Any]:
-                    result, _, _ = model.apply(jnp_data, {}, {})
-                    return result
-
-                jitted = jit_apply(tokenizer)
-                assert eager["scene_embedding"].dtype == jnp.float64
-                assert jnp.allclose(
-                    jitted["scene_embedding"],
-                    eager["scene_embedding"],
-                    rtol=1e-9,
-                    atol=1e-12,
-                )
-        finally:
-            jax.config.update("jax_enable_x64", x64_was_enabled)
+            jitted = jit_apply(tokenizer)
+            assert eager["scene_embedding"].dtype == jnp.float64
+            assert jnp.allclose(
+                jitted["scene_embedding"],
+                eager["scene_embedding"],
+                rtol=1e-9,
+                atol=1e-12,
+            )
 
 
 @pytest.mark.slow
@@ -254,8 +252,10 @@ class TestSceneTokenizer:
             embed_dim=64,
             num_heads=4,
             num_egnn_layers=2,
-            max_polylines=16,
-            num_lidar_points=64,
+            budgets=ModalityBudgetConfig(
+                max_polylines=16,
+                num_lidar_points=64,
+            ),
         )
         return SceneTokenizer(config, rngs=nnx.Rngs(0))
 
@@ -282,35 +282,50 @@ class TestSceneTokenizer:
             "camera/images": support.seeded_normal(5, 32, 32, 3).astype(np.float32),
         }
 
-    def test_end_to_end_produces_scene_embedding(self, tokenizer, wod_data) -> None:
+    def test_end_to_end_produces_scene_embedding(
+        self,
+        tokenizer: SceneTokenizer,
+        wod_data: dict[str, Any],
+    ) -> None:
         """Full pipeline produces scene_embedding with correct embed_dim."""
-        result, _, _ = tokenizer.apply(wod_data, {}, {})
+        result = tokenizer.apply(Element(data=wod_data)).data
         assert "scene_embedding" in result
         assert result["scene_embedding"].shape[-1] == 64
 
-    def test_all_intermediate_embeddings_present(self, tokenizer, wod_data) -> None:
+    def test_all_intermediate_embeddings_present(
+        self,
+        tokenizer: SceneTokenizer,
+        wod_data: dict[str, Any],
+    ) -> None:
         """All modality embeddings are in the output."""
-        result, _, _ = tokenizer.apply(wod_data, {}, {})
+        result = tokenizer.apply(Element(data=wod_data)).data
         for key in ["agent_emb", "ego_emb", "map_emb", "lidar_emb", "camera_emb"]:
             assert key in result, f"Missing embedding: {key}"
 
-    def test_embedding_shapes(self, tokenizer, wod_data) -> None:
+    def test_embedding_shapes(
+        self,
+        tokenizer: SceneTokenizer,
+        wod_data: dict[str, Any],
+    ) -> None:
         """Each modality embedding has expected shape."""
-        result, _, _ = tokenizer.apply(wod_data, {}, {})
+        result = tokenizer.apply(Element(data=wod_data)).data
         assert result["agent_emb"].shape == (4, 64)
         assert result["ego_emb"].shape == (64,)
         assert result["map_emb"].shape == (16, 64)
         assert result["lidar_emb"].shape == (64, 64)
         assert result["camera_emb"].shape == (5, 64)
-        # Total: 4 agents + 1 ego + 16 map + 64 lidar + 5 camera = 90
         assert result["scene_embedding"].shape == (90, 64)
 
-    def test_gradient_flow_end_to_end(self, tokenizer, wod_data) -> None:
+    def test_gradient_flow_end_to_end(
+        self,
+        tokenizer: SceneTokenizer,
+        wod_data: dict[str, Any],
+    ) -> None:
         """Gradients flow through the entire differentiable pipeline."""
         jnp_data = {k: jnp.array(v) for k, v in wod_data.items()}
 
         def loss_fn(model: SceneTokenizer) -> jax.Array:
-            result, _, _ = model.apply(jnp_data, {}, {})
+            result = model.apply(Element(data=jnp_data)).data
             return jnp.sum(result["scene_embedding"])
 
         grads = nnx.grad(loss_fn)(tokenizer)
@@ -319,19 +334,28 @@ class TestSceneTokenizer:
         has_nonzero = any(jnp.any(jnp.abs(g) > 0).item() for g in grad_leaves)
         assert has_nonzero
 
-    def test_deterministic_output(self, tokenizer, wod_data) -> None:
+    def test_deterministic_output(
+        self,
+        tokenizer: SceneTokenizer,
+        wod_data: dict[str, Any],
+    ) -> None:
         """Same input produces identical output across calls."""
-        result1, _, _ = tokenizer.apply(wod_data, {}, {})
-        result2, _, _ = tokenizer.apply(wod_data, {}, {})
-        assert jnp.allclose(result1["scene_embedding"], result2["scene_embedding"])
+        result1 = tokenizer.apply(Element(data=wod_data)).data
+        result2 = tokenizer.apply(Element(data=wod_data)).data
+        np.testing.assert_array_equal(
+            np.asarray(result1["scene_embedding"]),
+            np.asarray(result2["scene_embedding"]),
+        )
 
-    def test_state_metadata_passthrough(self, tokenizer, wod_data) -> None:
-        """State and metadata are passed through unchanged."""
+    def test_state_passthrough(
+        self,
+        tokenizer: SceneTokenizer,
+        wod_data: dict[str, Any],
+    ) -> None:
+        """Element state is passed through unchanged."""
         state = {"counter": 42}
-        metadata = {"source": "test"}
-        _, out_state, out_meta = tokenizer.apply(wod_data, state, metadata)
-        assert out_state == state
-        assert out_meta == metadata
+        out = tokenizer.apply(Element(data=wod_data, state=state))
+        assert out.state == state
 
     def test_config_defaults(self) -> None:
         """TokenizerConfig has expected default values."""
@@ -348,28 +372,34 @@ class TestSceneTokenizer:
         with pytest.raises(AttributeError):
             config.embed_dim = 128  # type: ignore[misc]
 
-    def test_batch_call(self, tokenizer, wod_data) -> None:
+    def test_batch_call(
+        self,
+        tokenizer: SceneTokenizer,
+        wod_data: dict[str, Any],
+    ) -> None:
         """SceneTokenizer __call__ works with datarax Batch."""
-        jnp_data = {k: jnp.array(v) for k, v in wod_data.items()}
-        batch = Batch([Element(data=jnp_data, state={}) for _ in range(2)])
+        stacked = {k: jnp.stack([jnp.array(v), jnp.array(v)]) for k, v in wod_data.items()}
+        batch = batch_ops.from_arrays(stacked)
         result = tokenizer(batch)
         assert result.batch_size == 2
-        result_data = result.data.get_value()
-        assert result_data["scene_embedding"].shape[-1] == 64
-        assert result_data["scene_embedding"].shape[0] == 2
-        assert jnp.isfinite(result_data["scene_embedding"]).all()
+        assert result.data["scene_embedding"].shape[-1] == 64
+        assert result.data["scene_embedding"].shape[0] == 2
+        assert jnp.isfinite(result.data["scene_embedding"]).all()
 
-    def test_batch_call_all_embeddings_present(self, tokenizer, wod_data) -> None:
+    def test_batch_call_all_embeddings_present(
+        self,
+        tokenizer: SceneTokenizer,
+        wod_data: dict[str, Any],
+    ) -> None:
         """All modality embeddings present in batch output."""
-        jnp_data = {k: jnp.array(v) for k, v in wod_data.items()}
-        batch = Batch([Element(data=jnp_data, state={}) for _ in range(2)])
+        stacked = {k: jnp.stack([jnp.array(v), jnp.array(v)]) for k, v in wod_data.items()}
+        batch = batch_ops.from_arrays(stacked)
         result = tokenizer(batch)
-        result_data = result.data.get_value()
         for key in ["agent_emb", "ego_emb", "map_emb", "lidar_emb", "camera_emb"]:
-            assert key in result_data, f"Missing embedding: {key}"
-            assert result_data[key].shape[0] == 2  # batch dim
+            assert key in result.data, f"Missing embedding: {key}"
+            assert result.data[key].shape[0] == 2
 
-    def test_batch_call_distinct_inputs(self, tokenizer) -> None:
+    def test_batch_call_distinct_inputs(self, tokenizer: SceneTokenizer) -> None:
         """Batch with different inputs produces different outputs per element."""
         num_agents = 4
         num_steps = 91
@@ -395,17 +425,13 @@ class TestSceneTokenizer:
                 "camera/images": jnp.zeros((5, 32, 32, 3)),
             }
 
-        batch = Batch(
-            [
-                Element(data=_make_data(key1), state={}),
-                Element(data=_make_data(key2), state={}),
-            ]
-        )
+        d1 = _make_data(key1)
+        d2 = _make_data(key2)
+        batch = batch_ops.from_arrays({k: jnp.stack([d1[k], d2[k]]) for k in d1})
         result = tokenizer(batch)
-        result_data = result.data.get_value()
         assert not jnp.allclose(
-            result_data["scene_embedding"][0],
-            result_data["scene_embedding"][1],
+            result.data["scene_embedding"][0],
+            result.data["scene_embedding"][1],
         )
 
 
@@ -420,14 +446,16 @@ class TestEncoderDropoutWiring:
         )
         data = _wod_motion_data()
         tokenizer.train()
-        train_out, _, _ = tokenizer.apply(data, {}, {})
+        train_out = tokenizer.apply(Element(data=data)).data
         tokenizer.eval()
-        eval_out, _, _ = tokenizer.apply(data, {}, {})
-        assert jnp.allclose(train_out["scene_embedding"], eval_out["scene_embedding"])
+        eval_out = tokenizer.apply_deterministic(Element(data=data)).data
+        np.testing.assert_array_equal(
+            np.asarray(train_out["scene_embedding"]),
+            np.asarray(eval_out["scene_embedding"]),
+        )
 
     def test_dropout_active_in_train_mode(self) -> None:
-        """With rate > 0 and plain rngs, tokenization is stochastic in train mode
-        and deterministic in eval mode; no named dropout stream is needed."""
+        """With rate > 0, train mode varies by key and eval mode is deterministic."""
         tokenizer = SceneTokenizer(
             _small_config(dropout_rate=0.5),
             element_spec=_wod_motion_spec(),
@@ -435,9 +463,9 @@ class TestEncoderDropoutWiring:
         )
         data = _wod_motion_data()
         tokenizer.train()
-        first, _, _ = tokenizer.apply(data, {}, {})
-        second, _, _ = tokenizer.apply(data, {}, {})
+        first = tokenizer.apply(Element(data=data), key=jax.random.key(0)).data
+        second = tokenizer.apply(Element(data=data), key=jax.random.key(1)).data
         tokenizer.eval()
-        det, _, _ = tokenizer.apply(data, {}, {})
+        det = tokenizer.apply_deterministic(Element(data=data)).data
         assert not jnp.allclose(first["scene_embedding"], second["scene_embedding"])
         assert not jnp.allclose(first["scene_embedding"], det["scene_embedding"])

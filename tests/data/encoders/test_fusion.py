@@ -6,8 +6,10 @@ from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
-from datarax.core.element_batch import Batch, Element
+from datarax.core import batch_ops
+from datarax.core.element_batch import Element
 from flax import nnx
 
 from diffav.core.types import FusionStrategy
@@ -43,25 +45,25 @@ class TestSceneFusionOperator:
         )
         return SceneFusionOperator(config, rngs=nnx.Rngs(0))
 
-    def test_cross_attention_output_shape(self, sample_data) -> None:
+    def test_cross_attention_output_shape(self, sample_data: dict[str, Any]) -> None:
         """Cross-attention produces scene_embedding with correct total tokens."""
         op = self._make_operator(FusionStrategy.CROSS_ATTENTION)
-        result, _, _ = op.apply(sample_data, {}, {})
+        result = op.apply(Element(data=sample_data)).data
         assert "scene_embedding" in result
         # 8 agents + 1 ego + 16 map = 25 tokens
         assert result["scene_embedding"].shape == (25, 64)
 
-    def test_early_fusion_output_shape(self, sample_data) -> None:
+    def test_early_fusion_output_shape(self, sample_data: dict[str, Any]) -> None:
         """Early fusion produces scene_embedding with correct total tokens."""
         op = self._make_operator(FusionStrategy.EARLY)
-        result, _, _ = op.apply(sample_data, {}, {})
+        result = op.apply(Element(data=sample_data)).data
         assert "scene_embedding" in result
         assert result["scene_embedding"].shape == (25, 64)
 
-    def test_additive_fusion_output_shape(self, sample_data) -> None:
+    def test_additive_fusion_output_shape(self, sample_data: dict[str, Any]) -> None:
         """Additive fusion produces scene_embedding with correct total tokens."""
         op = self._make_operator(FusionStrategy.ADDITIVE)
-        result, _, _ = op.apply(sample_data, {}, {})
+        result = op.apply(Element(data=sample_data)).data
         assert "scene_embedding" in result
         assert result["scene_embedding"].shape == (25, 64)
 
@@ -83,88 +85,85 @@ class TestSceneFusionOperator:
                 validity_fields=["agent_token_valid"],
             )
 
-    def test_gradient_flows_cross_attention(self, sample_data) -> None:
+    def test_gradient_flows_cross_attention(self, sample_data: dict[str, Any]) -> None:
         """Verify differentiability through cross-attention fusion."""
         op = self._make_operator(FusionStrategy.CROSS_ATTENTION)
 
         def loss_fn(model: SceneFusionOperator) -> jax.Array:
-            result, _, _ = model.apply(sample_data, {}, {})
+            result = model.apply(Element(data=sample_data)).data
             return jnp.sum(result["scene_embedding"])
 
         grads = nnx.grad(loss_fn)(op)
         has_nonzero = any(jnp.any(jnp.abs(g) > 0).item() for g in jax.tree.leaves(grads))
         assert has_nonzero
 
-    def test_gradient_flows_early(self, sample_data) -> None:
+    def test_gradient_flows_early(self, sample_data: dict[str, Any]) -> None:
         """Verify differentiability through early fusion."""
         op = self._make_operator(FusionStrategy.EARLY)
 
         def loss_fn(model: SceneFusionOperator) -> jax.Array:
-            result, _, _ = model.apply(sample_data, {}, {})
+            result = model.apply(Element(data=sample_data)).data
             return jnp.sum(result["scene_embedding"])
 
         grads = nnx.grad(loss_fn)(op)
         has_nonzero = any(jnp.any(jnp.abs(g) > 0).item() for g in jax.tree.leaves(grads))
         assert has_nonzero
 
-    def test_jit_compatible(self, sample_data) -> None:
+    def test_jit_compatible(self, sample_data: dict[str, Any]) -> None:
         """Fusion operator works under nnx.jit compilation."""
         op = self._make_operator(FusionStrategy.CROSS_ATTENTION)
 
         @nnx.jit
         def jit_apply(model: SceneFusionOperator) -> dict[str, Any]:
-            result, _, _ = model.apply(sample_data, {}, {})
-            return result
+            return model.apply(Element(data=sample_data)).data
 
         result = jit_apply(op)
         assert result["scene_embedding"].shape == (25, 64)
         assert jnp.isfinite(result["scene_embedding"]).all()
 
-    def test_deterministic_output(self, sample_data) -> None:
+    def test_deterministic_output(self, sample_data: dict[str, Any]) -> None:
         """Same input produces identical output across calls."""
         op = self._make_operator(FusionStrategy.CROSS_ATTENTION)
-        result1, _, _ = op.apply(sample_data, {}, {})
-        result2, _, _ = op.apply(sample_data, {}, {})
-        assert jnp.allclose(result1["scene_embedding"], result2["scene_embedding"])
+        result1 = op.apply(Element(data=sample_data)).data
+        result2 = op.apply(Element(data=sample_data)).data
+        np.testing.assert_array_equal(
+            np.asarray(result1["scene_embedding"]),
+            np.asarray(result2["scene_embedding"]),
+        )
 
-    def test_state_metadata_passthrough(self, sample_data) -> None:
-        """State and metadata are passed through unchanged."""
+    def test_state_passthrough(self, sample_data: dict[str, Any]) -> None:
+        """Element state is passed through unchanged."""
         op = self._make_operator(FusionStrategy.EARLY)
         state = {"counter": 42}
-        metadata = {"source": "test"}
-        _, out_state, out_meta = op.apply(sample_data, state, metadata)
-        assert out_state == state
-        assert out_meta == metadata
+        out = op.apply(Element(data=sample_data, state=state))
+        assert out.state == state
 
-    def test_preserves_input_fields(self, sample_data) -> None:
+    def test_preserves_input_fields(self, sample_data: dict[str, Any]) -> None:
         """Original modality embeddings are preserved in output."""
         op = self._make_operator(FusionStrategy.ADDITIVE)
-        result, _, _ = op.apply(sample_data, {}, {})
-        assert jnp.allclose(result["agent_emb"], sample_data["agent_emb"])
-        assert jnp.allclose(result["ego_emb"], sample_data["ego_emb"])
-        assert jnp.allclose(result["map_emb"], sample_data["map_emb"])
+        result = op.apply(Element(data=sample_data)).data
+        assert jnp.array_equal(result["agent_emb"], sample_data["agent_emb"])
+        assert jnp.array_equal(result["ego_emb"], sample_data["ego_emb"])
+        assert jnp.array_equal(result["map_emb"], sample_data["map_emb"])
 
-    def test_batch_call(self, sample_data) -> None:
+    def test_batch_call(self, sample_data: dict[str, Any]) -> None:
         """Operator __call__ works with datarax Batch."""
         op = self._make_operator(FusionStrategy.CROSS_ATTENTION)
-        batch = Batch([Element(data=sample_data, state={}) for _ in range(2)])
+        batch = batch_ops.from_arrays({k: jnp.stack([v, v]) for k, v in sample_data.items()})
         result = op(batch)
         assert result.batch_size == 2
-        result_data = result.data.get_value()
-        # 8 agents + 1 ego + 16 map = 25 tokens
-        assert result_data["scene_embedding"].shape == (2, 25, 64)
-        assert jnp.isfinite(result_data["scene_embedding"]).all()
+        assert result.data["scene_embedding"].shape == (2, 25, 64)
+        assert jnp.isfinite(result.data["scene_embedding"]).all()
 
-    def test_batch_call_all_strategies(self, sample_data) -> None:
+    def test_batch_call_all_strategies(self, sample_data: dict[str, Any]) -> None:
         """Batch __call__ works for all fusion strategies."""
+        batch = batch_ops.from_arrays({k: jnp.stack([v, v]) for k, v in sample_data.items()})
         for strategy in (
             FusionStrategy.CROSS_ATTENTION,
             FusionStrategy.EARLY,
             FusionStrategy.ADDITIVE,
         ):
             op = self._make_operator(strategy)
-            batch = Batch([Element(data=sample_data, state={}) for _ in range(2)])
             result = op(batch)
             assert result.batch_size == 2
-            result_data = result.data.get_value()
-            assert result_data["scene_embedding"].shape == (2, 25, 64)
+            assert result.data["scene_embedding"].shape == (2, 25, 64)

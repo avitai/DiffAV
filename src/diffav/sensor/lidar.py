@@ -36,6 +36,7 @@ from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
+from substrax.math import safe_divide, safe_norm
 
 from diffav.core.config import validate_positive
 from diffav.core.constants import LIDAR_HIT_WEIGHT_THRESHOLD_FACTOR
@@ -111,9 +112,6 @@ class LiDARRayCaster:
 
     Beams with cumulated density below ``density_threshold`` are clipped to
     ``max_range`` (no hit).
-
-    Args:
-        config: LiDAR configuration.
     """
 
     def __init__(self, config: LiDARConfig) -> None:
@@ -158,7 +156,7 @@ class LiDARRayCaster:
         dy = cos_el * jnp.sin(az_flat)
         dz = jnp.sin(el_flat)
         dirs = jnp.stack([dx, dy, dz], axis=-1)  # (B, 3)
-        return dirs / (jnp.linalg.norm(dirs, axis=-1, keepdims=True) + 1e-8)
+        return safe_divide(dirs, safe_norm(dirs, axis=-1, keepdims=True))
 
     def _sample_voxel(self, voxel: jax.Array, pts: jax.Array) -> jax.Array:
         """Trilinearly sample density from a voxel grid.
@@ -257,15 +255,20 @@ class LiDARRayCaster:
         # Beer-Lambert opacity scaled by the marching step size, so the
         # absorption profile is invariant to num_steps.
         step_size = cfg.max_range / (cfg.num_steps - 1) if cfg.num_steps > 1 else cfg.max_range
-        alpha = 1.0 - jnp.exp(-jnp.clip(densities, 0.0, None) * step_size)
-        transmittance = jnp.cumprod(
-            jnp.concatenate([jnp.ones((n_beams, 1)), 1.0 - alpha[:, :-1] + 1e-6], axis=1),
+        optical_depth_step = jnp.clip(densities, 0.0, None) * step_size
+        alpha = -jnp.expm1(-optical_depth_step)
+        exclusive_depth = jnp.concatenate(
+            [
+                jnp.zeros((n_beams, 1), dtype=optical_depth_step.dtype),
+                jnp.cumsum(optical_depth_step[:, :-1], axis=1),
+            ],
             axis=1,
-        )  # (B, S)
+        )
+        transmittance = jnp.exp(-exclusive_depth)  # (B, S), strictly in (0, 1]
         weights = alpha * transmittance  # (B, S)
 
-        weights_sum = jnp.sum(weights, axis=1, keepdims=True) + 1e-8
-        weights_norm = weights / weights_sum  # (B, S)
+        weights_sum = jnp.sum(weights, axis=1, keepdims=True)
+        weights_norm = safe_divide(weights, weights_sum)  # (B, S)
 
         # Expected hit distance and density-weighted intensity.
         hit_t = jnp.sum(weights_norm * t_vals[None, :], axis=1)  # (B,)

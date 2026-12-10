@@ -16,6 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import nnx
+from substrax.testing.accuracy import assert_forward_error
 
 from diffav.api.map_conditioned import (
     MapConditionedTrajectoryConfig,
@@ -23,9 +24,13 @@ from diffav.api.map_conditioned import (
 )
 from diffav.core.geometry import RoadEdges
 from diffav.core.types import ModalityMode
-from diffav.data.tokenizer import TokenizerConfig
-from diffav.models.trajectory_diffusion import GuidanceSpec, TrajectoryDiffusionConfig
-from diffav.physics.losses import DiffAVPhysicsConfig
+from diffav.data.tokenizer import ModalityBudgetConfig, ModalitySelectionConfig, TokenizerConfig
+from diffav.models.trajectory_diffusion import (
+    DiffusionScheduleConfig,
+    GuidanceSpec,
+    TrajectoryDiffusionConfig,
+)
+from diffav.physics.losses import DiffAVPhysicsConfig, PhysicsWeightSchedule
 from tests import support
 
 
@@ -66,10 +71,13 @@ def _config(**diffusion_overrides: Any) -> MapConditionedTrajectoryConfig:
         embed_dim=_EMBED,
         num_heads=4,
         num_egnn_layers=1,
-        max_polylines=8,
-        lidar_modality=ModalityMode.OFF,
-        camera_modality=ModalityMode.OFF,
+        budgets=ModalityBudgetConfig(max_polylines=8),
+        modalities=ModalitySelectionConfig(
+            lidar=ModalityMode.OFF,
+            camera=ModalityMode.OFF,
+        ),
     )
+    num_timesteps = diffusion_overrides.pop("num_timesteps", 10)
     diffusion_defaults: dict[str, Any] = {
         "hidden_dim": _EMBED,
         "num_heads": 4,
@@ -78,7 +86,7 @@ def _config(**diffusion_overrides: Any) -> MapConditionedTrajectoryConfig:
         "num_social_layers": 1,
         "future_steps": _FUTURE,
         "num_agents_max": 8,
-        "num_timesteps": 10,
+        "schedule": DiffusionScheduleConfig(num_timesteps=num_timesteps),
         "context_dim": _EMBED,
         "scene_token_dim": _EMBED,
         "use_map_cross_attention": True,
@@ -195,7 +203,7 @@ class TestMapConditionedModel:
         scene, traj, rows = _scene(), _trajectories(), _agent_rows()
         graphdef, params, rest = nnx.split(model, nnx.Param, ...)
 
-        def loss_fn(p: nnx.State) -> jax.Array:
+        def loss_fn(p: nnx.State[Any, Any]) -> jax.Array:
             merged = nnx.merge(graphdef, p, rest)
             return merged.compute_loss(
                 scene, traj, rows, reference_pose=_reference_pose(), key=jax.random.key(4)
@@ -259,7 +267,10 @@ class TestMapConditionedGuidance:
             key=jax.random.key(2),
             guidance=GuidanceSpec(reward_fn=self._forward_reward, scale=0.0),
         )
-        assert jnp.allclose(unguided.trajectories, zero_scale.trajectories)
+        np.testing.assert_array_equal(
+            np.asarray(zero_scale.trajectories),
+            np.asarray(unguided.trajectories),
+        )
 
     def test_guidance_shifts_sample_toward_reward(self) -> None:
         """Positive guidance on a +x reward increases the sampled x coordinate."""
@@ -355,7 +366,9 @@ class TestSceneTokenValidity:
     def test_encode_scene_returns_aligned_validity(self) -> None:
         """The validity vector has one boolean per fused scene token."""
         model = _model()
-        scene_tokens, _agent_emb, scene_token_valid = model._encode_scene(_scene())
+        scene_tokens, _agent_emb, scene_token_valid = model._encode_scene(  # pyright: ignore[reportPrivateUsage]
+            _scene()
+        )
         assert scene_token_valid.shape == (scene_tokens.shape[0],)
         assert scene_token_valid.dtype == jnp.bool_
 
@@ -364,7 +377,9 @@ class TestSceneTokenValidity:
         # _scene has 4 unique polylines; the tokenizer caps at 8 slots, plus 4
         # (all valid) agent tokens and 1 ego token — so 9 of 13 tokens are valid.
         model = _model()
-        _tokens, _agent_emb, scene_token_valid = model._encode_scene(_scene())
+        _tokens, _agent_emb, scene_token_valid = model._encode_scene(  # pyright: ignore[reportPrivateUsage]
+            _scene()
+        )
         assert scene_token_valid.shape == (_RAW_AGENTS + 8 + 1,)
         assert int(jnp.sum(scene_token_valid)) == _RAW_AGENTS + 4 + 1
 
@@ -375,7 +390,9 @@ class TestSceneTokenValidity:
         valid = np.ones((_RAW_AGENTS, 91), dtype=np.int64)
         valid[1] = 0  # agent 1 has no valid step
         scene["state/all/valid"] = valid
-        _tokens, _agent_emb, scene_token_valid = model._encode_scene(scene)
+        _tokens, _agent_emb, scene_token_valid = model._encode_scene(  # pyright: ignore[reportPrivateUsage]
+            scene
+        )
         assert bool(scene_token_valid[0])
         assert not bool(scene_token_valid[1])
 
@@ -384,6 +401,14 @@ def _physics_config(
     *, annealing: bool = True, **physics_overrides: Any
 ) -> MapConditionedTrajectoryConfig:
     """The default coupled config with physics enabled on the x̂₀ estimate."""
+    schedule_kwargs: dict[str, Any] = {}
+    if "adaptive_weighting" in physics_overrides:
+        schedule_kwargs["enabled"] = physics_overrides.pop("adaptive_weighting")
+    for key in ("enabled", "schedule_type", "transition_epochs"):
+        if key in physics_overrides:
+            schedule_kwargs[key] = physics_overrides.pop(key)
+    if schedule_kwargs and "weight_schedule" not in physics_overrides:
+        physics_overrides["weight_schedule"] = PhysicsWeightSchedule(**schedule_kwargs)
     return dataclasses.replace(
         _config(),
         physics=DiffAVPhysicsConfig(**physics_overrides),
@@ -507,7 +532,7 @@ class TestMapConditionedPhysics:
         scene, traj, rows = _scene(), _trajectories(), _agent_rows()
         graphdef, params, rest = nnx.split(model, nnx.Param, ...)
 
-        def loss_fn(p: nnx.State) -> jax.Array:
+        def loss_fn(p: nnx.State[Any, Any]) -> jax.Array:
             merged = nnx.merge(graphdef, p, rest)
             return merged.compute_loss(
                 scene,
@@ -552,7 +577,7 @@ class TestMapConditionedPhysics:
             )
 
         jitted = step(model, scene, traj, rows, pose, edges, mask, key)
-        assert jnp.allclose(eager, jitted)
+        assert_forward_error(jitted, eager, condition=1.0, what="jitted vs eager physics loss")
 
     def test_physics_batched_train_step_jits(self) -> None:
         """The showcase train-step shape jits: a single ``nnx.jit`` wrapping a
@@ -592,3 +617,36 @@ class TestMapConditionedPhysics:
 
         loss = train_step(model, scenes, traj, rows, poses, edges, valid, jnp.asarray(5), keys)
         assert bool(jnp.isfinite(loss))
+
+    def test_dropout_tokenizer_vmaps_in_train_and_samples_deterministically(self) -> None:
+        """Non-zero tokenizer dropout threads explicit keys under vmap and disables in sample."""
+        base = _config(dropout_rate=0.2)
+        cfg = dataclasses.replace(
+            base,
+            tokenizer=dataclasses.replace(base.tokenizer, dropout_rate=0.2),
+        )
+        model = MapConditionedTrajectoryModel(cfg, rngs=nnx.Rngs(7))
+        model.train()
+
+        scenes = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs), _scene(0), _scene(1))
+        traj = jnp.stack([_trajectories(), _trajectories()])
+        rows = jnp.stack([_agent_rows(), _agent_rows()])
+        poses = jnp.stack([_reference_pose(), _reference_pose()])
+        keys = jax.random.split(jax.random.key(21), 2)
+
+        losses = jax.vmap(
+            lambda sc, tr, rw, rp, k: model.compute_loss(sc, tr, rw, reference_pose=rp, key=k)
+        )(scenes, traj, rows, poses, keys)
+        assert losses.shape == (2,)
+        assert bool(jnp.all(jnp.isfinite(losses)))
+
+        first = model.sample(
+            _scene(0), _agent_rows(), reference_pose=_reference_pose(), key=jax.random.key(9)
+        )
+        second = model.sample(
+            _scene(0), _agent_rows(), reference_pose=_reference_pose(), key=jax.random.key(9)
+        )
+        np.testing.assert_array_equal(
+            np.asarray(first.trajectories),
+            np.asarray(second.trajectories),
+        )

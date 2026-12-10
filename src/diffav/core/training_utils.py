@@ -10,6 +10,39 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+from flax import nnx
+from jax.sharding import NamedSharding, PartitionSpec
+from substrax.spmd.data_parallel import place_nnx_state_on_shards
+
+
+def replicate_module_on_mesh(
+    module: nnx.Module | nnx.Optimizer[Any], mesh: jax.sharding.Mesh
+) -> None:
+    """Replicate all NNX variables and array buffers of ``module`` onto ``mesh``.
+
+    Uses :func:`substrax.spmd.data_parallel.place_nnx_state_on_shards` for all
+    :class:`flax.nnx.Variable` leaves and ``jax.reshard`` for any plain
+    ``jax.Array`` buffers (such as precomputed diffusion noise-schedule arrays)
+    held on the module.
+
+    Args:
+        module: Flax NNX module or optimizer whose state should be replicated.
+        mesh: Target JAX device mesh.
+    """
+    replicated_filter: dict[nnx.filterlib.Filter, PartitionSpec] = {
+        nnx.Everything(): PartitionSpec()
+    }
+    var_state = nnx.state(module, nnx.Variable)
+    if jax.tree.leaves(var_state):
+        nnx.update(module, place_nnx_state_on_shards(var_state, mesh, replicated_filter))
+    buffer_state = nnx.state(module, nnx.Not(nnx.Variable))
+    if jax.tree.leaves(buffer_state):
+        replicated = NamedSharding(mesh, PartitionSpec())
+        sharded_buffers = jax.tree.map(
+            lambda leaf: jax.reshard(leaf, replicated) if isinstance(leaf, jax.Array) else leaf,
+            buffer_state,
+        )
+        nnx.update(module, sharded_buffers)
 
 
 def nan_safe_gradients(

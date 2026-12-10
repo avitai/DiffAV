@@ -13,6 +13,9 @@ from diffav.core.types import ScenarioMetadata, SceneContext, TrajectoryPredicti
 class MinerConfig(FactorizedBackboneHyperparams):
     """Configuration for ScenarioMiner.
 
+    Inherits transformer backbone hyperparameters from
+    :class:`~diffav.models.factorized_backbone.FactorizedBackboneHyperparams`.
+
     Attributes:
         model_path: Path to the checkpoint directory. Empty string means
             no checkpoint is loaded (model initialised with random weights,
@@ -28,12 +31,6 @@ class MinerConfig(FactorizedBackboneHyperparams):
             configuration (``scripts/train_wod.py``) and reference
             trajectory-diffusion practice; use a smaller value (e.g. 10)
             for tests.
-        hidden_dim: Transformer hidden dimension of the underlying model.
-        num_blocks: Factorized backbone blocks of the underlying model.
-        num_temporal_layers: Temporal attention sublayers per block.
-        num_social_layers: Social attention sublayers per block.
-        use_social_interaction: Whether agents attend across one another.
-        num_heads: Attention heads of the underlying model.
     """
 
     model_path: str = ""

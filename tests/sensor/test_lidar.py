@@ -42,7 +42,7 @@ class TestHorizontalFovWiring:
 
     @staticmethod
     def _beam_azimuths(config: LiDARConfig) -> jax.Array:
-        directions = LiDARRayCaster(config)._beam_directions()
+        directions = LiDARRayCaster(config)._beam_directions()  # pyright: ignore[reportPrivateUsage]
         return jnp.arctan2(directions[:, 1], directions[:, 0])
 
     def test_partial_fov_bounds_azimuths(self) -> None:

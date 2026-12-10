@@ -23,7 +23,7 @@ from diffav.api.map_conditioned import (
     MapConditionedTrajectoryModel,
 )
 from diffav.api.map_conditioned_dpo import (
-    _scene_pair_log_probs,
+    _scene_pair_log_probs,  # pyright: ignore[reportPrivateUsage]
     assemble_dpo_batch,
     build_dpo_arm,
     map_conditioned_dpo_loss,
@@ -33,10 +33,10 @@ from diffav.core.geometry import RoadEdges
 from diffav.evaluation.map_conditioned_evaluator import ValidationScene
 from tests import support
 from tests.api.test_map_conditioned import (
-    _agent_rows,
-    _reference_pose,
-    _scene,
-    _trajectories,
+    _agent_rows,  # pyright: ignore[reportPrivateUsage]
+    _reference_pose,  # pyright: ignore[reportPrivateUsage]
+    _scene,  # pyright: ignore[reportPrivateUsage]
+    _trajectories,  # pyright: ignore[reportPrivateUsage]
 )
 
 
@@ -76,7 +76,7 @@ def _tokenizer_and_backbone_grads(
     graphdef, params, rest = nnx.split(model, nnx.Param, ...)
     scene, rows, traj, pose = _scene(), _agent_rows(), _trajectories(), _reference_pose()
 
-    def loss_fn(p: nnx.State) -> jax.Array:
+    def loss_fn(p: nnx.State[Any, Any]) -> jax.Array:
         merged = nnx.merge(graphdef, p, rest)
         return merged.denoising_log_prob(
             traj,

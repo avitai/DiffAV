@@ -8,9 +8,9 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 from datarax.core.config import OperatorConfig
+from datarax.core.element_batch import Element
 from datarax.core.operator import OperatorModule
 from flax import nnx
-from jaxtyping import PyTree
 
 from diffav.core.constants import (
     EGO_EMBEDDING,
@@ -43,7 +43,7 @@ class EgoEncoder(OperatorModule):
         self,
         config: EgoEncoderConfig,
         *,
-        rngs: nnx.Rngs | None = None,
+        rngs: nnx.Rngs,
         name: str | None = None,
     ) -> None:
         """Initialize ego encoder.
@@ -54,8 +54,7 @@ class EgoEncoder(OperatorModule):
             name: Module name.
         """
         super().__init__(config, rngs=rngs, name=name)
-        if rngs is None:
-            rngs = nnx.Rngs(0)
+        self._cfg = config
 
         self.mlp1 = nnx.Linear(config.mlp_hidden, config.mlp_hidden, rngs=rngs)
         self.mlp2 = nnx.Linear(config.mlp_hidden, config.embed_dim, rngs=rngs)
@@ -63,37 +62,33 @@ class EgoEncoder(OperatorModule):
 
     def apply(
         self,
-        data: PyTree,
-        state: PyTree,
-        metadata: dict[str, Any] | None,
+        element: Element,
         key: jax.Array | None = None,
         stats: dict[str, Any] | None = None,
-    ) -> tuple[PyTree, PyTree, dict[str, Any] | None]:
+    ) -> Element:
         """Encode ego state into embedding.
 
         Reads ``stacked_history`` and ``state/is_sdc``, produces
         ``ego_emb`` of shape ``[embed_dim]``.
 
         Args:
-            data: Dict with stacked_history and state/is_sdc.
-            state: Passed through.
-            metadata: Passed through.
+            element: Record carrying ``stacked_history`` and ``state/is_sdc``.
             key: Unused; the operator is deterministic.
             stats: Unused.
 
         Returns:
-            Data dict with ``ego_emb`` added.
+            Updated element with ``ego_emb``.
         """
-        result = dict(data)
-        sdc_mask = jnp.array(data[STATE_IS_SDC])
+        del key, stats
+        data = element.data
+        sdc_mask = jnp.asarray(data[STATE_IS_SDC])
         sdc_idx = jnp.argmax(sdc_mask)
 
-        ego_history = jnp.array(data[STACKED_HISTORY])[sdc_idx]
+        ego_history = jnp.asarray(data[STACKED_HISTORY])[sdc_idx]
 
         x = self.mlp1(ego_history)
         x = nnx.relu(x)
         x = self.mlp2(x)
         x = self.norm(x)
 
-        result[EGO_EMBEDDING] = x
-        return result, state, metadata
+        return element.update_data({EGO_EMBEDDING: x})

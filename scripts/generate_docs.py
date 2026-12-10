@@ -56,6 +56,7 @@ import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 
 # Configure logging
@@ -138,11 +139,11 @@ class ModernDocGenerator:
             "utils": "Utilities",
         }
 
-    def _load_cache(self) -> dict:
+    def _load_cache(self) -> dict[str, Any]:
         """Load documentation cache for incremental builds."""
         if self.cache_file.exists():
             try:
-                with open(self.cache_file) as f:
+                with self.cache_file.open(encoding="utf-8") as f:
                     return json.load(f)
             except (json.JSONDecodeError, OSError) as e:
                 logger.warning(f"Could not load cache: {e}")
@@ -153,7 +154,7 @@ class ModernDocGenerator:
         if self.incremental:
             try:
                 self.docs_path.mkdir(exist_ok=True)
-                with open(self.cache_file, "w") as f:
+                with self.cache_file.open("w", encoding="utf-8") as f:
                     json.dump(self.cache, f, indent=2)
             except OSError as e:
                 logger.warning(f"Could not save cache: {e}")
@@ -161,8 +162,8 @@ class ModernDocGenerator:
     def _get_file_hash(self, file_path: Path) -> str:
         """Get hash of file contents for change detection."""
         try:
-            with open(file_path, "rb") as f:
-                return hashlib.md5(f.read()).hexdigest()
+            with file_path.open("rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
         except OSError:
             return ""
 
@@ -237,19 +238,34 @@ class ModernDocGenerator:
                 section = self.sections[section_name]
                 logger.info(f"    - {section_name}: {len(section.modules)} modules")
 
+    @staticmethod
+    def _collect_ast_symbols(tree: ast.AST) -> tuple[list[str], list[str], int]:
+        """Collect public class names, function names, and import count from an AST."""
+        classes: list[str] = []
+        functions: list[str] = []
+        imports_count = 0
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                classes.append(node.name)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if not node.name.startswith("_") or node.name in ("__init__", "__call__"):
+                    functions.append(node.name)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                imports_count += 1
+        return classes, functions, imports_count
+
     def _extract_module_info(self, file_path: Path) -> ModuleInfo | None:
         """Extract information from a Python module."""
         try:
             relative_path = file_path.relative_to(self.src_path)
 
-            if file_path.name == "__init__.py":
-                if file_path.stat().st_size < 100:
-                    return None
+            if file_path.name == "__init__.py" and file_path.stat().st_size < 100:
+                return None
 
             module_parts = [*relative_path.parts[:-1], relative_path.stem]
             module_name = ".".join(module_parts)
 
-            with open(file_path, encoding="utf-8") as f:
+            with file_path.open(encoding="utf-8") as f:
                 content = f.read()
 
             content_hash = self._get_file_hash(file_path)
@@ -261,19 +277,7 @@ class ModernDocGenerator:
                     logger.warning(f"  Syntax error in {file_path}: {e}")
                 return None
 
-            classes = []
-            functions = []
-            imports_count = 0
-
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ClassDef):
-                    classes.append(node.name)
-                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    if not node.name.startswith("_") or node.name in ["__init__", "__call__"]:
-                        functions.append(node.name)
-                elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                    imports_count += 1
-
+            classes, functions, imports_count = self._collect_ast_symbols(tree)
             docstring = ast.get_docstring(tree)
 
             return ModuleInfo(
@@ -297,11 +301,7 @@ class ModernDocGenerator:
     def _categorize_module(self, module_info: ModuleInfo) -> None:
         """Categorize a module into the appropriate documentation section."""
         parts = module_info.relative_path.parts
-
-        if len(parts) == 1:
-            section_name = "root"
-        else:
-            section_name = parts[0]
+        section_name = "root" if len(parts) == 1 else parts[0]
 
         if section_name not in self.sections:
             section_title = self.section_titles.get(
@@ -374,7 +374,7 @@ class ModernDocGenerator:
                     doc_filename = f"{module_info.path.stem}.md"
                     doc_path = section.path / doc_filename
 
-                    with open(doc_path, "w", encoding="utf-8") as f:
+                    with doc_path.open("w", encoding="utf-8") as f:
                         f.write(module_doc)
 
     def _generate_section_index(self, section: DocSection) -> None:
@@ -395,10 +395,7 @@ class ModernDocGenerator:
                 continue
 
             rel_parts = module_info.relative_path.parts
-            if len(rel_parts) > 2:
-                group_name = rel_parts[-2]
-            else:
-                group_name = "main"
+            group_name = rel_parts[-2] if len(rel_parts) > 2 else "main"
 
             module_groups[group_name].append(module_info)
 
@@ -433,7 +430,7 @@ class ModernDocGenerator:
         )
 
         index_path = section.path / "index.md"
-        with open(index_path, "w", encoding="utf-8") as f:
+        with index_path.open("w", encoding="utf-8") as f:
             f.write("\n".join(lines))
 
     def copy_markdown_files(self) -> None:

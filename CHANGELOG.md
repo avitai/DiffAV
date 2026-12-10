@@ -10,16 +10,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - The lock moves anyio from 4.12.1 to 4.14.2 for CVE-2026-63374 and CVE-2026-64847; nothing else moves. 4.14.2 is the first fixed release; 4.15.1 needs typing-extensions 4.16.0, which a single-package upgrade does not allow to move.
+- Upgrade locked `filelock` from `4.2.4` to `4.3.3` for the 30 PyPI advisories against `4.2.4` (`CVE-2026-144333` through `CVE-2026-144405`, fixed in `4.3.0`).
 
 ### Changed
 
-- The sibling packages are pinned exactly, at the versions the lock already resolved:
-  `datarax==0.1.17`, `avitai-artifex==0.1.15`, `opifex==0.2.10`, `calibrax==0.1.17` and
-  `substrax==0.1.25`. No installed version moves. An open floor let a new sibling release
-  into the next lock without its consumer being moved to it.
-- Requires `substrax>=0.1.11`, `datarax>=0.1.14`, `avitai-artifex>=0.1.12`, `opifex>=0.2.8`
-  and `calibrax>=0.1.9`, the latest releases. substrax 0.1.11 caps jax below 0.11.2, whose
-  renamed `HiPrimitive` breaks `import flax.nnx` on flax 0.12.9.
+- Upgrade Avitai sibling dependencies to closed minor ranges: `substrax>=0.1.45,<0.1.46`,
+  `calibrax>=0.1.30,<0.1.31`, `datarax>=0.1.18,<0.1.19`,
+  `avitai-artifex>=0.1.19,<0.1.20`, and `opifex>=0.2.21,<0.2.22`, with `flax>=0.12.12`,
+  `google-crc32c>=1.7`, `optax>=0.2.9`, `jax>=0.11.1,<0.11.2`, `deptry>=0.25.1` and
+  `utilifex>=0.1.1,<0.2.0` in `dev`, `tf-keras>=2.20.0` in `wod`, and
+  `substrax[notebooks,testing]>=0.1.45,<0.1.46` in `test`. Rename the `[gpu]` optional
+  extra to `[cuda12]`, remove unused runtime dependencies and `[dependency-groups]`,
+  switch NNX modules to `keep_rngs=False` mode contracts, decompose configs, migrate
+  `WODSource` to `datarax.sources.iter_tfrecord_records`, add `SceneMaskBundle`, masked
+  STL rewards, division-free multi-class kinematics, and 10-feature WOSAC metametrics.
 - Optimizers come from `substrax.optim`: opifex 0.2.7 removed its `OptimizerConfig` and
   `create_optimizer`. `create_optimizer(model, config)` returns the `nnx.Optimizer`
   directly, gradient clipping is `gradient_clip_norm`, and a learning-rate schedule is an
