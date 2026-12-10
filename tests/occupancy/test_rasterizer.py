@@ -1,19 +1,16 @@
-"""Tests for SceneRasterizer: official WOSAC geometry, oriented boxes, backward flow.
+"""Tests for SceneRasterizer: WOSAC occupancy-flow grid geometry, oriented boxes, backward flow.
 
-Geometry expectations are grounded in the waymo-open-dataset reference:
-- Grid scale: 256 cells at 3.2 px/m covers 80 m
-  (protos/occupancy_flow_metrics.proto:64-76).
-- SDC anchor: sdc_x_in_grid=128, sdc_y_in_grid=192 of a 256 grid, i.e. the
+Geometry conventions follow the Waymo Occupancy & Flow benchmark specification
+(Mahjourian et al., CVPR 2022):
+- Grid scale: 256 cells at 3.2 px/m covers 80 m.
+- SDC anchor: sdc_x_in_grid=128, sdc_y_in_grid=192 of a 256 grid, so the
   column anchor sits at 50% of the width and the row anchor at 75% of the
-  height — 75% of the grid is ahead of the ego, 25% behind
-  (protos/occupancy_flow_metrics.proto:67-73).
-- Image transform flips y: points_y = round(-y * ppm) + sdc_y
-  (utils/occupancy_flow_renderer.py:517-521), so forward maps to smaller
-  rows ("up") and left maps to smaller columns.
-- Agents render as oriented boxes (the reference samples 48x16 interior
-  points of each yaw-rotated box, utils/occupancy_flow_renderer.py:698-790).
+  height (75% of the grid is ahead of the ego, 25% behind).
+- Image transform flips y: points_y = round(-y * ppm) + sdc_y, so forward
+  maps to smaller rows ("up") and left maps to smaller columns.
+- Agents render as yaw-rotated oriented boxes.
 - Flow is the backward displacement (x[t-1] - x[t]) in grid-cell units,
-  rendered at the later timestep (utils/occupancy_flow_renderer.py:245-256).
+  rendered at the later timestep.
 """
 
 from __future__ import annotations
@@ -57,14 +54,15 @@ def _agent(
 
 
 def _make_scene(
-    agent_pos: jax.Array = jnp.zeros(2),
+    agent_pos: jax.Array | None = None,
     agent_heading: float = 0.0,
     agent_velocity: float = 0.0,
     agent_type: AgentType = AgentType.VEHICLE,
     num_extra_agents: int = 0,
 ) -> SceneContext:
     """Create a minimal SceneContext for testing."""
-    ego = _agent(agent_pos, agent_heading, agent_velocity, agent_type)
+    resolved_pos = jnp.zeros(2) if agent_pos is None else agent_pos
+    ego = _agent(resolved_pos, agent_heading, agent_velocity, agent_type)
     extra = tuple(
         _agent(
             jnp.array([float(i) * 5.0, 0.0]),
@@ -90,7 +88,7 @@ def _peak_row_col(channel: jax.Array) -> tuple[int, int]:
 
 class TestRasterizerConfig:
     def test_official_grid_defaults(self) -> None:
-        """Defaults follow occupancy_flow_metrics.proto:64-76 (80 m, 3:1 anchor)."""
+        """Defaults match the 80 m Waymo occupancy-flow grid with 3:1 forward anchor."""
         config = RasterizerConfig()
         assert config.grid_resolution == 128
         assert config.grid_size_m == 80.0
@@ -139,7 +137,7 @@ class TestRasterizerConfigValidation:
 
 
 class TestOfficialGeometry:
-    """Pixel transform matches occupancy_flow_renderer.py:517-521."""
+    """Pixel transform matches the anchored, y-flipped occupancy-flow grid convention."""
 
     def setup_method(self) -> None:
         self.rasterizer = SceneRasterizer(RasterizerConfig())
@@ -165,7 +163,7 @@ class TestOfficialGeometry:
         assert abs(col - _ANCHOR_COL) <= 1
 
     def test_agent_left_maps_to_smaller_col(self) -> None:
-        """y-flip: +y (ego left) maps to smaller columns (renderer.py:520-521)."""
+        """y-flip: +y (ego left) maps to smaller columns."""
         scene = SceneContext(
             ego_state=_agent(jnp.zeros(2)),
             agent_states=(_agent(jnp.array([0.0, 10.0]), agent_type=AgentType.PEDESTRIAN),),
@@ -197,8 +195,7 @@ class TestOfficialGeometry:
     def test_frame_ego_override_recentres_grid(self) -> None:
         """rasterize(frame_ego=...) anchors the grid on the given state.
 
-        The reference renders all waypoints w.r.t. the AV's location at the
-        current time (occupancy_flow_metrics.proto:67-70).
+        All waypoints are rendered relative to the AV's pose at the current time.
         """
         agent = _agent(jnp.array([10.0, 0.0]), agent_type=AgentType.PEDESTRIAN)
         scene = SceneContext(
@@ -214,7 +211,7 @@ class TestOfficialGeometry:
 
 
 class TestOrientedBox:
-    """Agents render as oriented soft boxes (renderer.py:698-790 analogue)."""
+    """Agents render as yaw-rotated oriented soft boxes."""
 
     def setup_method(self) -> None:
         self.rasterizer = SceneRasterizer(RasterizerConfig())
@@ -329,7 +326,7 @@ class TestSceneRasterizer:
 
 
 class TestBackwardFlow:
-    """rasterize_backward_flow follows occupancy_flow_renderer.py:245-256."""
+    """rasterize_backward_flow follows the Waymo Occupancy Flow backward-flow convention."""
 
     def setup_method(self) -> None:
         self.rasterizer = SceneRasterizer(RasterizerConfig())
@@ -378,8 +375,7 @@ class TestBackwardFlow:
         assert abs(float(flow[row_now, col_now, 0]) - 2.0 / _CELL) < 0.2
 
     def test_flow_rendered_at_later_timestep(self) -> None:
-        """Flow lives where the agent IS at t, not where it was at t-1
-        (renderer.py:245-256 renders at the later timestep)."""
+        """Flow lives where the agent is at t, not where it was at t-1."""
         now, prev = self._scene_pair(jnp.array([10.0, 0.0]), jnp.array([5.0, 0.0]))
         flow = self.rasterizer.rasterize_backward_flow(now, prev)
         row_prev = _ANCHOR_ROW - round(5.0 / _CELL)  # = 88, outside the t box

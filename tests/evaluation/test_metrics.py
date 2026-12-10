@@ -325,8 +325,7 @@ class TestSimAgentMetrics:
         traj = jnp.zeros((1, 2, steps, 4))
         traj = traj.at[0, :, :, 0].set(x[jnp.newaxis, :])
         traj = traj.at[0, 1, :, 1].set(100.0)  # agent 2 offset far away
-        traj = traj.at[0, :, :, 3].set(displacement_per_step / 0.1)
-        return traj
+        return traj.at[0, :, :, 3].set(displacement_per_step / 0.1)
 
     def test_kinematics_derived_from_positions_with_dt(self) -> None:
         """Speeds come from positions at 10 Hz, not the speed channel.

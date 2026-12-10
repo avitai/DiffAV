@@ -11,16 +11,18 @@ pairs from the ranked pool.
 from __future__ import annotations
 
 import logging
-import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any
 
 import jax
 import jax.numpy as jnp
+from calibrax.statistics.ranks import decimal_fraction, screening_cutoff_count
 from flax import nnx
+from substrax.math import safe_norm
 
-from diffav.alignment.rewards import SafetyReward
+from diffav.alignment.rewards import compute_scenario_reward, SafetyReward
 from diffav.core.geometry import (
     from_agent_frame,
     mean_offroad_penalty,
@@ -185,9 +187,9 @@ def sample_and_score(
     Raises:
         ValueError: If ``num_candidates`` < 2.
     """
-    # Imported here to avoid a module-level cycle: scenario_steering imports
-    # the spine for its trainer, while the reward stays defined there.
-    from diffav.alignment.scenario_steering import compute_scenario_reward  # noqa: PLC0415
+    if context_arr.shape[0] != num_agents:
+        msg = f"context_arr row count ({context_arr.shape[0]}) must equal num_agents ({num_agents})"
+        raise ValueError(msg)
 
     keys = jnp.stack([jax.random.fold_in(key, i) for i in range(num_candidates)])
     trajectories = draw_candidates(
@@ -252,13 +254,15 @@ def make_steering_guidance(
     Returns:
         Differentiable scalar reward function of x̂₀.
     """
-    # Imported here to avoid a module-level cycle (see sample_and_score).
-    from diffav.alignment.scenario_steering import compute_scenario_reward  # noqa: PLC0415
-
     safety = safety_reward if safety_reward is not None else SafetyReward()
 
     def guidance(x_0: jax.Array) -> jax.Array:
-        scenario = compute_scenario_reward(x_0, target_scenario, reference_speed=reference_speed)
+        scenario = compute_scenario_reward(
+            x_0,
+            target_scenario,
+            reference_speed=reference_speed,
+            approx_method="softmax",
+        )
         return scenario_weight * scenario + safety_weight * safety(x_0[None])[0]
 
     return guidance
@@ -287,19 +291,8 @@ class AdversarialRewardConfig:
 
 
 def _safe_distance(offsets: jax.Array) -> jax.Array:
-    """Euclidean norm with an epsilon under the root.
-
-    The raw norm's gradient is undefined at a zero offset — which happens both
-    for the adversary versus itself and, crucially, when the adversary reaches
-    the victim (the steering target) — and would poison the gradient with NaNs.
-
-    Args:
-        offsets: Offset vectors with the coordinate axis last.
-
-    Returns:
-        Distances with the coordinate axis reduced.
-    """
-    return jnp.sqrt(jnp.sum(offsets**2, axis=-1) + 1e-12)
+    """Euclidean norm with zero gradient at the zero vector."""
+    return safe_norm(offsets, axis=-1)
 
 
 def adversarial_victim_reward(
@@ -481,7 +474,10 @@ def build_steering_pairs(
         return None
     chosen_pool, rejected_pool = pools
 
-    indices = _cycle_pair_indices(chosen_pool, rejected_pool, num_pairs)
+    if selection_pressure == 0.0:
+        indices = _cycle_pair_indices(chosen_pool, rejected_pool, num_pairs)
+    else:
+        indices = _cycle_strict_ranked_pairs(pool, chosen_pool, rejected_pool, num_pairs)
     if indices is None:
         return None
     chosen_idx, rejected_idx = indices
@@ -538,10 +534,13 @@ def _ranked_pools(
         (i for i in range(num_candidates) if not feasible_mask[i]),
         key=lambda i: rewards[i],
     )
-    breadth = min(
-        max(1, math.ceil((1.0 - selection_pressure) * len(feasible_ranked))),
-        len(feasible_ranked),
-    )
+    if selection_pressure >= 1.0:
+        breadth = 1
+    else:
+        keep_fraction = float(
+            Fraction(1, 1) - decimal_fraction(selection_pressure, name="selection_pressure")
+        )
+        breadth = screening_cutoff_count(len(feasible_ranked), keep_fraction)
     # Rejected material: infeasible first (worst reward first), then the
     # bottom `breadth` feasible candidates from worst to best.
     return feasible_ranked[:breadth], infeasible + feasible_ranked[-breadth:][::-1]
@@ -568,4 +567,56 @@ def _cycle_pair_indices(
         if rejected_idx[pair_index] == chosen_idx[pair_index]:
             logger.warning("build_steering_pairs: degenerate single-candidate pool.")
             return None
+    return chosen_idx, rejected_idx
+
+
+def _strictly_dominates(
+    feasible_mask: list[bool],
+    rewards: list[float],
+    chosen: int,
+    rejected: int,
+) -> bool:
+    """Return whether ``chosen`` strictly dominates ``rejected``."""
+    return chosen != rejected and (
+        not feasible_mask[rejected] or rewards[chosen] > rewards[rejected]
+    )
+
+
+def _first_dominated_rejected(
+    feasible_mask: list[bool],
+    rewards: list[float],
+    chosen: int,
+    rejected_pool: list[int],
+    start_step: int,
+) -> int | None:
+    """Return the first ``rejected`` candidate strictly dominated by ``chosen``."""
+    pool_len = len(rejected_pool)
+    for offset in range(pool_len):
+        candidate = rejected_pool[(start_step + offset) % pool_len]
+        if _strictly_dominates(feasible_mask, rewards, chosen, candidate):
+            return candidate
+    return None
+
+
+def _cycle_strict_ranked_pairs(
+    pool: CandidatePool,
+    chosen_pool: list[int],
+    rejected_pool: list[int],
+    num_pairs: int,
+) -> tuple[list[int], list[int]] | None:
+    """Emit pairs where ``chosen`` strictly dominates ``rejected`` (ties dropped)."""
+    feasible_mask = [bool(f) for f in pool.feasible]
+    rewards = [float(r) for r in pool.rewards]
+    max_len = max(len(chosen_pool), len(rejected_pool))
+    valid_pairs: list[tuple[int, int]] = []
+    for step in range(max_len):
+        chosen = chosen_pool[step % len(chosen_pool)]
+        rejected = _first_dominated_rejected(feasible_mask, rewards, chosen, rejected_pool, step)
+        if rejected is not None:
+            valid_pairs.append((chosen, rejected))
+    if not valid_pairs:
+        logger.warning("build_steering_pairs: all candidate pairs tied; skipping.")
+        return None
+    chosen_idx = [valid_pairs[i % len(valid_pairs)][0] for i in range(num_pairs)]
+    rejected_idx = [valid_pairs[i % len(valid_pairs)][1] for i in range(num_pairs)]
     return chosen_idx, rejected_idx

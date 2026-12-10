@@ -40,6 +40,7 @@ import re
 import sys
 from collections import defaultdict
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -92,7 +93,7 @@ class DocValidator:
         self.fix_mode = fix
         self.verbose = verbose
 
-        self.issues: list[dict] = []
+        self.issues: list[dict[str, Any]] = []
         self.fixes_applied: list[str] = []
 
         self.module_map: dict[str, str] = {}
@@ -163,7 +164,7 @@ class DocValidator:
         md_files = list(self.docs_path.rglob("*.md"))
 
         for md_file in md_files:
-            with open(md_file) as f:
+            with md_file.open(encoding="utf-8") as f:
                 content = f.read()
 
             pattern = r"^::: ([\w\.]+)$"
@@ -209,7 +210,7 @@ class DocValidator:
                 fixed_lines.append(line)
 
             if self.fix_mode and issues_found:
-                with open(md_file, "w") as f:
+                with md_file.open("w", encoding="utf-8") as f:
                     f.write("\n".join(fixed_lines))
                 logger.info(f"  Fixed issues in {md_file}")
 
@@ -222,7 +223,7 @@ class DocValidator:
             logger.error("  mkdocs.yml not found!")
             return
 
-        with open(mkdocs_file, encoding="utf-8") as f:
+        with mkdocs_file.open(encoding="utf-8") as f:
             config = yaml.load(f, Loader=MkDocsSafeLoader)
 
         if "theme" in config and "custom_dir" in config["theme"]:
@@ -239,7 +240,7 @@ class DocValidator:
         if "nav" in config:
             self._validate_nav_structure(config["nav"])
 
-    def _validate_nav_structure(self, nav: list[dict | str], prefix: str = "") -> None:
+    def _validate_nav_structure(self, nav: list[dict[str, Any] | str], prefix: str = "") -> None:
         """Recursively validate navigation structure.
 
         Args:
@@ -266,7 +267,7 @@ class DocValidator:
         md_files = list(self.docs_path.rglob("*.md"))
 
         for md_file in md_files:
-            with open(md_file) as f:
+            with md_file.open(encoding="utf-8") as f:
                 content = f.read()
 
             link_pattern = r"\[([^\]]+)\]\(([^)]+)\)"
@@ -303,7 +304,7 @@ class DocValidator:
         else:
             logger.info(f"Found {len(self.issues)} issues:")
 
-            by_type: dict[str, list[dict]] = defaultdict(list)
+            by_type: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for issue in self.issues:
                 by_type[issue["type"]].append(issue)
 

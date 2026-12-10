@@ -291,6 +291,9 @@ WOSAC_2025_METAMETRIC_CONFIG = WosacMetametricConfig(
 STATE_X = "state/all/x"
 STATE_Y = "state/all/y"
 STATE_Z = "state/all/z"
+STATE_LENGTH = "state/all/length"
+STATE_WIDTH = "state/all/width"
+STATE_HEIGHT = "state/all/height"
 STATE_BBOX_YAW = "state/all/bbox_yaw"
 STATE_VELOCITY_X = "state/all/velocity_x"
 STATE_VELOCITY_Y = "state/all/velocity_y"
@@ -327,16 +330,16 @@ LIDAR_EMBEDDING = "lidar_emb"
 CAMERA_EMBEDDING = "camera_emb"
 SCENE_EMBEDDING = "scene_embedding"
 SCENE_CONTEXT = "scene_context"
-SCENE_TOKEN_VALID = "scene_token_valid"
+SCENE_TOKEN_VALID = "scene_token_valid"  # noqa: S105
 
 # Per-token validity each modality writes alongside its embedding, so fusion
 # can mark padded tokens (invalid agents, empty polyline slots) for exclusion
 # from the backbone's map cross-attention.
-AGENT_TOKEN_VALID = "agent_token_valid"
-MAP_TOKEN_VALID = "map_token_valid"
-EGO_TOKEN_VALID = "ego_token_valid"
-LIDAR_TOKEN_VALID = "lidar_token_valid"
-CAMERA_TOKEN_VALID = "camera_token_valid"
+AGENT_TOKEN_VALID = "agent_token_valid"  # noqa: S105
+MAP_TOKEN_VALID = "map_token_valid"  # noqa: S105
+EGO_TOKEN_VALID = "ego_token_valid"  # noqa: S105
+LIDAR_TOKEN_VALID = "lidar_token_valid"  # noqa: S105
+CAMERA_TOKEN_VALID = "camera_token_valid"  # noqa: S105
 
 # Keys the ego-frame preprocessing backbone reads; every state-derived
 # modality (agent, ego, map) depends on them.

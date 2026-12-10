@@ -103,7 +103,7 @@ def to_wod_submission(
     return {"simulated_trajectories": simulated_trajectories}
 
 
-def from_wod_scenario(raw: dict) -> SceneContext:
+def from_wod_scenario(raw: dict[str, Any]) -> SceneContext:
     """Convert a raw WOD scenario dict to a SceneContext.
 
     This is a convenience wrapper around parse_scenario() providing

@@ -20,7 +20,6 @@ def small_config() -> OccupancyFlowConfig:
         modes_per_scale=(2, 1, 1),
         num_layers_per_scale=(1, 1, 1),
         hidden_channels=4,
-        attention_heads=4,
         use_gradient_checkpointing=False,
     )
 

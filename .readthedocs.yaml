@@ -1,9 +1,9 @@
 # Read the Docs configuration for DiffAV.
 # https://docs.readthedocs.io/en/stable/config-file/v2.html
 #
-# The docs dependencies live in a PEP 735 dependency-group ([dependency-groups]
-# docs), and mkdocstrings imports the package to render the API reference, so the
-# build installs the project and its docs group from the lockfile with uv rather
+# The docs dependencies live in the [project.optional-dependencies] docs extra,
+# and mkdocstrings imports the package to render the API reference, so the
+# build installs the project and its docs extra from the lockfile with uv rather
 # than using Read the Docs' native mkdocs/pip integration.
 
 version: 2
@@ -14,5 +14,5 @@ build:
     python: "3.12"
   commands:
     - pip install uv
-    - uv sync --frozen --group docs
+    - uv sync --locked --extra docs
     - uv run mkdocs build --strict --site-dir "$READTHEDOCS_OUTPUT/html"

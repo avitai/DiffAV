@@ -18,13 +18,13 @@ from diffav.api.map_conditioned import (
 )
 from diffav.core.geometry import RoadEdges
 from diffav.core.types import ModalityMode, TrajectoryPrediction
-from diffav.data.tokenizer import TokenizerConfig
+from diffav.data.tokenizer import ModalityBudgetConfig, ModalitySelectionConfig, TokenizerConfig
 from diffav.evaluation.map_conditioned_evaluator import (
     MapConditionedEvaluator,
     ValidationEvalConfig,
     ValidationScene,
 )
-from diffav.models.trajectory_diffusion import TrajectoryDiffusionConfig
+from diffav.models.trajectory_diffusion import DiffusionScheduleConfig, TrajectoryDiffusionConfig
 
 
 _AGENTS = 2
@@ -165,9 +165,11 @@ class TestRealModelIntegration:
             embed_dim=embed,
             num_heads=4,
             num_egnn_layers=1,
-            max_polylines=8,
-            lidar_modality=ModalityMode.OFF,
-            camera_modality=ModalityMode.OFF,
+            budgets=ModalityBudgetConfig(max_polylines=8),
+            modalities=ModalitySelectionConfig(
+                lidar=ModalityMode.OFF,
+                camera=ModalityMode.OFF,
+            ),
         )
         diffusion = TrajectoryDiffusionConfig(
             hidden_dim=embed,
@@ -177,7 +179,7 @@ class TestRealModelIntegration:
             num_social_layers=1,
             future_steps=_STEPS,
             num_agents_max=8,
-            num_timesteps=10,
+            schedule=DiffusionScheduleConfig(num_timesteps=10),
             context_dim=embed,
             scene_token_dim=embed,
             use_map_cross_attention=True,

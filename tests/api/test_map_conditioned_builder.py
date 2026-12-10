@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 
 import jax
-import jax.numpy as jnp
+import numpy as np
 import pytest
 from flax import nnx
 
@@ -126,20 +126,21 @@ class TestBuildMapConditionedModel:
         assert model.config.diffusion.context_dim == 24
         assert model.config.diffusion.scene_token_dim == 24
         assert model.config.diffusion.future_steps == 6
-        assert model.config.diffusion.num_timesteps == 7
+        assert model.config.diffusion.schedule.num_timesteps == 7
 
     def test_locks_the_architecture_policy(self) -> None:
         """The non-varied policy matches the tier-0 training recipe."""
         model = build_map_conditioned_model(_small_spec(), rngs=nnx.Rngs(0))
         diffusion = model.config.diffusion
         assert diffusion.use_map_cross_attention is True
-        assert diffusion.prediction_type is PredictionType.X0
+        assert diffusion.schedule.prediction_type is PredictionType.X0
         assert diffusion.x0_clip_bound is None
-        assert diffusion.state_scales == AGENT_LOCAL_STATE_SCALES
+        assert diffusion.state_normalizer is not None
+        assert diffusion.state_normalizer.scales == AGENT_LOCAL_STATE_SCALES
         # Physics: kinematic + collision only, non-adaptive.
         assert model.config.physics is not None
         assert model.config.physics.road_boundary_weight == 0.0
-        assert model.config.physics.adaptive_weighting is False
+        assert model.config.physics.weight_schedule.enabled is False
 
     def test_physics_weights_track_the_spec(self) -> None:
         """Kinematic/collision weights flow from the spec into the physics config."""
@@ -170,7 +171,8 @@ class TestLoadFromCheckpoint:
         saved_leaves = _param_leaves(saved)
         loaded_leaves = _param_leaves(loaded)
         assert len(saved_leaves) == len(loaded_leaves)
-        assert all(jnp.allclose(a, b) for a, b in zip(saved_leaves, loaded_leaves, strict=True))
+        for a, b in zip(saved_leaves, loaded_leaves, strict=True):
+            np.testing.assert_array_equal(np.asarray(b), np.asarray(a))
 
     def test_missing_checkpoint_raises(self, tmp_path: Path) -> None:
         """A run config with no saved checkpoint fails fast."""

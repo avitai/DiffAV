@@ -12,6 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from substrax.testing.accuracy import assert_forward_error
 
 from diffav.core.geometry import (
     from_agent_frame,
@@ -56,7 +57,12 @@ class TestRoadEdges:
         def polyline_sum(road_edges: RoadEdges) -> jax.Array:
             return jnp.sum(road_edges.polylines)
 
-        assert jnp.allclose(polyline_sum(edges), jnp.sum(edges.polylines))
+        assert_forward_error(
+            polyline_sum(edges),
+            jnp.sum(edges.polylines),
+            condition=1.0,
+            what="jitted RoadEdges polyline sum",
+        )
 
 
 class TestMeanOffroadPenalty:
@@ -86,9 +92,11 @@ class TestMeanOffroadPenalty:
         """(agents, steps, 2) input matches the flattened equivalent."""
         flat = jnp.array([[5.0, 5.0], [5.0, -2.0], [5.0, -3.0], [2.0, 2.0]])
         shaped = flat.reshape(2, 2, 2)
-        assert jnp.allclose(
+        assert_forward_error(
             mean_offroad_penalty(shaped, _square_edges()),
             mean_offroad_penalty(flat, _square_edges()),
+            condition=1.0,
+            what="reshaped vs flat offroad penalty",
         )
 
     def test_gradient_zero_on_road(self) -> None:
@@ -110,7 +118,12 @@ class TestMeanOffroadPenalty:
         positions = jnp.array([[5.0, 5.0], [5.0, -2.0]])
         edges = _square_edges()
         jitted = jax.jit(mean_offroad_penalty)
-        assert jnp.allclose(jitted(positions, edges), mean_offroad_penalty(positions, edges))
+        assert_forward_error(
+            jitted(positions, edges),
+            mean_offroad_penalty(positions, edges),
+            condition=1.0,
+            what="jitted vs eager offroad penalty",
+        )
 
     def test_vmap_over_batch(self) -> None:
         """The penalty vmaps over a leading batch axis of position sets."""
@@ -231,15 +244,17 @@ class TestSignedDistanceToPolylines:
         points, polylines, cyclic = self._straight()
         with_flags = signed_distance_to_polylines(points, polylines, cyclic)
         without_flags = signed_distance_to_polylines(points, polylines)
-        assert jnp.allclose(with_flags, without_flags)
+        np.testing.assert_array_equal(np.asarray(without_flags), np.asarray(with_flags))
 
     def test_jit_and_grad_compatible(self) -> None:
         """The primitive traces under jit and differentiates w.r.t. points."""
         points, polylines, cyclic = self._straight()
         jitted = jax.jit(signed_distance_to_polylines, static_argnames=("z_stretch",))
-        assert jnp.allclose(
+        assert_forward_error(
             jitted(points, polylines, cyclic),
             signed_distance_to_polylines(points, polylines, cyclic),
+            condition=1.0,
+            what="jitted vs eager signed_distance_to_polylines",
         )
 
         def total(p: jax.Array) -> jax.Array:
@@ -259,7 +274,12 @@ class TestSignedDistanceToPolylines:
             batched_points
         )
         assert batched.shape == (2, points.shape[0])
-        assert jnp.allclose(batched[0], signed_distance_to_polylines(points, polylines, cyclic))
+        assert_forward_error(
+            batched[0],
+            signed_distance_to_polylines(points, polylines, cyclic),
+            condition=1.0,
+            what="vmapped vs eager signed_distance_to_polylines",
+        )
 
     def _multi_polyline(self) -> tuple[jax.Array, jax.Array, jax.Array]:
         """A boundary of several polylines plus an all-invalid padding row."""
@@ -299,16 +319,21 @@ class TestSignedDistanceToPolylines:
     def test_chunk_size_none_matches_default(self) -> None:
         """chunk_size=None is the unchunked monolithic path."""
         points, polylines, cyclic = self._multi_polyline()
-        assert jnp.allclose(
-            signed_distance_to_polylines(points, polylines, cyclic, chunk_size=None),
-            signed_distance_to_polylines(points, polylines, cyclic),
+        np.testing.assert_array_equal(
+            np.asarray(signed_distance_to_polylines(points, polylines, cyclic, chunk_size=None)),
+            np.asarray(signed_distance_to_polylines(points, polylines, cyclic)),
         )
 
     def test_chunked_is_jittable(self) -> None:
         """The chunked path compiles under jit (chunk_size is static)."""
         points, polylines, cyclic = self._multi_polyline()
         jitted = jax.jit(lambda p: signed_distance_to_polylines(p, polylines, cyclic, chunk_size=2))
-        assert jnp.allclose(jitted(points), signed_distance_to_polylines(points, polylines, cyclic))
+        assert_forward_error(
+            jitted(points),
+            signed_distance_to_polylines(points, polylines, cyclic),
+            condition=1.0,
+            what="jitted chunked vs monolithic signed_distance_to_polylines",
+        )
 
     def test_all_invalid_polylines_return_zero(self) -> None:
         """A fully-invalid boundary (no valid segment) yields a neutral zero.
@@ -494,7 +519,12 @@ class TestAgentFrame:
 
     def test_jit_matches_eager(self) -> None:
         """Jitted transform equals the eager result."""
-        assert jnp.allclose(jax.jit(to_agent_frame)(_TRAJ, _POSE), to_agent_frame(_TRAJ, _POSE))
+        assert_forward_error(
+            jax.jit(to_agent_frame)(_TRAJ, _POSE),
+            to_agent_frame(_TRAJ, _POSE),
+            condition=1.0,
+            what="jitted vs eager to_agent_frame",
+        )
 
     def test_vmap_over_batch(self) -> None:
         """The transform vmaps over a leading batch axis."""

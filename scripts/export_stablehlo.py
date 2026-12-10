@@ -1,209 +1,337 @@
 #!/usr/bin/env python
-"""Export the DiffAVScenarioMiner trajectory diffusion model to StableHLO.
+"""Export a DiffAV trajectory diffusion model to StableHLO MLIR and serialized jax.export.
 
-Exports the ``TrajectoryDiffusionModel.predict_noise`` method using
-``jax.export`` and serialises the result as a StableHLO ``.mlir`` artifact.
-
-Usage::
-
-    python scripts/export_stablehlo.py
-    python scripts/export_stablehlo.py --output-dir /tmp/artifacts
-
-Requirements:
-    JAX >= 0.4.24 for ``jax.export`` support.
+Supports exporting either a freshly initialized default model or trained weights
+restored from a :class:`~diffav.models.checkpointing.DiffAVCheckpointManager`
+directory (reading ``run_config.json`` when present).
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 from pathlib import Path
+from typing import Any, Literal
 
 import jax
+import jax.export
 import jax.numpy as jnp
 from flax import nnx
 
-from diffav.models.trajectory_diffusion import TrajectoryDiffusionModel
+from diffav.api.map_conditioned import load_map_conditioned_from_checkpoint
+from diffav.core.constants import SCENE_BACKBONE_ARCHITECTURE_VERSION
+from diffav.models.checkpointing import (
+    CheckpointConfig,
+    CheckpointCorruptError,
+    DiffAVCheckpointManager,
+)
+from diffav.models.trajectory_diffusion import (
+    DiffusionScheduleConfig,
+    TrajectoryDiffusionConfig,
+    TrajectoryDiffusionModel,
+)
 
 
 logger = logging.getLogger(__name__)
 
+ExportSurface = Literal["step", "sample"]
 
-# ── Model dimensions used for the export ──────────────────────────────────────
 _NUM_AGENTS = 8
 _FUTURE_STEPS = 80
 _STATE_DIM = 4
-# Scene context is strictly one row per agent, so its length equals num_agents.
-_CONTEXT_LEN = _NUM_AGENTS
 _CONTEXT_DIM = 128
 _HIDDEN_DIM = 128
 _NUM_BLOCKS = 2
 _NUM_TEMPORAL_LAYERS = 2
 _NUM_SOCIAL_LAYERS = 1
 _NUM_HEADS = 4
-_NUM_DIFFUSION_STEPS = 10  # small value — only shapes matter for export
+_NUM_DIFFUSION_STEPS = 10
 
 _DEFAULT_OUTPUT_DIR = "artifacts"
 _ARTIFACT_FILENAME = "diffav_scenario_miner.mlir"
+_SERIALIZED_FILENAME = "diffav_scenario_miner.jax_export"
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    """Return the CLI argument parser for this script.
-
-    Returns:
-        Configured ``ArgumentParser`` instance.
-    """
+    """Return the CLI argument parser for StableHLO export."""
     parser = argparse.ArgumentParser(
-        description="Export DiffAVScenarioMiner to StableHLO .mlir format.",
+        description="Export TrajectoryDiffusionModel to StableHLO .mlir and .jax_export.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
         "--output-dir",
         default=_DEFAULT_OUTPUT_DIR,
-        help="Directory to write the .mlir artifact into.",
+        help="Directory to write exported artifacts into.",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        default=None,
+        help="Optional checkpoint directory containing Orbax checkpoints and run_config.json.",
+    )
+    parser.add_argument(
+        "--surface",
+        choices=("step", "sample"),
+        default="step",
+        help="Model surface to export ('step' for predict_noise, 'sample' for full rollout).",
+    )
+    parser.add_argument(
+        "--model-type",
+        choices=("auto", "diffusion", "map_conditioned"),
+        default="auto",
+        help=(
+            "Checkpoint model family ('auto' detects MapConditionedTrajectoryModel checkpoints "
+            "from run_config.json when present)."
+        ),
     )
     return parser
 
 
-def _build_model() -> TrajectoryDiffusionModel:
-    """Construct a small default TrajectoryDiffusionModel for export.
+def _is_map_conditioned_run_config(checkpoint_dir: Path | None) -> bool:
+    """Return True when ``run_config.json`` describes a map-conditioned training run."""
+    if checkpoint_dir is None:
+        return False
+    cfg_path = checkpoint_dir / "run_config.json"
+    if not cfg_path.exists():
+        return False
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if raw.get("model_family") == "bare":
+        return False
+    if raw.get("model_family") == "map_conditioned":
+        return True
+    required_keys = ("kinematic_weight", "collision_weight", "future_steps", "diffusion_steps")
+    return all(key in raw for key in required_keys)
 
-    Uses reduced hidden dimensions and diffusion steps so that export
-    completes quickly regardless of available compute.
 
-    Returns:
-        Freshly initialised ``TrajectoryDiffusionModel``.
-    """
-    from diffav.models.trajectory_diffusion import (
-        TrajectoryDiffusionConfig,
-        TrajectoryDiffusionModel,
+def _config_from_checkpoint_dir(checkpoint_dir: Path | None) -> TrajectoryDiffusionConfig:
+    """Build :class:`TrajectoryDiffusionConfig` from ``run_config.json`` or defaults."""
+    raw: dict[str, Any] = {}
+    if checkpoint_dir is not None:
+        cfg_path = checkpoint_dir / "run_config.json"
+        if cfg_path.exists():
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+    num_timesteps = int(raw.get("num_timesteps", raw.get("diffusion_steps", _NUM_DIFFUSION_STEPS)))
+    return TrajectoryDiffusionConfig(
+        hidden_dim=int(raw.get("hidden_dim", _HIDDEN_DIM)),
+        num_blocks=int(raw.get("num_blocks", _NUM_BLOCKS)),
+        num_temporal_layers=int(raw.get("num_temporal_layers", _NUM_TEMPORAL_LAYERS)),
+        num_social_layers=int(raw.get("num_social_layers", _NUM_SOCIAL_LAYERS)),
+        num_heads=int(raw.get("num_heads", _NUM_HEADS)),
+        num_agents_max=int(raw.get("num_agents_max", raw.get("max_agents", _NUM_AGENTS))),
+        future_steps=int(raw.get("future_steps", raw.get("horizon", _FUTURE_STEPS))),
+        state_dim=int(raw.get("state_dim", _STATE_DIM)),
+        context_dim=int(raw.get("context_dim", _CONTEXT_DIM)),
+        schedule=DiffusionScheduleConfig(num_timesteps=num_timesteps),
     )
 
-    config = TrajectoryDiffusionConfig(
-        hidden_dim=_HIDDEN_DIM,
-        num_blocks=_NUM_BLOCKS,
-        num_temporal_layers=_NUM_TEMPORAL_LAYERS,
-        num_social_layers=_NUM_SOCIAL_LAYERS,
-        num_heads=_NUM_HEADS,
-        num_agents_max=_NUM_AGENTS,
-        future_steps=_FUTURE_STEPS,
-        context_dim=_CONTEXT_DIM,
-        num_timesteps=_NUM_DIFFUSION_STEPS,
+
+def _build_or_restore_model(
+    checkpoint_dir: Path | None,
+    *,
+    model_type: Literal["auto", "diffusion", "map_conditioned"] = "auto",
+) -> TrajectoryDiffusionModel:
+    """Construct a model and restore checkpoint parameters when ``checkpoint_dir`` is given."""
+    use_map_conditioned = model_type == "map_conditioned" or (
+        model_type == "auto" and _is_map_conditioned_run_config(checkpoint_dir)
     )
-    rngs = nnx.Rngs(params=jax.random.key(0))
-    model = TrajectoryDiffusionModel(config, rngs=rngs)
-    logger.info(
-        "Built TrajectoryDiffusionModel: hidden_dim=%d, num_blocks=%d, num_agents=%d",
-        _HIDDEN_DIM,
-        _NUM_BLOCKS,
-        _NUM_AGENTS,
-    )
+    if use_map_conditioned and checkpoint_dir is not None:
+        map_model = load_map_conditioned_from_checkpoint(
+            checkpoint_dir,
+            rngs=nnx.Rngs(params=jax.random.key(0)),
+        )
+        map_model.eval()
+        return map_model.diffusion
+
+    config = _config_from_checkpoint_dir(checkpoint_dir)
+    model = TrajectoryDiffusionModel(config, rngs=nnx.Rngs(params=jax.random.key(0)))
+    if checkpoint_dir is not None:
+        if not checkpoint_dir.exists():
+            msg = f"Checkpoint directory does not exist: {checkpoint_dir}"
+            raise FileNotFoundError(msg)
+        with DiffAVCheckpointManager(CheckpointConfig(checkpoint_dir=str(checkpoint_dir))) as mgr:
+            restored = mgr.restore_latest(model)
+        if restored is None:
+            msg = f"No checkpoint steps found in {checkpoint_dir}"
+            raise FileNotFoundError(msg)
+        if (
+            restored.architecture_version is not None
+            and restored.architecture_version != SCENE_BACKBONE_ARCHITECTURE_VERSION
+        ):
+            msg = (
+                f"Checkpoint in {checkpoint_dir} has backbone architecture version "
+                f"{restored.architecture_version}, expected {SCENE_BACKBONE_ARCHITECTURE_VERSION}"
+            )
+            raise CheckpointCorruptError(msg)
+        logger.info("Restored checkpoint from %s (step=%d)", checkpoint_dir, restored.step)
+    model.eval()
     return model
 
 
-def _make_abstract_inputs() -> tuple[
-    jax.ShapeDtypeStruct, jax.ShapeDtypeStruct, jax.ShapeDtypeStruct
-]:
-    """Create abstract (shape + dtype) inputs for ``predict_noise``.
+def _export_step_surface(model: TrajectoryDiffusionModel) -> jax.export.Exported:
+    """Trace and export ``TrajectoryDiffusionModel.predict_noise``."""
+    cfg = model.config
+    graphdef, model_state = nnx.split(model)
 
-    Shapes:
-        noisy_traj: ``(num_agents, future_steps, state_dim)``
-        t:          ``()``  scalar float32
-        scene_context: ``(num_agents, context_dim)`` — one row per agent
-
-    Returns:
-        Tuple of ``(noisy_traj_spec, t_spec, scene_context_spec)``.
-    """
-    noisy_traj_spec = jax.ShapeDtypeStruct(
-        shape=(_NUM_AGENTS, _FUTURE_STEPS, _STATE_DIM),
+    noisy_spec = jax.ShapeDtypeStruct(
+        shape=(cfg.num_agents_max, cfg.future_steps, cfg.state_dim),
         dtype=jnp.float32,
     )
     t_spec = jax.ShapeDtypeStruct(shape=(), dtype=jnp.float32)
-    scene_context_spec = jax.ShapeDtypeStruct(
-        shape=(_CONTEXT_LEN, _CONTEXT_DIM),
+    ctx_spec = jax.ShapeDtypeStruct(
+        shape=(cfg.num_agents_max, cfg.context_dim),
         dtype=jnp.float32,
     )
-    return noisy_traj_spec, t_spec, scene_context_spec
+    if cfg.use_map_cross_attention:
+        token_dim = cfg.hidden_dim if cfg.scene_token_dim is None else cfg.scene_token_dim
+        num_tokens = cfg.num_agents_max + 1
 
+        def predict_noise_map_fn(
+            noisy_traj: jax.Array,
+            t: jax.Array,
+            scene_context: jax.Array,
+            scene_tokens: jax.Array,
+        ) -> jax.Array:
+            frozen = nnx.merge(graphdef, model_state)
+            eval_model = nnx.view(
+                frozen,
+                deterministic=True,
+                use_running_average=True,
+                raise_if_not_found=False,
+            )
+            return eval_model.predict_noise(noisy_traj, t, scene_context, scene_tokens=scene_tokens)
 
-def export_to_stablehlo(output_dir: Path) -> Path:
-    """Export ``predict_noise`` to StableHLO and write the .mlir file.
-
-    Uses ``jax.export.export`` to trace the JIT-compiled ``predict_noise``
-    method against abstract inputs and serialises the result via
-    ``Exported.mlir_module()``.
-
-    Args:
-        output_dir: Directory where the ``.mlir`` artifact is written.
-            Created automatically if it does not exist.
-
-    Returns:
-        Absolute path of the written ``.mlir`` file.
-
-    Raises:
-        ImportError: If ``jax.export`` is unavailable (JAX < 0.4.24).
-        RuntimeError: If StableHLO serialisation fails.
-    """
-    try:
-        import jax.export  # noqa: F401 — presence check
-    except ImportError as exc:
-        raise ImportError(
-            "jax.export is not available. Upgrade to JAX >= 0.4.24: uv pip install 'jax>=0.4.24'"
-        ) from exc
-
-    model = _build_model()
-
-    # Freeze model state via nnx.split so the closure captures a stable pytree
-    # of concrete arrays rather than live NNX variables.
-    graphdef, model_state = nnx.split(model)
+        tokens_spec = jax.ShapeDtypeStruct(shape=(num_tokens, token_dim), dtype=jnp.float32)
+        return jax.export.export(
+            jax.jit(predict_noise_map_fn),
+            platforms=["cuda", "cpu"],
+        )(noisy_spec, t_spec, ctx_spec, tokens_spec)
 
     def predict_noise_fn(
         noisy_traj: jax.Array,
         t: jax.Array,
         scene_context: jax.Array,
     ) -> jax.Array:
-        """Stateless wrapper around ``predict_noise`` for JAX export."""
-        frozen_model = nnx.merge(graphdef, model_state)
-        return frozen_model.predict_noise(noisy_traj, t, scene_context, deterministic=True)
+        frozen = nnx.merge(graphdef, model_state)
+        eval_model = nnx.view(
+            frozen,
+            deterministic=True,
+            use_running_average=True,
+            raise_if_not_found=False,
+        )
+        return eval_model.predict_noise(noisy_traj, t, scene_context)
 
-    noisy_traj_spec, t_spec, scene_context_spec = _make_abstract_inputs()
-
-    logger.info("Tracing predict_noise for StableHLO export ...")
-    exported = jax.export.export(
+    return jax.export.export(
         jax.jit(predict_noise_fn),
         platforms=["cuda", "cpu"],
-    )(noisy_traj_spec, t_spec, scene_context_spec)
+    )(noisy_spec, t_spec, ctx_spec)
 
-    logger.info("Serialising to StableHLO MLIR ...")
-    stablehlo_text = exported.mlir_module()
+
+def _export_sample_surface(model: TrajectoryDiffusionModel) -> jax.export.Exported:
+    """Trace and export ``TrajectoryDiffusionModel.sample`` over raw uint32 seed words."""
+    cfg = model.config
+    graphdef, model_state = nnx.split(model)
+
+    ctx_spec = jax.ShapeDtypeStruct(
+        shape=(cfg.num_agents_max, cfg.context_dim),
+        dtype=jnp.float32,
+    )
+    seed_spec = jax.ShapeDtypeStruct(shape=(), dtype=jnp.uint32)
+    if cfg.use_map_cross_attention:
+        token_dim = cfg.hidden_dim if cfg.scene_token_dim is None else cfg.scene_token_dim
+        num_tokens = cfg.num_agents_max + 1
+
+        def sample_map_fn(
+            scene_context: jax.Array,
+            scene_tokens: jax.Array,
+            seed: jax.Array,
+        ) -> jax.Array:
+            frozen = nnx.merge(graphdef, model_state)
+            eval_model = nnx.view(
+                frozen,
+                deterministic=True,
+                use_running_average=True,
+                raise_if_not_found=False,
+            )
+            return eval_model.sample(
+                scene_context,
+                key=jax.random.key(seed),
+                scene_tokens=scene_tokens,
+            ).trajectories
+
+        tokens_spec = jax.ShapeDtypeStruct(shape=(num_tokens, token_dim), dtype=jnp.float32)
+        return jax.export.export(
+            jax.jit(sample_map_fn),
+            platforms=["cuda", "cpu"],
+        )(ctx_spec, tokens_spec, seed_spec)
+
+    def sample_fn(scene_context: jax.Array, seed: jax.Array) -> jax.Array:
+        frozen = nnx.merge(graphdef, model_state)
+        eval_model = nnx.view(
+            frozen,
+            deterministic=True,
+            use_running_average=True,
+            raise_if_not_found=False,
+        )
+        return eval_model.sample(scene_context, key=jax.random.key(seed)).trajectories
+
+    return jax.export.export(
+        jax.jit(sample_fn),
+        platforms=["cuda", "cpu"],
+    )(ctx_spec, seed_spec)
+
+
+def export_to_stablehlo(
+    output_dir: Path,
+    *,
+    checkpoint_dir: Path | None = None,
+    surface: ExportSurface = "step",
+    model_type: Literal["auto", "diffusion", "map_conditioned"] = "auto",
+) -> Path:
+    """Export ``TrajectoryDiffusionModel`` to StableHLO ``.mlir`` and ``.jax_export``.
+
+    Args:
+        output_dir: Destination directory for exported artifacts.
+        checkpoint_dir: Optional checkpoint directory to restore trained weights from.
+        surface: ``"step"`` (``predict_noise``) or ``"sample"`` (reverse-diffusion rollout).
+        model_type: ``"auto"``, ``"diffusion"``, or ``"map_conditioned"``.
+
+    Returns:
+        Resolved path to the written ``.mlir`` artifact.
+    """
+    if surface not in ("step", "sample"):
+        msg = f"surface must be 'step' or 'sample', got {surface!r}"
+        raise ValueError(msg)
+
+    model = _build_or_restore_model(checkpoint_dir, model_type=model_type)
+    exported = _export_step_surface(model) if surface == "step" else _export_sample_surface(model)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     artifact_path = output_dir / _ARTIFACT_FILENAME
+    artifact_path.write_text(exported.mlir_module(), encoding="utf-8")
 
-    with artifact_path.open("w", encoding="utf-8") as mlir_file:
-        mlir_file.write(stablehlo_text)
-
+    serialized_path = output_dir / _SERIALIZED_FILENAME
+    serialized_path.write_bytes(bytes(exported.serialize()))
     return artifact_path.resolve()
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Entry point for the StableHLO export script.
-
-    Args:
-        argv: Optional argument list (defaults to ``sys.argv[1:]``).
-    """
+    """CLI entry point for StableHLO export."""
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s — %(message)s",
         datefmt="%Y-%m-%dT%H:%M:%S",
     )
-
     parser = _build_parser()
     args = parser.parse_args(argv)
-    output_dir = Path(args.output_dir)
-
-    artifact_path = export_to_stablehlo(output_dir)
+    ckpt_dir = None if args.checkpoint_dir is None else Path(args.checkpoint_dir)
+    artifact_path = export_to_stablehlo(
+        Path(args.output_dir),
+        checkpoint_dir=ckpt_dir,
+        surface=args.surface,
+        model_type=args.model_type,
+    )
     print(f"StableHLO export written to: {artifact_path}")
 
 

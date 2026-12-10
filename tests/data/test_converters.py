@@ -6,6 +6,8 @@ and that WOD scenario dicts can be round-tripped through our types.
 
 from __future__ import annotations
 
+from typing import Any
+
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -185,17 +187,17 @@ class TestToWODSubmission:
 class TestFromWODScenario:
     """Tests for from_wod_scenario()."""
 
-    def test_returns_scene_context(self, raw_wod_dict: dict) -> None:
+    def test_returns_scene_context(self, raw_wod_dict: dict[str, Any]) -> None:
         """from_wod_scenario returns a SceneContext."""
         scene = from_wod_scenario(raw_wod_dict)
         assert isinstance(scene, SceneContext)
 
-    def test_ego_is_vehicle(self, raw_wod_dict: dict) -> None:
+    def test_ego_is_vehicle(self, raw_wod_dict: dict[str, Any]) -> None:
         """Ego agent should be classified as VEHICLE."""
         scene = from_wod_scenario(raw_wod_dict)
         assert scene.ego_state.agent_type == AgentType.VEHICLE
 
-    def test_matches_parse_scenario(self, raw_wod_dict: dict) -> None:
+    def test_matches_parse_scenario(self, raw_wod_dict: dict[str, Any]) -> None:
         """from_wod_scenario should produce same result as parse_scenario."""
         scene_a = from_wod_scenario(raw_wod_dict)
         scene_b = parse_scenario(raw_wod_dict)
@@ -213,7 +215,7 @@ class TestFromWODScenario:
 class TestRoundTrip:
     """Tests for round-trip conversion consistency."""
 
-    def test_parse_then_submit(self, raw_wod_dict: dict) -> None:
+    def test_parse_then_submit(self, raw_wod_dict: dict[str, Any]) -> None:
         """Parse scene, create prediction, convert to submission."""
         scene = parse_scenario(raw_wod_dict)
         # Create fake predictions for non-ego agents
@@ -225,7 +227,7 @@ class TestRoundTrip:
         submission = to_wod_submission(pred)
         assert len(submission["simulated_trajectories"]) == n_agents
 
-    def test_submission_values_finite(self, raw_wod_dict: dict) -> None:
+    def test_submission_values_finite(self, raw_wod_dict: dict[str, Any]) -> None:
         """All values in submission should be finite."""
         scene = parse_scenario(raw_wod_dict)
         n_agents = len(scene.agent_states)

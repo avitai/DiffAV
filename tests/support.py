@@ -18,9 +18,25 @@ from substrax.optim import create_optimizer, OptimizerConfig
 
 from diffav.models.factorized_backbone import FactorizedSceneBackbone
 from diffav.models.trajectory_diffusion import (
+    DiffusionScheduleConfig,
+    StateNormalizationConfig,
     TrajectoryDiffusionConfig,
     TrajectoryDiffusionModel,
 )
+
+
+_SCHEDULE_KEYS = frozenset(
+    {
+        "loss_type",
+        "num_timesteps",
+        "beta_start",
+        "beta_end",
+        "noise_schedule_type",
+        "prediction_type",
+        "snr_gamma",
+    }
+)
+_NORM_KEYS = frozenset({"state_offsets", "state_scales"})
 
 
 def make_diffusion_config(
@@ -37,24 +53,23 @@ def make_diffusion_config(
     state_dim: int = 4,
     **overrides: Any,
 ) -> TrajectoryDiffusionConfig:
-    """Build a small diffusion config for fast tests.
-
-    Args:
-        future_steps: Prediction horizon steps.
-        num_agents_max: Maximum agents per scene.
-        context_dim: Scene context embedding dimension.
-        hidden_dim: Transformer hidden dimension.
-        num_blocks: Factorized backbone blocks.
-        num_temporal_layers: Temporal attention sublayers per block.
-        num_social_layers: Social attention sublayers per block.
-        num_heads: Attention heads.
-        num_timesteps: Diffusion timesteps.
-        state_dim: Per-step state dimension.
-        **overrides: Any further ``TrajectoryDiffusionConfig`` fields.
-
-    Returns:
-        The test configuration.
-    """
+    """Build a small diffusion config for fast tests."""
+    schedule_kwargs: dict[str, Any] = {"num_timesteps": num_timesteps}
+    norm_kwargs: dict[str, Any] = {}
+    config_kwargs: dict[str, Any] = {}
+    for k, v in overrides.items():
+        if k in _SCHEDULE_KEYS:
+            schedule_kwargs[k] = v
+        elif k == "state_offsets":
+            norm_kwargs["offsets"] = v
+        elif k == "state_scales":
+            norm_kwargs["scales"] = v
+        else:
+            config_kwargs[k] = v
+    if "schedule" not in config_kwargs:
+        config_kwargs["schedule"] = DiffusionScheduleConfig(**schedule_kwargs)
+    if norm_kwargs and "state_normalizer" not in config_kwargs:
+        config_kwargs["state_normalizer"] = StateNormalizationConfig(**norm_kwargs)
     return TrajectoryDiffusionConfig(
         hidden_dim=hidden_dim,
         num_blocks=num_blocks,
@@ -63,10 +78,9 @@ def make_diffusion_config(
         num_heads=num_heads,
         future_steps=future_steps,
         num_agents_max=num_agents_max,
-        num_timesteps=num_timesteps,
         context_dim=context_dim,
         state_dim=state_dim,
-        **overrides,
+        **config_kwargs,
     )
 
 
@@ -90,7 +104,7 @@ def make_adam_optimizer(
     model: nnx.Module,
     learning_rate: float = 1e-3,
     gradient_clip: float = 1.0,
-) -> nnx.Optimizer:
+) -> nnx.Optimizer[Any]:
     """Build the standard clipped-Adam test optimizer.
 
     Args:

@@ -46,10 +46,10 @@ def histogram_log_likelihood(
     bin under it.
 
     Args:
+        config: Histogram estimator specification.
         log_samples: Samples to score, shape ``(batch_size, log_sample_size)``.
         sim_samples: Samples defining the distributions, shape
             ``(batch_size, sim_sample_size)``.
-        config: Histogram estimator specification.
 
     Returns:
         Log-likelihoods with shape ``(batch_size, log_sample_size)``.

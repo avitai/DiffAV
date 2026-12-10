@@ -10,6 +10,7 @@ import os
 import platform
 import sys
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 
@@ -44,10 +45,10 @@ def emit(message: str) -> None:
 
 
 @contextlib.contextmanager
-def suppress_process_stderr():
+def suppress_process_stderr() -> Any:
     """Temporarily redirect process stderr to avoid noisy plugin-init logs."""
     stderr_fd = sys.stderr.fileno()
-    with open(os.devnull, "w", encoding="utf-8") as null_stream:
+    with Path(os.devnull).open("w", encoding="utf-8") as null_stream:
         saved_stderr_fd = os.dup(stderr_fd)
         try:
             os.dup2(null_stream.fileno(), stderr_fd)

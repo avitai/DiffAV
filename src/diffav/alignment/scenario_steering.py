@@ -19,7 +19,7 @@ import jax
 import jax.numpy as jnp
 
 from diffav.alignment.dpo_trainer import (
-    _build_alignment_metrics,
+    build_alignment_metrics,
     DPOAlignmentMetrics,
     DPOAlignmentTrainer,
 )
@@ -91,66 +91,6 @@ class ScenarioSteeringConfig:
             )
 
 
-def compute_scenario_reward(
-    trajectories: jax.Array,
-    target_scenario: str,
-    *,
-    reference_speed: float,
-) -> jax.Array:
-    """Compute rule-based steering reward for target scenario alignment.
-
-    Returns a scalar in [-1.0, 1.0] indicating how well ``trajectories``
-    match the kinematic signature of ``target_scenario``.
-
-    The reward is JIT-compatible: scenario dispatch happens at trace time
-    because ``target_scenario`` is a Python string.
-
-    Scenario rules:
-
-    - ``"forward"``: Rewards forward progress (mean x-displacement relative
-      to the progress expected at ``reference_speed``).
-    - ``"lane_change"``: Rewards significant lateral displacement (mean
-      absolute y-displacement against a 3.5 m lane width).
-    - All other labels: Reward based on trajectory finiteness and boundedness
-      (1.0 if all finite and abs-max <= 200 m, −1.0 otherwise).
-
-    Args:
-        trajectories: Predicted trajectories, shape ``(num_agents, T, state_dim)``
-            where state is ``[x, y, heading, velocity]``.
-        target_scenario: Target scenario type label (a Python string literal,
-            dispatched at trace time).
-        reference_speed: Reference speed in m/s used to normalise forward
-            progress (clamped to at least 1 m/s).
-
-    Returns:
-        Scalar reward in [-1.0, 1.0]; higher means better alignment.
-    """
-    speed = jnp.maximum(jnp.abs(jnp.array(reference_speed)), 1.0)
-
-    if target_scenario == "forward":
-        x_positions = trajectories[..., 0]  # (num_agents, T)
-        num_steps = trajectories.shape[-2]
-        total_x_disp = x_positions[..., -1] - x_positions[..., 0]  # (num_agents,)
-        mean_x_disp = jnp.mean(total_x_disp)
-        # Normalise: expected forward progress = reference_speed * T * dt (dt=0.1)
-        expected_progress = speed * num_steps * 0.1
-        reward_raw = mean_x_disp / jnp.maximum(expected_progress, 1.0)
-        return jnp.clip(reward_raw, -1.0, 1.0)
-
-    if target_scenario == "lane_change":
-        y_positions = trajectories[..., 1]  # (num_agents, T)
-        lateral_disp = jnp.abs(y_positions[..., -1] - y_positions[..., 0])  # (num_agents,)
-        mean_lateral = jnp.mean(lateral_disp)
-        # 3.5 m lane width as normalisation reference
-        reward_raw = (mean_lateral / 3.5) - 1.0
-        return jnp.clip(reward_raw, -1.0, 1.0)
-
-    # Default: reward finite, bounded trajectories
-    all_finite = jnp.all(jnp.isfinite(trajectories))
-    bounded = jnp.max(jnp.abs(trajectories[..., :2])) <= 200.0
-    return jnp.where(all_finite & bounded, jnp.array(1.0), jnp.array(-1.0))
-
-
 class ScenarioSteeringTrainer:
     """Ranked-DPO steering: DPO on reward-ranked, feasibility-gated pairs.
 
@@ -160,10 +100,6 @@ class ScenarioSteeringTrainer:
     DPO loss on the resulting chosen/rejected pairs. The steering gradient
     flows through the DPO term on model-generated samples — there is no
     reward term in the loss itself.
-
-    Args:
-        dpo_trainer: Configured DPO trainer to wrap.
-        config: Steering configuration.
     """
 
     def __init__(
@@ -298,4 +234,4 @@ class ScenarioSteeringTrainer:
             logger.warning("NaN detected in steer_step, gradients zeroed")
         logger.info("steer_step mean reward margin: %.4f", float(jnp.mean(margins)))
 
-        return _build_alignment_metrics(loss, aux, float(aux["grad_norm"]))
+        return build_alignment_metrics(loss, aux, float(aux["grad_norm"]))

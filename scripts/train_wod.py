@@ -118,7 +118,7 @@ def _load_scenarios(
     for index, element in enumerate(source):
         if 0 < limit <= index:
             break
-        normalized, _, _ = norm.apply(dict(element.data), {}, {})
+        normalized = dict(norm.apply(element).data)
         prepared = prepare_scene(normalized, args.max_agents, args.future_steps)
         if prepared is None:
             continue
@@ -376,13 +376,12 @@ def main(argv: list[str] | None = None) -> int:
             if checkpoint_step:
                 # Persist the EMA-smoothed weights (what validation reports and
                 # deployment uses), not the raw training weights.
-                with trainer.ema.swap_in(model):
-                    manager.save(
-                        model,
-                        step=completed,
-                        loss=loss_value,
-                        architecture_version=SCENE_BACKBONE_ARCHITECTURE_VERSION,
-                    )
+                manager.save(
+                    trainer.ema.apply_to(model),
+                    step=completed,
+                    loss=loss_value,
+                    architecture_version=SCENE_BACKBONE_ARCHITECTURE_VERSION,
+                )
 
         history = trainer.fit(
             _train_batch_stream(
@@ -393,13 +392,12 @@ def main(argv: list[str] | None = None) -> int:
             on_step=on_step,
         )
         final_loss = float(history[-1]["loss"]) if history else 0.0
-        with trainer.ema.swap_in(model):
-            manager.save(
-                model,
-                step=args.steps,
-                loss=final_loss,
-                architecture_version=SCENE_BACKBONE_ARCHITECTURE_VERSION,
-            )
+        manager.save(
+            trainer.ema.apply_to(model),
+            step=args.steps,
+            loss=final_loss,
+            architecture_version=SCENE_BACKBONE_ARCHITECTURE_VERSION,
+        )
     logger.info("Done. Checkpoints in %s", args.checkpoint_dir)
     return 0
 

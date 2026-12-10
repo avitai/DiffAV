@@ -9,6 +9,9 @@ objects — logged futures, tokenizer keys, per-scene road edges, and the
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -38,7 +41,9 @@ TOKENIZER_KEYS = tuple(sorted(STATE_BACKBONE_KEYS | {STATE_VALID} | ROADGRAPH_KE
 PreparedScene = tuple[dict[str, np.ndarray], jax.Array, jax.Array, jax.Array, jax.Array]
 
 
-def prepare_scene(normalized: dict, num_agents: int, future_steps: int) -> PreparedScene | None:
+def prepare_scene(
+    normalized: Mapping[str, Any], num_agents: int, future_steps: int
+) -> PreparedScene | None:
     """Extract ``(scene, trajectories, validity, reference_pose, agent_rows)``.
 
     The scene dict carries only the numeric keys the tokenizer reads; the
@@ -114,7 +119,7 @@ def stream_validation_scenes(
             break
         raw = dict(element.data)
         tracks_flag = np.asarray(raw[STATE_TRACKS_TO_PREDICT])  # (max_objects,)
-        normalized, _, _ = norm.apply(raw, {}, {})
+        normalized = dict(norm.apply(element).data)
         prepared = prepare_scene(normalized, max_agents, future_steps)
         if prepared is None:
             continue

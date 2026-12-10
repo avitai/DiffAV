@@ -3,29 +3,28 @@
 Composes the map-conditioned model with a warmup-cosine AdamW optimizer, an
 exponential moving average of the parameters, periodic held-out validation, and
 the caller's checkpointing. The loop is house-style: a jitted step over
-``(model, optimizer, batch)`` with ``nnx.value_and_grad`` then
-``optimizer.update``; the EMA is updated outside ``jit`` (an in-place attribute
-write); and validation runs against the smoothed weights via
-``ParamEMA.swap_in``. Validation is an injected callback, so this module does
-not depend on the evaluation layer.
+``(model, optimizer, ema, batch)`` with ``nnx.value_and_grad``,
+``optimizer.update``, and :meth:`flax.nnx.EMA.update` fused inside ``nnx.jit``;
+and validation runs against the smoothed weights via ``nnx.view(ema.apply_to(model))``.
+Validation is an injected callback, so this module does not depend on the evaluation
+layer.
 
 The optimizer is the standard optax composition
 (``adamw(learning_rate=warmup_cosine_schedule)`` behind global-norm clipping)
-rather than a config-builder that would double-apply the learning rate; the EMA
-reuses ``opifex``'s parameter-filtered :class:`ParamEMA`.
+rather than a config-builder that would double-apply the learning rate; parameter
+averaging uses :class:`flax.nnx.EMA` filtered to ``nnx.Param``.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 import jax
 import jax.numpy as jnp
 import optax
 from flax import nnx
-from opifex.neural.atomistic.training import ParamEMA
 
 from diffav.api.map_conditioned import MapConditionedTrajectoryModel
 from diffav.core.config import validate_positive
@@ -122,7 +121,8 @@ def build_optimizer(config: TrainingConfig) -> optax.GradientTransformation:
 
 def _train_step(
     model: MapConditionedTrajectoryModel,
-    optimizer: nnx.Optimizer,
+    optimizer: nnx.Optimizer[Any],
+    ema: nnx.EMA,
     scene: Mapping[str, jax.Array],
     trajectories: jax.Array,
     agent_rows: jax.Array,
@@ -131,7 +131,7 @@ def _train_step(
     epoch: jax.Array,
     key: jax.Array,
 ) -> jax.Array:
-    """One batched joint step: mean per-scene loss, gradients, AdamW update."""
+    """One batched joint step: mean per-scene loss, gradients, AdamW and EMA update."""
 
     def loss_fn(traced_model: MapConditionedTrajectoryModel) -> jax.Array:
         keys = jax.random.split(key, trajectories.shape[0])
@@ -144,6 +144,7 @@ def _train_step(
 
     loss, grads = nnx.value_and_grad(loss_fn)(model)
     optimizer.update(model, grads)
+    ema.update(model)
     return loss
 
 
@@ -163,15 +164,12 @@ class MapConditionedTrainer:
         self.model = model
         self._config = config
         self.optimizer = nnx.Optimizer(model, build_optimizer(config), wrt=nnx.Param)
-        # ParamEMA is parameter-filtered and model-agnostic (it only reads/writes
-        # nnx.Param via nnx.state / nnx.update); cast past its opifex-specific
-        # annotation.
-        self._ema = ParamEMA(cast(Any, model), decay=config.ema_decay)
+        self._ema = nnx.EMA(model, decay=config.ema_decay, only=nnx.Param)
         self._jit_step = nnx.jit(_train_step)
         self._step = 0
 
     @property
-    def ema(self) -> ParamEMA:
+    def ema(self) -> nnx.EMA:
         """The parameter exponential moving average."""
         return self._ema
 
@@ -195,7 +193,7 @@ class MapConditionedTrainer:
             key: JAX random key; each step folds in its index.
             validation_callback: Optional callable scoring the model; run every
                 ``config.eval_every`` steps against the EMA weights (via
-                ``ParamEMA.swap_in``) and merged into that step's record.
+                ``nnx.EMA.apply_to``) and merged into that step's record.
             on_step: Optional callback invoked after each step with the step
                 index and its record (``loss`` is an on-device array), e.g. for
                 logging or checkpointing.
@@ -229,6 +227,7 @@ class MapConditionedTrainer:
             loss = self._jit_step(
                 self.model,
                 self.optimizer,
+                self._ema,
                 batch.scene,
                 batch.trajectories,
                 batch.agent_rows,
@@ -237,7 +236,6 @@ class MapConditionedTrainer:
                 jnp.asarray(self._step),
                 step_key,
             )
-            self._ema.update(cast(Any, self.model))
             record: dict[str, Any] = {"step": self._step, "loss": loss}
 
             if (
@@ -245,13 +243,13 @@ class MapConditionedTrainer:
                 and self._config.eval_every > 0
                 and (self._step + 1) % self._config.eval_every == 0
             ):
-                # Evaluate deterministically (dropout off) even mid-training.
-                self.model.eval()
-                try:
-                    with self._ema.swap_in(cast(Any, self.model)):
-                        record.update(validation_callback(self.model))
-                finally:
-                    self.model.train()
+                ema_model = nnx.view(
+                    self._ema.apply_to(self.model),
+                    deterministic=True,
+                    use_running_average=True,
+                    raise_if_not_found=False,
+                )
+                record.update(validation_callback(ema_model))
 
             if on_step is not None:
                 on_step(self._step, record)

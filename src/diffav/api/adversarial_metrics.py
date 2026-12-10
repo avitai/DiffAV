@@ -19,6 +19,7 @@ from dataclasses import replace
 import jax
 import jax.numpy as jnp
 import numpy as np
+from substrax.math import safe_norm
 
 from diffav.alignment.steering_spine import candidate_offroad_fractions
 from diffav.api.map_conditioned import MapConditionedTrajectoryModel
@@ -59,7 +60,7 @@ def victim_min_distance(rollouts: jax.Array, adversary_index: int, victim_index:
     """Mean-over-rollouts minimum-over-time adversary-to-victim distance (m)."""
     adversary = rollouts[:, adversary_index, :, :2]
     victim = rollouts[:, victim_index, :, :2]
-    per_step = jnp.linalg.norm(adversary - victim, axis=-1)
+    per_step = safe_norm(adversary - victim, axis=-1)
     return float(jnp.mean(jnp.min(per_step, axis=1)))
 
 
@@ -136,5 +137,5 @@ def map_sensitivity(
     zeroed = sample_scene_candidates(
         model, map_zeroed_scene(scene), num_candidates=num_rollouts, key=key
     )
-    displacement = jnp.linalg.norm(normal[..., :2] - zeroed[..., :2], axis=-1)
+    displacement = safe_norm(normal[..., :2] - zeroed[..., :2], axis=-1)
     return float(jnp.mean(displacement))

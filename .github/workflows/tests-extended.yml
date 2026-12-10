@@ -1,13 +1,10 @@
 name: Extended Tests
 
-# The slow tier (sampling/training-heavy suites) is deselected from the fast
-# CI gate and runs here — on every push to main and nightly — together with
-# the full-suite coverage gate.
 on:
   push:
     branches: [main]
   schedule:
-    - cron: "0 3 * * *" # nightly at 03:00 UTC
+    - cron: "0 3 * * *"
   workflow_dispatch:
 
 permissions:
@@ -24,30 +21,29 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.2.0
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
           prune-cache: true
           enable-cache: true
           cache-suffix: "extended"
 
       - name: Install dependencies
-        run: uv sync --locked
-
+        run: uv sync --locked --extra dev --extra test
 
       - name: Run full test suite with the coverage gate
         env:
           JAX_PLATFORMS: cpu
         run: |
-          uv run pytest \
-            --cov=src --cov-report=term-missing --cov-report=html \
+          uv run --no-sync pytest -m "" \
+            --cov=diffav --cov-report=term-missing --cov-report=html \
             --cov-fail-under=94
 
       - name: Upload coverage report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-html
           path: htmlcov/

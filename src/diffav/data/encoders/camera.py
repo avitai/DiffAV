@@ -8,9 +8,9 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 from datarax.core.config import OperatorConfig
+from datarax.core.element_batch import Element
 from datarax.core.operator import OperatorModule
 from flax import nnx
-from jaxtyping import PyTree
 
 from diffav.core.constants import (
     CAMERA_EMBEDDING,
@@ -43,7 +43,7 @@ class CameraEncoder(OperatorModule):
         self,
         config: CameraEncoderConfig,
         *,
-        rngs: nnx.Rngs | None = None,
+        rngs: nnx.Rngs,
         name: str | None = None,
     ) -> None:
         """Initialize camera encoder.
@@ -54,8 +54,7 @@ class CameraEncoder(OperatorModule):
             name: Module name.
         """
         super().__init__(config, rngs=rngs, name=name)
-        if rngs is None:
-            rngs = nnx.Rngs(0)
+        self._cfg = config
 
         hidden = config.embed_dim // 2
         self.conv1 = nnx.Conv(
@@ -96,35 +95,29 @@ class CameraEncoder(OperatorModule):
         x = nnx.relu(self.conv1(img))
         x = nnx.relu(self.conv2(x))
         x = nnx.relu(self.conv3(x))
-        x = jnp.mean(x, axis=(0, 1))  # Global average pool
+        x = jnp.mean(x, axis=(0, 1))
         return self.pool_proj(x)
 
     def apply(
         self,
-        data: PyTree,
-        state: PyTree,
-        metadata: dict[str, Any] | None,
+        element: Element,
         key: jax.Array | None = None,
         stats: dict[str, Any] | None = None,
-    ) -> tuple[PyTree, PyTree, dict[str, Any] | None]:
+    ) -> Element:
         """Encode camera images.
 
         Reads ``camera/images`` ``[num_cams, H, W, C]``, produces
         ``camera_emb`` ``[num_cams, embed_dim]``.
 
         Args:
-            data: Dict with camera/images.
-            state: Passed through.
-            metadata: Passed through.
+            element: Record carrying ``camera/images``.
             key: Unused; the operator is deterministic.
             stats: Unused.
 
         Returns:
-            Data dict with ``camera_emb`` added.
+            Updated element with ``camera_emb``.
         """
-        result = dict(data)
-        images = jnp.array(data[CAMERA_IMAGES])  # [num_cams, H, W, C]
-
+        del key, stats
+        images = jnp.asarray(element.data[CAMERA_IMAGES])
         cam_embs = jax.vmap(self._encode_single)(images)
-        result[CAMERA_EMBEDDING] = cam_embs
-        return result, state, metadata
+        return element.update_data({CAMERA_EMBEDDING: cam_embs})

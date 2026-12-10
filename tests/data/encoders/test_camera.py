@@ -8,7 +8,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from datarax.core.element_batch import Batch, Element
+from datarax.core import batch_ops
+from datarax.core.element_batch import Element
 from flax import nnx
 
 from diffav.data.encoders import (
@@ -35,61 +36,62 @@ class TestCameraEncoder:
             "camera/valid": np.ones(5, dtype=np.int64),
         }
 
-    def test_output_shape(self, encoder, sample_data) -> None:
+    def test_output_shape(self, encoder: CameraEncoder, sample_data: dict[str, Any]) -> None:
         """Camera embeddings have shape [num_cameras, embed_dim]."""
-        result, _, _ = encoder.apply(sample_data, {}, {})
+        result = encoder.apply(Element(data=sample_data)).data
         assert "camera_emb" in result
         assert result["camera_emb"].shape == (5, 64)
 
-    def test_gradient_flows(self, encoder, sample_data) -> None:
+    def test_gradient_flows(self, encoder: CameraEncoder, sample_data: dict[str, Any]) -> None:
         """Verify differentiability through CameraEncoder."""
         jnp_data = {k: jnp.array(v) for k, v in sample_data.items()}
 
         def loss_fn(model: CameraEncoder) -> jax.Array:
-            result, _, _ = model.apply(jnp_data, {}, {})
+            result = model.apply(Element(data=jnp_data)).data
             return jnp.sum(result["camera_emb"])
 
         grads = nnx.grad(loss_fn)(encoder)
         has_nonzero = any(jnp.any(jnp.abs(g) > 0).item() for g in jax.tree.leaves(grads))
         assert has_nonzero
 
-    def test_jit_compatible(self, encoder, sample_data) -> None:
+    def test_jit_compatible(self, encoder: CameraEncoder, sample_data: dict[str, Any]) -> None:
         """Encoder works under nnx.jit compilation."""
         jnp_data = {k: jnp.array(v) for k, v in sample_data.items()}
 
         @nnx.jit
         def jit_apply(model: CameraEncoder) -> dict[str, Any]:
-            result, _, _ = model.apply(jnp_data, {}, {})
-            return result
+            return model.apply(Element(data=jnp_data)).data
 
         result = jit_apply(encoder)
         assert result["camera_emb"].shape == (5, 64)
         assert jnp.isfinite(result["camera_emb"]).all()
 
-    def test_deterministic_output(self, encoder, sample_data) -> None:
+    def test_deterministic_output(
+        self, encoder: CameraEncoder, sample_data: dict[str, Any]
+    ) -> None:
         """Same input produces identical output across calls."""
         jnp_data = {k: jnp.array(v) for k, v in sample_data.items()}
-        result1, _, _ = encoder.apply(jnp_data, {}, {})
-        result2, _, _ = encoder.apply(jnp_data, {}, {})
-        assert jnp.allclose(result1["camera_emb"], result2["camera_emb"])
+        result1 = encoder.apply(Element(data=jnp_data)).data
+        result2 = encoder.apply(Element(data=jnp_data)).data
+        np.testing.assert_array_equal(
+            np.asarray(result1["camera_emb"]),
+            np.asarray(result2["camera_emb"]),
+        )
 
-    def test_state_metadata_passthrough(self, encoder, sample_data) -> None:
-        """State and metadata are passed through unchanged."""
+    def test_state_passthrough(self, encoder: CameraEncoder, sample_data: dict[str, Any]) -> None:
+        """Element state is passed through unchanged."""
         state = {"counter": 42}
-        metadata = {"source": "test"}
-        _, out_state, out_meta = encoder.apply(sample_data, state, metadata)
-        assert out_state == state
-        assert out_meta == metadata
+        out = encoder.apply(Element(data=sample_data, state=state))
+        assert out.state == state
 
-    def test_batch_call(self, encoder) -> None:
+    def test_batch_call(self, encoder: CameraEncoder) -> None:
         """Operator __call__ works with datarax Batch."""
         data = {
-            "camera/images": jnp.zeros((5, 32, 32, 3)),
-            "camera/valid": jnp.ones(5, dtype=jnp.int64),
+            "camera/images": jnp.zeros((2, 5, 32, 32, 3)),
+            "camera/valid": jnp.ones((2, 5), dtype=jnp.int64),
         }
-        batch = Batch([Element(data=data, state={}) for _ in range(2)])
+        batch = batch_ops.from_arrays(data)
         result = encoder(batch)
         assert result.batch_size == 2
-        result_data = result.data.get_value()
-        assert result_data["camera_emb"].shape == (2, 5, 64)
-        assert jnp.isfinite(result_data["camera_emb"]).all()
+        assert result.data["camera_emb"].shape == (2, 5, 64)
+        assert jnp.isfinite(result.data["camera_emb"]).all()

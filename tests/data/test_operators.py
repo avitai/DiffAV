@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from datarax.core.element_batch import Batch, Element
+from datarax.core import batch_ops
+from datarax.core.element_batch import Element
 from flax import nnx
 
 from diffav.data.operators import (
@@ -43,17 +46,27 @@ class TestAgentNormalizationOperator:
             "state/is_sdc": np.array([1, 0, 0, 0]),
         }
 
-    def test_ego_centered_at_origin(self, operator, sample_data) -> None:
+    def test_ego_centered_at_origin(
+        self,
+        operator: AgentNormalizationOperator,
+        sample_data: dict[str, Any],
+    ) -> None:
         """Ego vehicle should be at origin after normalization."""
-        result, _, _ = operator.apply(sample_data, {}, {})
+        result = operator.apply(Element(data=sample_data)).data
+        assert isinstance(operator.config, AgentNormalizationConfig)
         t = operator.config.current_step_idx
         sdc_idx = 0
         assert np.allclose(result["state/all/x"][sdc_idx, t], 0.0, atol=1e-5)
         assert np.allclose(result["state/all/y"][sdc_idx, t], 0.0, atol=1e-5)
 
-    def test_ego_heading_zero(self, operator, sample_data) -> None:
+    def test_ego_heading_zero(
+        self,
+        operator: AgentNormalizationOperator,
+        sample_data: dict[str, Any],
+    ) -> None:
         """Ego heading should be zero after normalization."""
-        result, _, _ = operator.apply(sample_data, {}, {})
+        result = operator.apply(Element(data=sample_data)).data
+        assert isinstance(operator.config, AgentNormalizationConfig)
         t = operator.config.current_step_idx
         sdc_idx = 0
         assert np.allclose(result["state/all/bbox_yaw"][sdc_idx, t], 0.0, atol=1e-5)
@@ -74,9 +87,14 @@ class TestAgentNormalizationOperator:
             "roadgraph_samples/dir": np.array([[1.0, 0.0, 0.0]]),
         }
 
-    def test_roadgraph_shares_the_agent_frame(self, operator, sample_data_with_map) -> None:
+    def test_roadgraph_shares_the_agent_frame(
+        self,
+        operator: AgentNormalizationOperator,
+        sample_data_with_map: dict[str, Any],
+    ) -> None:
         """A roadgraph point co-located with an agent maps to that agent's coords."""
-        result, _, _ = operator.apply(sample_data_with_map, {}, {})
+        result = operator.apply(Element(data=sample_data_with_map)).data
+        assert isinstance(operator.config, AgentNormalizationConfig)
         t = operator.config.current_step_idx
         rg_xy = np.asarray(result["roadgraph_samples/xyz"])[0, :2]
         agent_xy = np.array(
@@ -87,28 +105,38 @@ class TestAgentNormalizationOperator:
         )
         assert np.allclose(rg_xy, agent_xy, atol=1e-5)
 
-    def test_roadgraph_z_preserved(self, operator, sample_data_with_map) -> None:
+    def test_roadgraph_z_preserved(
+        self,
+        operator: AgentNormalizationOperator,
+        sample_data_with_map: dict[str, Any],
+    ) -> None:
         """The roadgraph z channel is untouched by the planar transform."""
-        result, _, _ = operator.apply(sample_data_with_map, {}, {})
-        assert np.allclose(np.asarray(result["roadgraph_samples/xyz"])[0, 2], 3.0)
+        result = operator.apply(Element(data=sample_data_with_map)).data
+        assert float(np.asarray(result["roadgraph_samples/xyz"])[0, 2]) == 3.0
 
     def test_roadgraph_direction_rotated_not_translated(
-        self, operator, sample_data_with_map
+        self,
+        operator: AgentNormalizationOperator,
+        sample_data_with_map: dict[str, Any],
     ) -> None:
         """Direction vectors rotate by the ego heading and keep unit length."""
-        result, _, _ = operator.apply(sample_data_with_map, {}, {})
+        result = operator.apply(Element(data=sample_data_with_map)).data
         rg_dir = np.asarray(result["roadgraph_samples/dir"])[0, :2]
         assert np.allclose(np.linalg.norm(rg_dir), 1.0, atol=1e-5)
         assert not np.allclose(rg_dir, [1.0, 0.0])
 
-    def test_normalization_is_idempotent(self, operator, sample_data_with_map) -> None:
+    def test_normalization_is_idempotent(
+        self,
+        operator: AgentNormalizationOperator,
+        sample_data_with_map: dict[str, Any],
+    ) -> None:
         """Re-normalizing an already-normalized scene is a no-op (ego at origin)."""
-        once, _, _ = operator.apply(sample_data_with_map, {}, {})
-        twice, _, _ = operator.apply(once, {}, {})
+        once = operator.apply(Element(data=sample_data_with_map))
+        twice = operator.apply(once)
         for key in ("state/all/x", "state/all/y", "roadgraph_samples/xyz"):
-            assert np.allclose(np.asarray(once[key]), np.asarray(twice[key]), atol=1e-5)
+            assert np.allclose(np.asarray(once.data[key]), np.asarray(twice.data[key]), atol=1e-5)
 
-    def test_preserves_relative_positions(self, operator) -> None:
+    def test_preserves_relative_positions(self, operator: AgentNormalizationOperator) -> None:
         """Agents offset from ego maintain correct relative distance."""
         data = {
             "state/all/x": np.array([[0.0], [10.0]]),
@@ -121,15 +149,19 @@ class TestAgentNormalizationOperator:
         }
         config = AgentNormalizationConfig(current_step_idx=0)
         op = AgentNormalizationOperator(config, rngs=nnx.Rngs(0))
-        result, _, _ = op.apply(data, {}, {})
+        result = op.apply(Element(data=data)).data
         dx = result["state/all/x"][1, 0] - result["state/all/x"][0, 0]
         dy = result["state/all/y"][1, 0] - result["state/all/y"][0, 0]
         assert np.allclose(np.sqrt(dx**2 + dy**2), 10.0, atol=1e-5)
 
-    def test_original_data_unchanged(self, operator, sample_data) -> None:
+    def test_original_data_unchanged(
+        self,
+        operator: AgentNormalizationOperator,
+        sample_data: dict[str, Any],
+    ) -> None:
         """Input data must not be mutated."""
         original_x = sample_data["state/all/x"].copy()
-        operator.apply(sample_data, {}, {})
+        operator.apply(Element(data=sample_data))
         assert np.array_equal(sample_data["state/all/x"], original_x)
 
     def test_velocity_rotation(self) -> None:
@@ -145,8 +177,7 @@ class TestAgentNormalizationOperator:
         }
         config = AgentNormalizationConfig(current_step_idx=0)
         op = AgentNormalizationOperator(config, rngs=nnx.Rngs(0))
-        result, _, _ = op.apply(data, {}, {})
-        # After rotating by -pi/2: vy=10 should become vx=10, vy~=0
+        result = op.apply(Element(data=data)).data
         assert np.allclose(result["state/all/velocity_x"][0, 0], 10.0, atol=1e-5)
         assert np.allclose(result["state/all/velocity_y"][0, 0], 0.0, atol=1e-5)
 
@@ -163,14 +194,10 @@ class TestAgentNormalizationOperator:
         }
         config = AgentNormalizationConfig(current_step_idx=0)
         op = AgentNormalizationOperator(config, rngs=nnx.Rngs(0))
-        result, _, _ = op.apply(data, {}, {})
-        # Ego at origin
+        result = op.apply(Element(data=data)).data
         assert np.allclose(result["state/all/x"][0, 0], 0.0, atol=1e-5)
         assert np.allclose(result["state/all/y"][0, 0], 0.0, atol=1e-5)
-        # Ego heading zero
         assert np.allclose(result["state/all/bbox_yaw"][0, 0], 0.0, atol=1e-5)
-        # Agent 1 was 10m to the right of ego in world frame.
-        # After rotating by -pi/2, distance should be preserved
         dx = result["state/all/x"][1, 0] - result["state/all/x"][0, 0]
         dy = result["state/all/y"][1, 0] - result["state/all/y"][0, 0]
         assert np.allclose(np.sqrt(dx**2 + dy**2), 10.0, atol=1e-5)
@@ -185,22 +212,21 @@ class TestAgentNormalizationOperator:
         num_agents = 2
         num_steps = 11
         data = {
-            "state/all/x": jnp.ones((num_agents, num_steps)),
-            "state/all/y": jnp.ones((num_agents, num_steps)) * 2,
-            "state/all/bbox_yaw": jnp.zeros((num_agents, num_steps)),
-            "state/all/velocity_x": jnp.ones((num_agents, num_steps)),
-            "state/all/velocity_y": jnp.zeros((num_agents, num_steps)),
-            "state/all/valid": jnp.ones((num_agents, num_steps), dtype=jnp.int64),
-            "state/is_sdc": jnp.array([1, 0]),
+            "state/all/x": jnp.ones((2, num_agents, num_steps)),
+            "state/all/y": jnp.ones((2, num_agents, num_steps)) * 2,
+            "state/all/bbox_yaw": jnp.zeros((2, num_agents, num_steps)),
+            "state/all/velocity_x": jnp.ones((2, num_agents, num_steps)),
+            "state/all/velocity_y": jnp.zeros((2, num_agents, num_steps)),
+            "state/all/valid": jnp.ones((2, num_agents, num_steps), dtype=jnp.int64),
+            "state/is_sdc": jnp.broadcast_to(jnp.array([1, 0]), (2, 2)),
         }
-        batch = Batch([Element(data=data, state={}) for _ in range(2)])
+        batch = batch_ops.from_arrays(data)
         config = AgentNormalizationConfig(current_step_idx=0)
         op = AgentNormalizationOperator(config, rngs=nnx.Rngs(0))
         result = op(batch)
         assert result.batch_size == 2
-        result_data = result.data.get_value()
-        assert result_data["state/all/x"].shape == (2, num_agents, num_steps)
-        assert jnp.isfinite(result_data["state/all/x"]).all()
+        assert result.data["state/all/x"].shape == (2, num_agents, num_steps)
+        assert jnp.isfinite(result.data["state/all/x"]).all()
 
     def test_batch_call_distinct_outputs(self) -> None:
         """Batch call with different inputs produces different outputs per element."""
@@ -213,15 +239,14 @@ class TestAgentNormalizationOperator:
             "state/all/valid": jnp.ones((2, 1), dtype=jnp.int64),
             "state/is_sdc": jnp.array([1, 0]),
         }
-        # Different ego heading changes rotation, producing different results
-        data2 = {k: v for k, v in data1.items()}
+        data2 = dict(data1)
         data2["state/all/bbox_yaw"] = jnp.array([[jnp.pi / 2], [0.0]])
-        batch = Batch([Element(data=data1, state={}), Element(data=data2, state={})])
+        stacked = {k: jnp.stack([data1[k], data2[k]]) for k in data1}
+        batch = batch_ops.from_arrays(stacked)
         config = AgentNormalizationConfig(current_step_idx=0)
         op = AgentNormalizationOperator(config, rngs=nnx.Rngs(0))
         result = op(batch)
-        result_data = result.data.get_value()
-        assert not jnp.allclose(result_data["state/all/x"][0], result_data["state/all/x"][1])
+        assert not jnp.allclose(result.data["state/all/x"][0], result.data["state/all/x"][1])
 
 
 class TestMapCroppingOperator:
@@ -245,11 +270,11 @@ class TestMapCroppingOperator:
             "state/all/y": np.array([[0.0]]),
         }
 
-    def test_crops_to_radius(self, sample_data) -> None:
+    def test_crops_to_radius(self, sample_data: dict[str, Any]) -> None:
         """Points beyond crop_radius are marked invalid."""
         config = MapCroppingConfig(crop_radius=150.0, current_step_idx=0)
         op = MapCroppingOperator(config, rngs=nnx.Rngs(0))
-        result, _, _ = op.apply(sample_data, {}, {})
+        result = op.apply(Element(data=sample_data)).data
         valid = result["roadgraph_samples/valid"].flatten()
         assert valid[0] == 1  # 0m
         assert valid[1] == 1  # 50m
@@ -262,43 +287,44 @@ class TestMapCroppingOperator:
         config = MapCroppingConfig()
         assert config.crop_radius == 150.0
 
-    def test_preserves_already_invalid_points(self, sample_data) -> None:
+    def test_preserves_already_invalid_points(self, sample_data: dict[str, Any]) -> None:
         """Points already invalid stay invalid even if within radius."""
-        sample_data["roadgraph_samples/valid"][1, 0] = 0  # mark 50m point invalid
+        sample_data["roadgraph_samples/valid"][1, 0] = 0
         config = MapCroppingConfig(crop_radius=150.0, current_step_idx=0)
         op = MapCroppingOperator(config, rngs=nnx.Rngs(0))
-        result, _, _ = op.apply(sample_data, {}, {})
+        result = op.apply(Element(data=sample_data)).data
         valid = result["roadgraph_samples/valid"].flatten()
         assert valid[1] == 0
 
-    def test_original_data_unchanged(self, sample_data) -> None:
+    def test_original_data_unchanged(self, sample_data: dict[str, Any]) -> None:
         """Input data must not be mutated."""
         original_valid = sample_data["roadgraph_samples/valid"].copy()
         config = MapCroppingConfig(crop_radius=50.0, current_step_idx=0)
         op = MapCroppingOperator(config, rngs=nnx.Rngs(0))
-        op.apply(sample_data, {}, {})
+        op.apply(Element(data=sample_data))
         assert np.array_equal(sample_data["roadgraph_samples/valid"], original_valid)
 
     def test_batch_call(self) -> None:
         """Operator __call__ works with datarax Batch."""
         n_points = 10
         data = {
-            "roadgraph_samples/xyz": jnp.zeros((n_points, 3)),
-            "roadgraph_samples/valid": jnp.ones((n_points, 1), dtype=jnp.int64),
-            "roadgraph_samples/id": jnp.arange(n_points).reshape(-1, 1),
-            "roadgraph_samples/type": jnp.ones((n_points, 1), dtype=jnp.int64),
-            "roadgraph_samples/dir": jnp.zeros((n_points, 3)),
-            "state/is_sdc": jnp.array([1]),
-            "state/all/x": jnp.array([[0.0]]),
-            "state/all/y": jnp.array([[0.0]]),
+            "roadgraph_samples/xyz": jnp.zeros((2, n_points, 3)),
+            "roadgraph_samples/valid": jnp.ones((2, n_points, 1), dtype=jnp.int64),
+            "roadgraph_samples/id": jnp.broadcast_to(
+                jnp.arange(n_points).reshape(1, -1, 1), (2, n_points, 1)
+            ),
+            "roadgraph_samples/type": jnp.ones((2, n_points, 1), dtype=jnp.int64),
+            "roadgraph_samples/dir": jnp.zeros((2, n_points, 3)),
+            "state/is_sdc": jnp.ones((2, 1), dtype=jnp.int32),
+            "state/all/x": jnp.zeros((2, 1, 1)),
+            "state/all/y": jnp.zeros((2, 1, 1)),
         }
-        batch = Batch([Element(data=data, state={}) for _ in range(2)])
+        batch = batch_ops.from_arrays(data)
         config = MapCroppingConfig(crop_radius=150.0, current_step_idx=0)
         op = MapCroppingOperator(config, rngs=nnx.Rngs(0))
         result = op(batch)
         assert result.batch_size == 2
-        result_data = result.data.get_value()
-        assert result_data["roadgraph_samples/valid"].shape == (2, n_points, 1)
+        assert result.data["roadgraph_samples/valid"].shape == (2, n_points, 1)
 
 
 class TestTemporalStackingOperator:
@@ -318,7 +344,7 @@ class TestTemporalStackingOperator:
             feature_fields=["state/all/x", "state/all/y"],
         )
         op = TemporalStackingOperator(config, rngs=nnx.Rngs(0))
-        result, _, _ = op.apply(data, {}, {})
+        result = op.apply(Element(data=data)).data
         assert result["stacked_history"].shape == (num_agents, 11 * 2)
 
     def test_preserves_future(self) -> None:
@@ -336,7 +362,7 @@ class TestTemporalStackingOperator:
             feature_fields=["state/all/x"],
         )
         op = TemporalStackingOperator(config, rngs=nnx.Rngs(0))
-        result, _, _ = op.apply(data, {}, {})
+        result = op.apply(Element(data=data)).data
         assert result["future_x"].shape == (num_agents, 80)
 
     def test_stacked_history_values_correct(self) -> None:
@@ -358,10 +384,9 @@ class TestTemporalStackingOperator:
             feature_fields=["state/all/x", "state/all/y"],
         )
         op = TemporalStackingOperator(config, rngs=nnx.Rngs(0))
-        result, _, _ = op.apply(data, {}, {})
-        # stacked_history should be [x[:5], y[:5]] concatenated
+        result = op.apply(Element(data=data)).data
         expected_agent0 = np.concatenate([x_data[0, :5], y_data[0, :5]])
-        assert np.allclose(result["stacked_history"][0], expected_agent0)
+        assert np.array_equal(np.asarray(result["stacked_history"][0]), expected_agent0)
 
     def test_future_values_correct(self) -> None:
         """Future field values match original future slice."""
@@ -373,9 +398,9 @@ class TestTemporalStackingOperator:
             feature_fields=["state/all/x"],
         )
         op = TemporalStackingOperator(config, rngs=nnx.Rngs(0))
-        result, _, _ = op.apply(data, {}, {})
+        result = op.apply(Element(data=data)).data
         expected_future = x_data[0, 5:]
-        assert np.allclose(result["future_x"][0], expected_future)
+        assert np.array_equal(np.asarray(result["future_x"][0]), expected_future)
 
     def test_default_config(self) -> None:
         """Default config has expected values."""
@@ -388,10 +413,10 @@ class TestTemporalStackingOperator:
         num_agents = 3
         total_steps = 20
         data = {
-            "state/all/x": jnp.ones((num_agents, total_steps)),
-            "state/all/y": jnp.ones((num_agents, total_steps)) * 2,
+            "state/all/x": jnp.ones((2, num_agents, total_steps)),
+            "state/all/y": jnp.ones((2, num_agents, total_steps)) * 2,
         }
-        batch = Batch([Element(data=data, state={}) for _ in range(2)])
+        batch = batch_ops.from_arrays(data)
         config = TemporalStackingConfig(
             history_steps=5,
             feature_fields=["state/all/x", "state/all/y"],
@@ -399,7 +424,6 @@ class TestTemporalStackingOperator:
         op = TemporalStackingOperator(config, rngs=nnx.Rngs(0))
         result = op(batch)
         assert result.batch_size == 2
-        result_data = result.data.get_value()
-        assert result_data["stacked_history"].shape == (2, num_agents, 5 * 2)
-        assert result_data["future_x"].shape == (2, num_agents, 15)
-        assert result_data["future_y"].shape == (2, num_agents, 15)
+        assert result.data["stacked_history"].shape == (2, num_agents, 5 * 2)
+        assert result.data["future_x"].shape == (2, num_agents, 15)
+        assert result.data["future_y"].shape == (2, num_agents, 15)

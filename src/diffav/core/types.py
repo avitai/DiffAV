@@ -98,6 +98,10 @@ class ScenarioType(enum.StrEnum):
     FORWARD = "forward"
     LANE_CHANGE = "lane_change"
     UNPROTECTED_LEFT_TURN = "unprotected_left_turn"
+    RIGHT_TURN = "right_turn"
+    MERGING = "merging"
+    ROUNDABOUT = "roundabout"
+    CROSSWALK_YIELD = "crosswalk_yield"
     ADVERSARIAL = "adversarial"
 
 

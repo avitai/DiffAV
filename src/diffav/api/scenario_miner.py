@@ -12,8 +12,11 @@ import jax
 import jax.numpy as jnp
 import optax
 from flax import nnx
+from substrax.math import safe_atan2, safe_hypot
 from substrax.optim import create_optimizer, OptimizerConfig
 
+from diffav.alignment.dpo_trainer import DPOAlignmentConfig, DPOAlignmentTrainer
+from diffav.alignment.rewards import compute_scenario_reward
 from diffav.alignment.scenario_steering import (
     ScenarioSteeringConfig,
     ScenarioSteeringTrainer,
@@ -41,8 +44,11 @@ from diffav.core.types import (
     TrajectoryPrediction,
 )
 from diffav.evaluation.metrics import ade as _ade, fde as _fde
+from diffav.models.checkpointing import CheckpointConfig, DiffAVCheckpointManager
 from diffav.models.trajectory_diffusion import (
+    DiffusionScheduleConfig,
     GuidanceSpec,
+    StateNormalizationConfig,
     TrajectoryDiffusionConfig,
     TrajectoryDiffusionModel,
 )
@@ -205,37 +211,26 @@ class ScenarioMiner:
         density: str | Density,
         *,
         count: int,
-        key: jax.Array | None = None,
+        key: jax.Array,
     ) -> list[Scenario]:
         """Generate a batch of synthetic scenarios.
 
         Args:
-            scenario_type: Scene template — one of
-                :class:`~diffav.core.types.ScenarioType` (``"forward"``,
-                ``"lane_change"``, ``"unprotected_left_turn"``,
-                ``"adversarial"``).
-            density: Agent density — one of
-                :class:`~diffav.core.types.Density`: ``"low"`` (2),
-                ``"medium"`` (8), or ``"high"`` (16), capped at
-                ``config.max_agents``.
+            scenario_type: Scene template label.
+            density: Agent density label.
             count: Number of scenarios to generate (non-negative).
-            key: Optional JAX random key. Defaults to ``jax.random.key(0)``.
+            key: Explicit JAX random key.
 
         Returns:
-            List of ``Scenario`` objects with reference predictions. Sampling
-            runs in ``jax.vmap`` chunks of ``config.batch_size``; each
-            scenario derives its own subkey, so results do not depend on the
-            chunk layout.
+            List of ``Scenario`` objects with reference predictions.
 
         Raises:
-            ValueError: If ``scenario_type`` or ``density`` is outside the
-                SDK vocabulary, or ``count`` is negative.
+            ValueError: If ``scenario_type`` or ``density`` is invalid, or ``count`` is negative.
         """
         scenario_type, density = _validate_generation_inputs(scenario_type, density, count)
         if count == 0:
             return []
-        rng: jax.Array = jax.random.key(0) if key is None else key
-        return self._generate_with_model(self.model, scenario_type, density, count, rng)
+        return self._generate_with_model(self.model, scenario_type, density, count, key)
 
     def _generate_with_model(
         self,
@@ -365,32 +360,22 @@ class ScenarioMiner:
         *,
         steering_config: ScenarioSteeringConfig,
         count: int,
-        key: jax.Array | None = None,
+        key: jax.Array,
     ) -> list[Scenario]:
         """Generate scenarios steered toward a target scenario type.
 
-        Dispatches on ``steering_config.strategy``. For ``RANKED_DPO``, a
-        cloned model is fine-tuned for ``num_steering_steps`` DPO steps on
-        reward-ranked, feasibility-gated preference pairs sampled from the
-        model itself (see ``ScenarioSteeringTrainer``), then ``count``
-        scenarios are generated with the tuned weights.
-
         Args:
-            scenario_type: Base scene template for probe contexts
-                (e.g. ``"forward"``, ``"lane_change"``).
+            scenario_type: Base scene template for probe contexts.
             density: Agent density (``"low"``, ``"medium"``, or ``"high"``).
-            steering_config: Steering configuration including target scenario
-                type, strategy, and selection pressure.
+            steering_config: Steering configuration.
             count: Number of steered scenarios to generate.
-            key: Optional JAX random key. Defaults to ``jax.random.key(0)``.
+            key: Explicit JAX random key.
 
         Returns:
             List of steered ``Scenario`` objects.
 
         Raises:
-            ValueError: If ``scenario_type`` or ``density`` is outside the
-                SDK vocabulary, ``count`` is negative, or the target scenario
-                is outside the SDK vocabulary.
+            ValueError: If inputs are outside the SDK vocabulary or ``count`` is negative.
         """
         scenario_type, density = _validate_generation_inputs(scenario_type, density, count)
         try:
@@ -404,8 +389,7 @@ class ScenarioMiner:
         if count == 0:
             return []
 
-        rng: jax.Array = jax.random.key(0) if key is None else key
-        rng, steer_key, gen_key = jax.random.split(rng, 3)
+        _, steer_key, gen_key = jax.random.split(key, 3)
 
         n_agents = _agent_count_for_density(density, self.config.max_agents)
 
@@ -487,11 +471,6 @@ class ScenarioMiner:
         Returns:
             The fine-tuned clone; the miner's own model stays untouched.
         """
-        from diffav.alignment.dpo_trainer import (  # noqa: PLC0415
-            DPOAlignmentConfig,
-            DPOAlignmentTrainer,
-        )
-
         expert = nnx.clone(self.model)
         optimizer = create_optimizer(
             expert,
@@ -517,43 +496,20 @@ class ScenarioMiner:
         severity_threshold: float = 0.0,
         perturbation_steps: int = 10,
         step_size: float = 0.05,
-        key: jax.Array | None = None,
+        key: jax.Array,
     ) -> list[FailureCase]:
-        """Find adversarial scenarios using gradient-based context perturbation.
-
-        Explores exactly ``budget`` candidate scenes. For each, Adam gradient
-        ascent (``optax.adam`` over the perturbation) perturbs the scene
-        context embedding to maximise the physics violation score of the
-        internal model's predictions; the perturbed context is then passed to
-        ``planner_fn`` and its output scored by ``DiffAVPhysicsLoss``. A
-        candidate becomes a ``FailureCase`` only when the planner's severity
-        exceeds ``severity_threshold`` — a healthy planner yields fewer than
-        ``budget`` cases, possibly none.
-
-        The candidate key is the first split of ``key``, so the unperturbed
-        seed scenarios are reproducible via
-        ``generate(ScenarioType.ADVERSARIAL, Density.MEDIUM, count=budget,
-        key=jax.random.split(key)[0])``. Failure cases carry reference
-        predictions regenerated on the *perturbed* context.
-
-        NaN gradients are suppressed by
-        ``diffav.core.training_utils.nan_safe_gradients``.
-
-        Note:
-            ``planner_fn`` does NOT need to be JAX-differentiable.
+        """Find adversarial scenarios using gradient-based perturbation.
 
         Args:
-            planner_fn: Callable mapping ``SceneContext`` → ``TrajectoryPrediction``.
+            planner_fn: Callable mapping ``SceneContext`` to ``TrajectoryPrediction``.
             budget: Number of candidate scenes to explore (non-negative).
-            severity_threshold: Minimum planner severity (exclusive) for a
-                candidate to count as a failure.
+            severity_threshold: Minimum planner severity (exclusive) for failure.
             perturbation_steps: Adam gradient-ascent steps per candidate.
             step_size: Adam learning rate for perturbation.
-            key: Optional JAX random key. Defaults to ``jax.random.key(0)``.
+            key: Explicit JAX random key.
 
         Returns:
-            List of at most ``budget`` ``FailureCase`` objects, sorted by
-            severity descending.
+            List of at most ``budget`` ``FailureCase`` objects, sorted descending.
 
         Raises:
             ValueError: If ``budget`` is negative.
@@ -564,8 +520,7 @@ class ScenarioMiner:
         if budget == 0:
             return []
 
-        rng: jax.Array = jax.random.key(0) if key is None else key
-        candidate_key, perturb_key = jax.random.split(rng)
+        candidate_key, perturb_key = jax.random.split(key)
 
         physics = DiffAVPhysicsLoss()
         # Plain Adam over the scenario perturbation ``delta``, not over model
@@ -580,47 +535,62 @@ class ScenarioMiner:
         )
         failure_cases: list[FailureCase] = []
 
-        # Split model state once so the loss function uses a stable pytree
-        # of concrete arrays rather than NNX variables — follows the nnx.split/
-        # merge pattern used by opifex (NNXHybridOptimizer) and avoids per-
-        # candidate JIT recompilation from new lambda closures.
         graphdef, model_state = nnx.split(self.model)
-        n_agents = _agent_count_for_density(Density.MEDIUM, self.config.max_agents)
+        context_dim = self.config.context_dim
 
-        def _physics_loss(delta: jax.Array, base: jax.Array, sample_key: jax.Array) -> jax.Array:
-            """Physics loss of model predictions at perturbed context."""
+        def _embed_physical(phys_state: jax.Array) -> jax.Array:
+            """Zero-pad physical ``[x, y, vx, vy]`` state to ``context_dim``."""
+            pad_cols = max(context_dim - 4, 0)
+            return jnp.pad(phys_state, ((0, 0), (0, pad_cols)))[:, :context_dim]
+
+        def _adversarial_objective(
+            delta_phys: jax.Array, base_phys: jax.Array, sample_key: jax.Array
+        ) -> jax.Array:
+            """Physically regularised adversarial criticality objective.
+
+            Maximises inter-agent collision risk and smooth STL adversarial
+            proximity while penalising world-model kinematic infeasibility and
+            large perturbations so mined scenes stay physically plausible.
+            """
             frozen_model = nnx.merge(graphdef, model_state)
-            pred = frozen_model.sample(base + delta, key=sample_key)
-            loss, _ = physics.compute_loss(pred.trajectories, epoch=0)
-            return loss
+            pred = frozen_model.sample(_embed_physical(base_phys + delta_phys), key=sample_key)
+            _, components = physics.compute_loss(pred.trajectories, epoch=0)
+            stl_risk = compute_scenario_reward(
+                pred.trajectories,
+                ScenarioType.ADVERSARIAL,
+                reference_speed=10.0,
+                approx_method="softmax",
+            )
+            criticality = components["collision_loss"] + stl_risk
+            plausibility_penalty = 0.1 * components["kinematic_loss"] + 0.01 * jnp.mean(
+                delta_phys**2
+            )
+            return criticality - plausibility_penalty
 
-        # Compile once for all candidates (shapes are identical across the
-        # budget); differentiate w.r.t. delta only. Without jit this loop
-        # re-executes the full reverse diffusion eagerly per step.
-        grad_fn = jax.jit(jax.value_and_grad(_physics_loss, argnums=0))
+        grad_fn = jax.jit(jax.value_and_grad(_adversarial_objective, argnums=0))
 
         for index, candidate in enumerate(candidates):
             sample_key = jax.random.fold_in(perturb_key, index)
-            base_ctx = _scene_to_context_array(candidate.context, self.config.context_dim)
-            delta = jnp.zeros_like(base_ctx)
-            opt_state = tx.init(delta)
+            base_ctx = _scene_to_context_array(candidate.context, context_dim)
+            base_phys = base_ctx[:, :4]
+            delta_phys = jnp.zeros_like(base_phys)
+            opt_state = tx.init(delta_phys)
 
             for _ in range(perturbation_steps):
-                loss_val, grad = grad_fn(delta, base_ctx, sample_key)
+                loss_val, grad = grad_fn(delta_phys, base_phys, sample_key)
                 safe_grad, has_nan = nan_safe_gradients(loss_val, grad)
                 if bool(has_nan):
                     logger.debug("NaN gradient in adversarial search — skipping step")
                     break
-                # Negate gradient to perform ascent (maximise physics violation).
                 updates, opt_state = tx.update(-safe_grad, opt_state)
-                delta = cast(jax.Array, optax.apply_updates(delta, updates))
+                delta_phys = cast(jax.Array, optax.apply_updates(delta_phys, updates))
 
-            delta_pos = delta[:n_agents, :2]
+            adv_phys = base_phys + delta_phys
             adv_states = tuple(
                 AgentState(
-                    position=s.position + delta_pos[i],
-                    heading=s.heading,
-                    velocity=s.velocity,
+                    position=adv_phys[i, :2],
+                    heading=float(safe_atan2(adv_phys[i, 3], adv_phys[i, 2])),
+                    velocity=float(safe_hypot(adv_phys[i, 2], adv_phys[i, 3])),
                     acceleration=s.acceleration,
                     agent_type=s.agent_type,
                 )
@@ -641,10 +611,8 @@ class ScenarioMiner:
             if severity <= severity_threshold:
                 continue
 
-            # Regenerate reference predictions on the perturbed context so
-            # the failure case describes the scene that caused the failure.
-            frozen_model = nnx.merge(graphdef, model_state)
-            adv_predictions = frozen_model.sample(base_ctx + delta, key=sample_key)
+            adv_ctx_encoded = _scene_to_context_array(adv_context, context_dim)
+            adv_predictions = self.model.sample(adv_ctx_encoded, key=sample_key)
             adv_scenario = Scenario(
                 context=adv_context,
                 predictions=adv_predictions,
@@ -670,15 +638,13 @@ class ScenarioMiner:
 def create_scenario_miner(
     config: MinerConfig,
     *,
-    rngs: nnx.Rngs | None = None,
+    rngs: nnx.Rngs,
 ) -> ScenarioMiner:
     """Create a ScenarioMiner, loading a checkpoint if ``config.model_path`` is set.
 
-    If ``config.model_path`` is empty, a freshly initialised model is created.
-
     Args:
         config: SDK configuration.
-        rngs: Optional NNX random keys. Defaults to ``nnx.Rngs(params=jax.random.key(0))``.
+        rngs: Explicit NNX random number generators.
 
     Returns:
         A ``ScenarioMiner`` ready for use.
@@ -686,9 +652,6 @@ def create_scenario_miner(
     Raises:
         FileNotFoundError: If ``config.model_path`` is set but does not exist.
     """
-    if rngs is None:
-        rngs = nnx.Rngs(params=jax.random.key(0))
-
     model_cfg = TrajectoryDiffusionConfig(
         hidden_dim=config.hidden_dim,
         num_blocks=config.num_blocks,
@@ -699,12 +662,12 @@ def create_scenario_miner(
         num_agents_max=config.max_agents,
         future_steps=config.prediction_horizon,
         context_dim=config.context_dim,
-        num_timesteps=config.num_diffusion_steps,
-        # Diffusion runs in normalized space with the standard unit clamp;
-        # samples and losses stay in metres (see TrajectoryDiffusionConfig).
-        state_offsets=MINER_STATE_OFFSETS,
-        state_scales=MINER_STATE_SCALES,
         x0_clip_bound=1.0,
+        schedule=DiffusionScheduleConfig(num_timesteps=config.num_diffusion_steps),
+        state_normalizer=StateNormalizationConfig(
+            offsets=MINER_STATE_OFFSETS,
+            scales=MINER_STATE_SCALES,
+        ),
     )
     model = TrajectoryDiffusionModel(model_cfg, rngs=rngs)
 
@@ -715,25 +678,7 @@ def create_scenario_miner(
 
 
 def _load_checkpoint_into_model(model: TrajectoryDiffusionModel, checkpoint_path: str) -> None:
-    """Restore model parameters from a DiffAVCheckpointManager checkpoint.
-
-    The model is updated in place from the latest checkpoint in the
-    directory.
-
-    Args:
-        model: Model whose parameters will be restored.
-        checkpoint_path: Path to the checkpoint directory.
-
-    Raises:
-        FileNotFoundError: If the checkpoint directory does not exist or
-            contains no checkpoint.
-        CheckpointCorruptError: If the latest checkpoint cannot be restored.
-    """
-    from diffav.models.checkpointing import (  # noqa: PLC0415
-        CheckpointConfig,
-        DiffAVCheckpointManager,
-    )
-
+    """Restore model parameters from a DiffAVCheckpointManager checkpoint."""
     path = Path(checkpoint_path)
     if not path.exists():
         msg = f"Checkpoint not found: {checkpoint_path}"

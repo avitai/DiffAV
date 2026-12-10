@@ -155,7 +155,8 @@ class TestContinuityAxesAndBoundaries:
 
         frames = []
         for t in range(T):
-            centre_row = 10.0 + speed * dt * t / cell
+            # In SceneRasterizer's BEV chart, +x ego motion advances toward decreasing row indices.
+            centre_row = 20.0 - speed * dt * t / cell
             blob = jnp.exp(-0.5 * ((rows - centre_row) ** 2 + (cols - 16.0) ** 2) / 9.0)
             frames.append(blob)
         rho = jnp.stack(frames)[None, :, None]  # (B, T, types, H, W)

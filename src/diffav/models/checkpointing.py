@@ -13,7 +13,9 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib.metadata import version
-from typing import Any, Self, TYPE_CHECKING
+from pathlib import Path
+from types import TracebackType
+from typing import Any, Self
 
 from flax import nnx
 from substrax.checkpoint import (
@@ -24,10 +26,6 @@ from substrax.checkpoint import (
 )
 
 from diffav.core.config import validate_positive
-
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 logger = logging.getLogger(__name__)
@@ -124,14 +122,20 @@ class DiffAVCheckpointManager:
 
     def __enter__(self) -> Self:
         """Enter the context manager."""
+        self._store.__enter__()
         return self
 
-    def __exit__(self, *exc_info: object) -> None:
-        """Close the underlying store on context exit."""
-        self.close()
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        """Exit the underlying store context manager."""
+        self._store.__exit__(exc_type, exc_val, exc_tb)
 
     @staticmethod
-    def _items(model: nnx.Module, optimizer: nnx.Optimizer | None) -> dict[str, Any]:
+    def _items(model: nnx.Module, optimizer: nnx.Optimizer[Any] | None) -> dict[str, Any]:
         """The checkpoint items: the model's state, and the optimizer's when given."""
         items: dict[str, Any] = {MODEL_ITEM: nnx.state(model)}
         if optimizer is not None:
@@ -145,7 +149,7 @@ class DiffAVCheckpointManager:
         loss: float,
         metrics: dict[str, float] | None = None,
         *,
-        optimizer: nnx.Optimizer | None = None,
+        optimizer: nnx.Optimizer[Any] | None = None,
         epoch: int = 0,
         architecture_version: int | None = None,
     ) -> Path:
@@ -190,7 +194,7 @@ class DiffAVCheckpointManager:
         loss: float,
         metrics: dict[str, float] | None = None,
         *,
-        optimizer: nnx.Optimizer | None = None,
+        optimizer: nnx.Optimizer[Any] | None = None,
         epoch: int = 0,
         architecture_version: int | None = None,
     ) -> Path | None:
@@ -244,6 +248,14 @@ class DiffAVCheckpointManager:
     ) -> int | None:
         """The record's architecture version, refused when malformed or not ``expected``.
 
+        Args:
+            step: Step number of the checkpoint being validated.
+            record: Stored checkpoint metadata record.
+            expected: Required backbone architecture version, or ``None`` to skip matching.
+
+        Returns:
+            Stored integer architecture version, or ``None`` when absent.
+
         Raises:
             CheckpointCorruptError: If the stored version is present but not an integer,
                 or ``expected`` is set and the stored version differs from it.
@@ -265,7 +277,7 @@ class DiffAVCheckpointManager:
         self,
         model: nnx.Module,
         *,
-        optimizer: nnx.Optimizer | None = None,
+        optimizer: nnx.Optimizer[Any] | None = None,
         expected_architecture_version: int | None = None,
     ) -> TrainingState | None:
         """Restore model (and optionally optimizer) from the latest checkpoint.
@@ -337,7 +349,3 @@ class DiffAVCheckpointManager:
     def list_steps(self) -> list[int]:
         """Return all retained checkpoint steps in ascending order."""
         return sorted(self._store.list_steps())
-
-    def close(self) -> None:
-        """Close the underlying checkpoint store and release resources."""
-        self._store.close()

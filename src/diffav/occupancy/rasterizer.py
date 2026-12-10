@@ -4,25 +4,21 @@ Converts SceneContext snapshots into top-down OccupancyGrid representations
 using differentiable soft rasterization. All operations are pure JAX —
 gradients flow through the grid construction for end-to-end training.
 
-Geometry follows the waymo-open-dataset occupancy-flow reference:
+Geometry follows the Waymo Open Dataset occupancy-flow specification:
 
-- Grid scale: the official 256x256 grid at 3.2 px/m covers 80 m
-  (protos/occupancy_flow_metrics.proto:64-76).
+- Grid scale: the official 256x256 grid at 3.2 px/m covers 80 m.
 - SDC anchor: the ego maps to column ``sdc_x_in_grid=128`` and row
   ``sdc_y_in_grid=192`` of the 256 grid — 50% of the width, 75% of the
-  height, i.e. 75% of the grid lies ahead of the ego and 25% behind
-  (protos/occupancy_flow_metrics.proto:67-73).
-- Image transform flips y: ``points_y = round(-y * ppm) + sdc_y``
-  (utils/occupancy_flow_renderer.py:517-521). With the scene rotated so the
-  SDC heads "up", ego-frame forward (+x) maps to decreasing rows and
-  ego-frame left (+y) maps to decreasing columns.
-- Agents render as oriented boxes: the reference samples 48x16 interior
-  points of each yaw-rotated box (utils/occupancy_flow_renderer.py:698-790);
-  here a smooth analytic box-interior indicator replaces point sampling so
-  the render stays differentiable.
+  height, i.e. 75% of the grid lies ahead of the ego and 25% behind.
+- Image transform flips y: ``points_y = round(-y * ppm) + sdc_y``.
+  With the scene rotated so the SDC heads "up", ego-frame forward (+x) maps
+  to decreasing rows and ego-frame left (+y) maps to decreasing columns.
+- Agents render as oriented boxes: the official renderer samples 48x16
+  interior points of each yaw-rotated box; here a smooth analytic
+  box-interior indicator replaces point sampling so the render stays
+  differentiable.
 - Ground-truth flow is the backward displacement ``x[t-1] - x[t]`` in
-  grid-cell units, rendered at the later timestep
-  (utils/occupancy_flow_renderer.py:245-256) — see
+  grid-cell units, rendered at the later timestep — see
   :meth:`SceneRasterizer.rasterize_backward_flow`.
 
 Note (TODO): The soft rasterization utilities here are generic and should
@@ -53,19 +49,15 @@ class RasterizerConfig:
     Attributes:
         grid_resolution: Grid height and width in pixels.
         grid_size_m: Scene coverage in metres per side. The official grid
-            covers 80 m (256 cells at 3.2 px/m,
-            occupancy_flow_metrics.proto:64-76).
+            covers 80 m (256 cells at 3.2 px/m).
         sdc_x_fraction: Ego (SDC) column anchor as a fraction of the grid
-            width. Official default 0.5 (sdc_x_in_grid=128 of 256,
-            occupancy_flow_metrics.proto:73).
+            width. Official default 0.5 (``sdc_x_in_grid=128`` of 256).
         sdc_y_fraction: Ego (SDC) row anchor as a fraction of the grid
-            height. Official default 0.75 (sdc_y_in_grid=192 of 256,
-            occupancy_flow_metrics.proto:71-72): 75% of the grid is ahead
-            of the ego, 25% behind.
+            height. Official default 0.75 (``sdc_y_in_grid=192`` of 256):
+            75% of the grid is ahead of the ego, 25% behind.
         default_agent_length_m: Box length used for every agent. AgentState
             carries no per-agent box dimensions, so a typical vehicle
-            length stands in for all agents (the reference uses each
-            agent's real ``length``, occupancy_flow_renderer.py:698-790).
+            length stands in for all agents.
         default_agent_width_m: Box width used for every agent (see
             ``default_agent_length_m`` for the shared-dimension caveat).
         box_edge_softness_m: Soft-edge width of the box-interior indicator
@@ -151,7 +143,7 @@ def _world_to_ego(pos_world: jax.Array, ego_pos: jax.Array, ego_heading: float) 
 def _ego_to_pixel(pos_ego: jax.Array, config: RasterizerConfig) -> tuple[jax.Array, jax.Array]:
     """Convert ego-frame position to continuous (row, col) pixel coordinates.
 
-    Mirrors the official image transform (occupancy_flow_renderer.py:517-521):
+    Mirrors the official occupancy-flow image transform:
     ``points_x = round(x * ppm) + sdc_x`` and ``points_y = round(-y * ppm) +
     sdc_y`` with the scene rotated so the SDC heads "up". Composed with our
     ego frame (+x forward, +y left) that yields::
@@ -207,8 +199,8 @@ def _oriented_soft_box(
     """Differentiable oriented box-interior indicator for one agent.
 
     Smooth analogue of the reference box rasterization, which samples 48x16
-    interior points of each yaw-rotated ``length x width`` box
-    (occupancy_flow_renderer.py:698-790): pixel centres are transformed into
+    interior points of each yaw-rotated ``length x width`` box:
+    pixel centres are transformed into
     the agent frame and a product of axis-aligned sigmoids approximates the
     box-interior indicator.
 
@@ -287,8 +279,7 @@ class SceneRasterizer:
                 features.
             frame_ego: Optional reference state that anchors the grid. The
                 official pipeline renders every future waypoint w.r.t. the
-                AV's location at the current time
-                (occupancy_flow_metrics.proto:67-70) — pass the current ego
+                AV's location at the current time — pass the current ego
                 state here when rasterizing future waypoints. Defaults to
                 ``scene.ego_state``.
 
@@ -343,8 +334,8 @@ class SceneRasterizer:
     ) -> jax.Array:
         """Render official backward-displacement flow between two waypoints.
 
-        Implements the occupancy-flow ground-truth flow definition
-        (occupancy_flow_renderer.py:245-256): for each agent, the flow
+        Implements the occupancy-flow ground-truth flow definition:
+        for each agent, the flow
         vector is its displacement from the earlier waypoint to the later
         one, expressed backward in image coordinates —
         ``(dx, dy) = (col_prev - col_now, row_prev - row_now)`` in
@@ -359,7 +350,7 @@ class SceneRasterizer:
             scene_prev: Scene one waypoint earlier (t - 1 waypoint).
             frame_ego: Optional reference state anchoring the grid; the
                 official pipeline uses the AV's state at the current time
-                for every waypoint (occupancy_flow_metrics.proto:67-70).
+                for every waypoint.
                 Defaults to ``scene_now.ego_state``.
 
         Returns:
@@ -392,8 +383,7 @@ class SceneRasterizer:
             ego_prev = _world_to_ego(p_prev, ego_pos, ego_heading)
             row_now, col_now = _ego_to_pixel(ego_now, self.config)
             row_prev, col_prev = _ego_to_pixel(ego_prev, self.config)
-            # Backward displacement in grid-cell units, rendered at t
-            # (occupancy_flow_renderer.py:245-256).
+            # Backward displacement in grid-cell units, rendered at t.
             occ_now = _oriented_soft_box(
                 self._pix_x_m, self._pix_y_m, ego_now, heading_now - ego_heading, self.config
             )
