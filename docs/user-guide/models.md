@@ -88,7 +88,11 @@ each token can attend to map tokens directly; the map-conditioned entrypoint is
 `TrajectoryDiffusionConfig` controls all model parameters:
 
 ```python
-from diffav.models.trajectory_diffusion import TrajectoryDiffusionConfig
+from diffav.core.types import LossType, NoiseScheduleType
+from diffav.models.trajectory_diffusion import (
+    DiffusionScheduleConfig,
+    TrajectoryDiffusionConfig,
+)
 
 config = TrajectoryDiffusionConfig(
     # Backbone architecture
@@ -106,14 +110,14 @@ config = TrajectoryDiffusionConfig(
     state_dim=4,          # [x, y, heading, velocity]
     context_dim=64,       # Scene embedding dimension
 
-    # Diffusion schedule
-    noise_schedule_type="cosine",
-    num_timesteps=1000,
-    beta_start=1e-4,
-    beta_end=2e-2,
-
-    # Training
-    loss_type="mse",      # or "l1"
+    # Diffusion schedule and loss
+    schedule=DiffusionScheduleConfig(
+        noise_schedule_type=NoiseScheduleType.COSINE,
+        num_timesteps=1000,
+        beta_start=1e-4,
+        beta_end=2e-2,
+        loss_type=LossType.MSE,
+    ),
     dropout_rate=0.0,
 )
 ```
@@ -216,7 +220,7 @@ EMA, and distillation automatically.
 
 ## Related
 
-- [Trajectory Diffusion Quick Reference](../examples/models/trajectory-diffusion-quickref.md) — runnable example
+- [Trajectory Diffusion](../examples/models/trajectory_diffusion.md) — runnable example
 - [TrajectoryDiffusionModel API](../api/models/trajectory_diffusion.md)
 - [FactorizedSceneBackbone API](../api/models/factorized_backbone.md)
 - [TrajectoryPrediction](../api/core/types.md)

@@ -168,18 +168,21 @@ when `TrainerConfig.profile_flops` is enabled.
 ### Physics Loss
 
 ```python
-from diffav.physics.losses import DiffAVPhysicsConfig
+from diffav.core.types import PhysicsScheduleType
+from diffav.physics.losses import DiffAVPhysicsConfig, PhysicsWeightSchedule
 
 config = DiffAVPhysicsConfig(
     kinematic_weight=1.0,        # Bicycle model residual weight
     collision_weight=1.0,        # Collision penalty weight
     collision_threshold=2.0,     # Safe distance (metres)
     road_boundary_weight=1.0,    # Boundary violation weight
-    adaptive_weighting=True,     # Enable adaptive scheduling
-    schedule_type="exponential", # "exponential" or "linear"
-    initial_physics_weight=0.01,
-    final_physics_weight=1.0,
-    transition_epochs=100,
+    weight_schedule=PhysicsWeightSchedule(
+        enabled=True,
+        schedule_type=PhysicsScheduleType.EXPONENTIAL,
+        initial_weight=0.01,
+        final_weight=1.0,
+        transition_epochs=100,
+    ),
     momentum_variation_weight=0.1,
 )
 ```
@@ -200,8 +203,8 @@ config = BicycleModelConfig(
 
 ## Related
 
-- [Bicycle Model Quick Reference](../examples/physics/bicycle-model-quickref.md)
-- [Physics-Informed Training Tutorial](../examples/models/physics-informed-training-tutorial.md)
+- [Bicycle Model Kinematics](../examples/physics/bicycle_model.md)
+- [Physics-Informed Training](../examples/models/physics_informed_training.md)
 - [Kinematics API](../api/physics/kinematics.md)
 - [Physics Losses API](../api/physics/losses.md)
 - [Trainer API](../api/models/trainer.md)

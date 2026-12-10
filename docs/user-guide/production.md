@@ -70,7 +70,7 @@ iree-compile artifacts/diffav_scenario_miner.mlir \
 ## Docker Deployment
 
 The repository ships a GPU-capable (CPU-fallback) `Dockerfile` that installs JAX with CUDA
-support (the `[gpu]` extra) and the project itself. It is a single runtime image for
+support (the `[cuda12]` extra) and the project itself. It is a single runtime image for
 training, evaluation, benchmarks, and tests — not a standalone inference server; the
 container runs whatever entrypoint you pass it.
 
@@ -116,7 +116,7 @@ Environment variables:
 |----------|-------------|
 | `JAX_PLATFORMS` | `cuda`, `tpu`, or `cpu`. |
 | `XLA_PYTHON_CLIENT_PREALLOCATE` | Preallocate GPU memory (image default: `false`). |
-| `XLA_PYTHON_CLIENT_MEM_FRACTION` | Fraction of GPU memory to allocate (image default: `0.75`). |
+| `XLA_CLIENT_MEM_FRACTION` | Fraction of GPU memory to allocate (image default: `0.75`). |
 | `DIFFAV_BACKEND` | Backend policy reported by `scripts/verify_diffav_gpu.py`. |
 
 For managed GPU runs without a local card, `deploy/modal_app.py` launches the same

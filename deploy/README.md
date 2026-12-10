@@ -88,7 +88,7 @@ modal run deploy/modal_app.py --task guidance \
 # Run examples on the GPU (every example when --paths is empty) and fetch their
 # logs and figures into temp/modal_examples/<run>/.
 modal run deploy/modal_app.py --task examples --gpu L4 \
-  --paths "examples/models/02_physics_informed_training_tutorial.py"
+  --paths "examples/models/physics_informed_training.py"
 
 # Download an examples run whose client detached or lost its connection.
 modal run deploy/modal_app.py --task fetch --run <run name>
@@ -129,7 +129,7 @@ modal volume get simulacrax-checkpoints guidance ./temp/steering/
   otherwise point the container back at the `/mnt/ssd2` path.
 - **CUDA**: JAX's `[cuda12]` wheels bundle their own CUDA/cuDNN, so the plain
   `debian_slim` image plus Modal's driver is enough — no CUDA base image needed.
-  `XLA_PYTHON_CLIENT_MEM_FRACTION=0.9` is set to match the local recipe.
+  `XLA_CLIENT_MEM_FRACTION=0.9` is set to match the local recipe.
 - **Iterating on the image**: edit `deploy/modal_app.py`; Modal rebuilds only the
   changed layers. The `uv sync --locked` step re-runs when `pyproject.toml` or
   `uv.lock` change.

@@ -4,9 +4,9 @@ repo_url: https://github.com/avitai/DiffAV
 site_description: Physics-informed, RL-aligned evaluation engine for autonomous driving
 site_author: The DiffAV Team
 
-# Internal contributor spec kept in-repo but not published to the site.
-exclude_docs: |
-  development/example_documentation_design.md
+validation:
+  nav:
+    omitted_files: warn
 
 theme:
   name: material
@@ -162,27 +162,27 @@ nav:
       - Quick Start: getting-started/quickstart.md
       - Core Concepts: getting-started/concepts.md
   - Examples:
-      - Overview: examples/overview.md
+      - Overview: examples.md
       - Core:
-          - WOD Loading Quick Reference: examples/core/wod-loading-quickref.md
-          - Scene Tokenization Tutorial: examples/core/scene-tokenization-tutorial.md
-          - End-to-End Quick Reference: examples/core/end-to-end-quickref.md
+          - WOD Data Loading: examples/core/wod_loading.md
+          - Scene Tokenization: examples/core/scene_tokenization.md
+          - End-to-End Scenario Mining: examples/core/end_to_end.md
       - Models:
-          - Trajectory Diffusion Quick Reference: examples/models/trajectory-diffusion-quickref.md
-          - Physics-Informed Training Tutorial: examples/models/physics-informed-training-tutorial.md
+          - Trajectory Diffusion: examples/models/trajectory_diffusion.md
+          - Physics-Informed Training: examples/models/physics_informed_training.md
       - Physics:
-          - Bicycle Model Quick Reference: examples/physics/bicycle-model-quickref.md
+          - Bicycle Model Kinematics: examples/physics/bicycle_model.md
       - Alignment:
-          - Preference Construction Quick Reference: examples/alignment/preference-construction-quickref.md
-          - DPO Fine-Tuning Quick Reference: examples/alignment/dpo-finetuning-quickref.md
-          - DPO Fine-Tuning Tutorial: examples/alignment/dpo-finetuning-tutorial.md
+          - Preference Construction: examples/alignment/preference_construction.md
+          - DPO Fine-Tuning: examples/alignment/dpo_finetuning.md
+          - DPO and Scenario Steering: examples/alignment/dpo_and_scenario_steering.md
       - Evaluation:
-          - WOD Metrics Quick Reference: examples/evaluation/wod-metrics-quickref.md
-          - Evaluation Pipeline Tutorial: examples/evaluation/evaluation-pipeline-tutorial.md
+          - WOD Motion Metrics: examples/evaluation/wod_metrics.md
+          - Evaluation Pipeline: examples/evaluation/evaluation_pipeline.md
       - Advanced:
-          - Occupancy Flow Tutorial: examples/advanced/occupancy-flow-tutorial.md
-          - ScenarioMiner Guide: examples/advanced/scenario-miner-guide.md
-          - Sensor Simulation Tutorial: examples/advanced/sensor-simulation-tutorial.md
+          - Occupancy Flow: examples/advanced/occupancy_flow.md
+          - ScenarioMiner SDK: examples/advanced/scenario_miner.md
+          - Sensor Simulation: examples/advanced/sensor_simulation.md
   - User Guide:
       - Models:
           - Trajectory Generation: user-guide/models.md
@@ -207,6 +207,9 @@ nav:
       - Overview: api/index.md
       - Core:
           - types: api/core/types.md
+          - scene: api/core/scene.md
+          - masks: api/core/masks.md
+          - stl: api/core/stl.md
           - constants: api/core/constants.md
           - config: api/core/config.md
           - geometry: api/core/geometry.md
@@ -237,6 +240,7 @@ nav:
           - metrics: api/evaluation/metrics.md
           - estimators: api/evaluation/estimators.md
           - wosac_metametric: api/evaluation/wosac_metametric.md
+          - wosac_oracle: api/evaluation/wosac_oracle.md
           - runner: api/evaluation/runner.md
           - dashboard: api/evaluation/dashboard.md
       - Occupancy:
@@ -247,6 +251,8 @@ nav:
           - nerf_renderer: api/sensor/nerf_renderer.md
           - weather: api/sensor/weather.md
           - lidar: api/sensor/lidar.md
+      - Adapters:
+          - wod: api/adapters/wod.md
       - SDK:
           - scenario_miner: api/api/scenario_miner.md
           - map_conditioned: api/api/map_conditioned.md

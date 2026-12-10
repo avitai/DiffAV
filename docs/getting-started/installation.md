@@ -51,16 +51,19 @@ group (lint, test, and docs tooling). Hardware backends are extras:
 uv sync
 
 # Linux with NVIDIA GPU — JAX's pip-managed CUDA 12 runtime
-uv sync --extra gpu
+uv sync --extra cuda12
 
 # macOS with Metal
 uv sync --extra metal
+
+# Optional TensorFlow tf.data converter for Waymo Open Dataset shards
+uv sync --extra wod
 ```
 
 ## GPU Setup
 
-DiffAV uses JAX for GPU computation and TensorFlow (CPU-only) for WOD proto parsing.
-TensorFlow's GPU visibility is disabled at import time to prevent memory conflicts.
+Core `diffav` and `WODSource` run purely on JAX, Grain, and NumPy with zero
+runtime TensorFlow dependency.
 
 ### Verify JAX GPU Access
 
@@ -70,13 +73,16 @@ print(jax.devices())
 # [CudaDevice(id=0)]
 ```
 
-### Verify TensorFlow CPU Confinement
+### Optional `diffav[wod]` TensorFlow Converter
+
+When `diffav[wod]` is installed for `diffav.adapters.wod.tf_converter`,
+`load_wod_tfrecords_with_tf` hides GPUs from TensorFlow automatically:
 
 ```python
 import tensorflow as tf
 tf.config.set_visible_devices([], "GPU")
 print(tf.config.get_visible_devices("GPU"))
-# []  (empty -- GPU hidden from TF)
+# []
 ```
 
 ## Troubleshooting
@@ -90,11 +96,6 @@ If JAX fails to detect your GPU, ensure your CUDA version matches the installed
 nvidia-smi          # Shows driver CUDA version
 python -c "import jax; print(jax.devices())"
 ```
-
-### TensorFlow GPU Conflict
-
-If you see TensorFlow allocating GPU memory, ensure `tf.config.set_visible_devices([], "GPU")`
-is called **before** any TF operations. The `WODSource` class handles this automatically.
 
 ### Environment Configuration
 

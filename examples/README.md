@@ -1,66 +1,50 @@
 # Development Examples & Utilities
 
-> **Looking for tutorials?** See the [Documentation Examples](https://diffav.readthedocs.io/examples/overview/) or browse `docs/examples/` directly.
+> **Looking for tutorials?** Browse `docs/examples.md` and `docs/examples/` directly.
 
-This directory contains **development examples and utilities** for the DiffAV
-evaluation engine. Examples are written as Jupytext percent-format Python scripts
-with paired `.ipynb` notebooks.
+This directory contains runnable examples for the DiffAV autonomous driving
+computation and evaluation engine. Examples are Jupytext percent-format Python
+scripts paired with `.ipynb` notebooks managed by `substrax-notebooks`.
 
 ## Directory Structure
 
 ```
 examples/
-├── _templates/                                  # Jupytext percent-format template
 ├── core/
-│   ├── 01_wod_loading_quickref.py               # WOD data loading quick reference
-│   ├── 02_scene_tokenization_tutorial.py        # Multi-modal embedding pipeline
-│   └── 03_end_to_end_quickref.py                # Generate → evaluate → adversarial search
+│   ├── wod_loading.py                     # WOD data loading quick reference
+│   ├── scene_tokenization.py              # Multi-modal embedding pipeline
+│   └── end_to_end.py                      # Generate -> evaluate -> adversarial search
 ├── models/
-│   ├── 01_trajectory_diffusion_quickref.py      # Trajectory diffusion at WOD scale
-│   └── 02_physics_informed_training_tutorial.py # Physics-constrained training
+│   ├── trajectory_diffusion.py            # Trajectory diffusion at WOD scale
+│   └── physics_informed_training.py       # Physics-constrained training
 ├── physics/
-│   └── 01_bicycle_model_quickref.py             # Kinematic constraint validation
+│   └── bicycle_model.py                   # Kinematic constraint validation
 ├── alignment/
-│   ├── 01_preference_construction_quickref.py   # Reward-ranked preference pairs
-│   ├── 02_dpo_finetuning_quickref.py            # Diffusion-DPO fine-tuning
-│   └── 03_dpo_finetuning_tutorial.py            # DPO + ranked-pair steering
+│   ├── preference_construction.py         # Reward-ranked preference pairs
+│   ├── dpo_finetuning.py                  # Diffusion-DPO fine-tuning
+│   └── dpo_and_scenario_steering.py       # DPO + ranked-pair STL steering
 ├── evaluation/
-│   ├── 01_wod_metrics_quickref.py               # ADE/FDE/miss-rate + MotionMetrics
-│   └── 02_evaluation_pipeline_tutorial.py       # Runner + realism + dashboard
+│   ├── wod_metrics.py                     # ADE/FDE/miss-rate + MotionMetrics
+│   └── evaluation_pipeline.py             # Runner + WosacMetametric + dashboard
 ├── advanced/
-│   ├── 01_occupancy_flow_tutorial.py            # FNO occupancy flow
-│   ├── 02_scenario_miner_guide.py               # ScenarioMiner SDK deep dive
-│   └── 03_sensor_simulation_tutorial.py         # LiDAR / NeRF / weather
-└── README.md                                    # This file
+│   ├── occupancy_flow.py                  # FNO occupancy flow
+│   ├── scenario_miner.py                  # ScenarioMiner SDK deep dive
+│   └── sensor_simulation.py               # LiDAR / NeRF / weather
+└── README.md
 ```
 
-Every `.py` example has a paired `.ipynb` notebook kept in sync by the
-pre-commit jupytext hook.
-
-## Running Examples
+## Running and Checking Examples
 
 ```bash
-# Run as a Python script (uv resolves the project environment)
-uv run python examples/core/01_wod_loading_quickref.py
+# Run an example as a Python script
+uv run --no-sync python examples/core/wod_loading.py
 
-# Open as a Jupyter notebook
-uv run jupyter notebook examples/core/01_wod_loading_quickref.ipynb
+# Write a clean paired notebook from a script
+uv run --no-sync substrax-notebooks convert examples/advanced/occupancy_flow.py
 
-# Re-sync a .py/.ipynb pair
-uv run python scripts/jupytext_converter.py sync examples/core/01_wod_loading_quickref.py
+# Check example source rules without executing
+uv run --no-sync substrax-notebooks check examples/advanced/occupancy_flow.py
+
+# Run the shared example test suite
+uv run --no-sync python -m substrax.notebooks test
 ```
-
-## Example Tiers
-
-| Tier | Name | Runtime | Description |
-|------|------|---------|-------------|
-| 1 | Quick Reference | ~5 min | Minimal, focused code snippets |
-| 2 | Tutorial | 15-30 min | Step-by-step with explanations |
-| 3 | Advanced Guide | 30-60 min | End-to-end workflows |
-
-## Creating New Examples
-
-1. Copy the template: `cp examples/_templates/example_template.py examples/<category>/NN_name.py`
-2. Follow the 7-part structure (metadata, overview, setup, implementation, results, next steps)
-3. Generate the paired notebook: `python scripts/jupytext_converter.py py-to-nb examples/<category>/NN_name.py`
-4. Validate: `python scripts/validate_examples.py --path examples/<category>/NN_name.py`

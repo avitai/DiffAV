@@ -118,15 +118,14 @@ immutable snapshots, enabling:
 - Reproducible pipeline runs
 - Clear ownership semantics
 
-### JAX/TF Coexistence
+### Zero-TensorFlow Core and Optional Dataset Adapters
 
-TensorFlow is used **only** for WOD TFRecord parsing on CPU. GPU visibility
-is disabled before any TF operation to prevent memory conflicts with JAX:
-
-```python
-import tensorflow as tf
-tf.config.set_visible_devices([], "GPU")
-```
+Core `diffav` has zero runtime TensorFlow dependency: `WODSource` reads
+TFRecord frames directly through `grain.experimental.TFRecordIterDataset` and
+decodes `Example` wire records in NumPy, while dataset-specific translations
+into the 3D FLU `DrivingSceneBatch` intermediate representation live under
+`diffav.adapters`. An optional TensorFlow `tf.data` converter is isolated in
+`diffav.adapters.wod.tf_converter` under the `diffav[wod]` extra.
 
 ### datarax Integration
 
