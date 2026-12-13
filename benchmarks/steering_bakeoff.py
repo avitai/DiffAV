@@ -41,6 +41,7 @@ from diffav.api.scenario_miner import create_scenario_miner
 from diffav.core.geometry import RoadEdges
 from diffav.evaluation.wosac_metametric import (
     compute_metametric_features,
+    sim_validity_from_log,
     WosacMetametric,
 )
 from diffav.physics.losses import DiffAVPhysicsLoss
@@ -134,7 +135,8 @@ def _score_cell(
 ) -> tuple[float, float, float]:
     """Score one cell's steered rollouts on the three bake-off axes."""
     num_rollouts, num_agents, num_steps = steered.shape[:3]
-    valid = jnp.ones((num_agents, num_steps), dtype=bool)
+    log_valid = jnp.ones((num_agents, num_steps), dtype=bool)
+    sim_valid = sim_validity_from_log(log_valid)
 
     losses = [
         physics_loss.compute_loss(steered[k], 0, road_edges=road_edges)[0]
@@ -142,10 +144,10 @@ def _score_cell(
     ]
     adversariality = float(jnp.mean(jnp.stack(losses)))
 
-    sim_features = compute_metametric_features(reference, valid, road_edges)
+    sim_features = compute_metametric_features(reference, sim_valid, road_edges)
     realism_scores = [
         metametric.compute(
-            compute_metametric_features(steered[k : k + 1], valid, road_edges),
+            compute_metametric_features(steered[k : k + 1], log_valid, road_edges),
             sim_features,
         ).normalized_metametric
         for k in range(num_rollouts)

@@ -19,6 +19,7 @@ from artifex.generative_models.core.noise_schedule import (
 )
 from artifex.generative_models.extensions.base.constraints import PotentialGuidanceExtension
 from flax import nnx
+from substrax.math import safe_divide, safe_norm
 
 from diffav.core.config import (
     FactorizedBackboneHyperparams,
@@ -289,21 +290,26 @@ class TrajectoryDiffusionModel(nnx.Module):
         t: int | jax.Array,
         guidance: GuidanceSpec,
     ) -> jax.Array:
-        """Apply artifex ``PotentialGuidanceExtension`` to the clean estimate."""
+        """Apply artifex ``PotentialGuidanceExtension`` with optional global L2 gradient clip."""
         ext = PotentialGuidanceExtension(
             PotentialGuidanceConfig(
                 name="trajectory_guidance",
                 guidance_scale=guidance.scale,
-                gradient_clip=guidance.grad_clip,
+                gradient_clip=None,
             ),
             potential_fn=lambda x0, _ctx: guidance.reward_fn(self._denormalize_states(x0)),
         )
+        grad = ext.potential_grad(x_0_pred, {"sample": x_0_pred})
+        if guidance.grad_clip is not None:
+            grad_norm = safe_norm(grad.reshape(-1))
+            clip_val = jnp.asarray(guidance.grad_clip, dtype=grad.dtype)
+            over = grad_norm > clip_val
+            safe_denom = jnp.where(over, grad_norm, clip_val)
+            scale = jnp.where(over, safe_divide(clip_val, safe_denom), jnp.ones_like(grad_norm))
+            grad = grad * scale
         annealing = self.noise_schedule.alphas_cumprod[jnp.asarray(t)]
-        guided = ext.modify_score(
-            x_0_pred,
-            jnp.asarray(t),
-            {"sample": x_0_pred, "guidance_weight": annealing},
-        )
+        step_scale = jnp.asarray(guidance.scale, dtype=x_0_pred.dtype) * annealing
+        guided = x_0_pred + step_scale * grad
         return jnp.where(jnp.all(jnp.isfinite(guided)), guided, x_0_pred)
 
     def p_sample_step(

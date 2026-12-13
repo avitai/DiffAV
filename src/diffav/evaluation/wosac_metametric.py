@@ -57,18 +57,18 @@ _STOP_SIGNAL_STATES: tuple[int, int] = (1, 4)
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TrafficSignalTrack:
-    """Dynamic traffic-signal stop points, lane directions, states, and optional lane geometry.
+    """Dynamic traffic-signal stop points, lane directions, states, and lane geometry.
 
     Attributes:
         stop_points: Stop-line coordinates ``(num_signals, num_steps, 2)``.
         directions: Controlled-lane forward tangent vectors ``(num_signals, num_steps, 2)``.
         states: Integer signal states ``(num_signals, num_steps)`` (``1`` and ``4`` are red/stop).
         valid: Boolean validity mask ``(num_signals, num_steps)``.
-        lane_polylines: Optional lane centerlines ``(num_lanes, max_points, 2)`` for
+        lane_polylines: Scene lane centerlines ``(num_lanes, max_points, 2)`` used for
             nearest-lane-segment vehicle-to-signal association.
-        lane_valid: Optional boolean point-validity mask ``(num_lanes, max_points)``
+        lane_valid: Boolean point-validity mask ``(num_lanes, max_points)``
             paired with ``lane_polylines``.
-        signal_lane_indices: Optional ``(num_signals,)`` integer index mapping each
+        signal_lane_indices: ``(num_signals,)`` integer index mapping each
             signal to its controlled lane in ``lane_polylines``.
     """
 
@@ -76,9 +76,9 @@ class TrafficSignalTrack:
     directions: jax.Array
     states: jax.Array
     valid: jax.Array
-    lane_polylines: jax.Array | None = None
-    lane_valid: jax.Array | None = None
-    signal_lane_indices: jax.Array | None = None
+    lane_polylines: jax.Array
+    lane_valid: jax.Array
+    signal_lane_indices: jax.Array
 
 
 @jax.tree_util.register_dataclass
@@ -528,16 +528,16 @@ def compute_red_light_violation(
 ) -> jax.Array:
     """Detect per-step red-light stop-point crossings ``(K, N, T)``.
 
-    Associates each agent to its nearest controlled lane segment (when
-    ``traffic_signals.lane_polylines`` is supplied) or its nearest valid stop
-    line (when only stop points are supplied), preventing vehicles in an
-    adjacent ``GO`` through-lane beside an ``ARROW_STOP`` turn pocket from
-    being falsely flagged.
+    Associates each agent to its nearest valid lane centerline segment in
+    ``traffic_signals.lane_polylines`` and checks crossings only against signals
+    controlling that lane (via ``traffic_signals.signal_lane_indices``),
+    preventing vehicles in an adjacent ``GO`` or uncontrolled through-lane from
+    being falsely flagged by a nearby ``ARROW_STOP`` turn pocket.
 
     Args:
         trajectories: Rollout states ``(num_rollouts, num_agents, num_steps, 4)``.
         valid: Per-agent, per-step boolean validity ``(num_agents, num_steps)``.
-        traffic_signals: Dynamic traffic-signal tracks.
+        traffic_signals: Dynamic traffic-signal tracks with lane centerline geometry.
         object_types: Optional integer WOD object types ``(num_agents,)``. When
             provided, only vehicles (``OBJECT_TYPE_VEHICLE == 1``) are checked.
         lane_half_width: Maximum lateral distance (m) associating an agent with a lane/stop line.
@@ -549,6 +549,11 @@ def compute_red_light_violation(
     num_signals = traffic_signals.stop_points.shape[0]
     if num_steps < 2 or num_signals == 0:
         return jnp.zeros((num_rollouts, num_agents, num_steps), dtype=bool)
+    if traffic_signals.lane_polylines.shape[0] == 0 or traffic_signals.lane_polylines.shape[1] < 2:
+        msg = (
+            "TrafficSignalTrack.lane_polylines must have shape (num_lanes >= 1, max_points >= 2, 2)"
+        )
+        raise ValueError(msg)
 
     unit_dirs = safe_divide(
         traffic_signals.directions,
@@ -576,32 +581,17 @@ def compute_red_light_violation(
     on_corridor = (lat_dist[:, :, :-1, :] <= lane_half_width) & (
         lat_dist[:, :, 1:, :] <= lane_half_width
     )
-    if traffic_signals.lane_polylines is not None:
-        nearest_lane, nearest_dist = _nearest_lane_for_points(
-            xy[:, :, :-1, :],
-            traffic_signals.lane_polylines,
-            traffic_signals.lane_valid,
-        )
-        sig_lanes = (
-            jnp.arange(num_signals, dtype=jnp.int32)
-            if traffic_signals.signal_lane_indices is None
-            else jnp.asarray(traffic_signals.signal_lane_indices, dtype=jnp.int32)
-        )
-        associated = (
-            (nearest_lane[..., jnp.newaxis] == sig_lanes[jnp.newaxis, jnp.newaxis, jnp.newaxis, :])
-            & (nearest_dist[..., jnp.newaxis] <= lane_half_width)
-            & on_corridor
-        )
-    else:
-        # Associate to the single nearest valid stop line at t-1 so an agent on
-        # an adjacent GO lane is bound to its own lane's signal rather than an
-        # adjacent ARROW_STOP pocket within lane_half_width.
-        stop_dist_sq = jnp.sum(rel[:, :, :-1, :, :] ** 2, axis=-1)
-        valid_sig_prev = sig_valid_ts[jnp.newaxis, jnp.newaxis, 1:, :]
-        masked_stop_dist = jnp.where(valid_sig_prev, stop_dist_sq, jnp.inf)
-        nearest_sig = jnp.argmin(masked_stop_dist, axis=-1)
-        sig_ids = jnp.arange(num_signals, dtype=jnp.int32)[jnp.newaxis, jnp.newaxis, jnp.newaxis, :]
-        associated = (nearest_sig[..., jnp.newaxis] == sig_ids) & on_corridor
+    nearest_lane, nearest_dist = _nearest_lane_for_points(
+        xy[:, :, :-1, :],
+        traffic_signals.lane_polylines,
+        traffic_signals.lane_valid,
+    )
+    sig_lanes = jnp.asarray(traffic_signals.signal_lane_indices, dtype=jnp.int32)
+    associated = (
+        (nearest_lane[..., jnp.newaxis] == sig_lanes[jnp.newaxis, jnp.newaxis, jnp.newaxis, :])
+        & (nearest_dist[..., jnp.newaxis] <= lane_half_width)
+        & on_corridor
+    )
 
     is_stop = (state_ts == _STOP_SIGNAL_STATES[0]) | (state_ts == _STOP_SIGNAL_STATES[1])
     valid_bool = jnp.asarray(valid).astype(bool)

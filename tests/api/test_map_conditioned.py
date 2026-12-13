@@ -333,6 +333,41 @@ class TestMapConditionedGuidance:
         assert bool(jnp.all(jnp.isfinite(clipped)))
         assert float(jnp.max(jnp.abs(clipped))) < float(jnp.max(jnp.abs(unclipped)))
 
+    def test_gradient_clip_enforces_global_l2_norm_not_per_vector(self) -> None:
+        """``GuidanceSpec.grad_clip`` bounds the global L2 norm across all agents and steps."""
+        model = _model()
+        diffusion = model.diffusion
+        diffusion.eval()
+        x_t = jnp.zeros((3, 4, _STATE), dtype=jnp.float32)
+        ctx = jnp.zeros((3, diffusion.config.context_dim), dtype=jnp.float32)
+        tokens = jnp.zeros((4, diffusion.config.context_dim), dtype=jnp.float32)
+        t_idx = 2
+        key = jax.random.key(9)
+        grad_clip = 1.0
+        scale = 1.0
+
+        def linear_reward(x_0: jax.Array) -> jax.Array:
+            return 100.0 * jnp.sum(x_0[..., 0])
+
+        plain = diffusion.p_sample_step(
+            x_t, t_idx, ctx, key=key, scene_tokens=tokens, guidance=None
+        )
+        guided = diffusion.p_sample_step(
+            x_t,
+            t_idx,
+            ctx,
+            key=key,
+            scene_tokens=tokens,
+            guidance=GuidanceSpec(reward_fn=linear_reward, scale=scale, grad_clip=grad_clip),
+        )
+        coef1 = float(diffusion.noise_schedule.posterior_mean_coef1[t_idx])
+        alpha_bar = float(diffusion.noise_schedule.alphas_cumprod[t_idx])
+        applied_grad_l2 = float(jnp.linalg.norm((guided - plain).reshape(-1))) / (
+            coef1 * scale * alpha_bar
+        )
+        # Global L2 norm is 1.0 (per-vector clipping over 3x4 slots would yield sqrt(12) ~= 3.464).
+        assert abs(applied_grad_l2 - grad_clip) < 1e-4
+
     def test_guided_sample_vmaps_over_keys(self) -> None:
         """Guided sampling vmaps over per-candidate keys (the steering-pool path)."""
         model = _model()

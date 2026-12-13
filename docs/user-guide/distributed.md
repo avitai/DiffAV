@@ -55,6 +55,7 @@ from substrax.mesh import DeviceMeshManager
 
 from diffav.models.trainer import TrainerConfig, TrajectoryTrainer
 from diffav.models.trajectory_diffusion import (
+    DiffusionScheduleConfig,
     TrajectoryDiffusionConfig,
     TrajectoryDiffusionModel,
 )
@@ -68,7 +69,7 @@ model_config = TrajectoryDiffusionConfig(
     num_heads=8,
     future_steps=80,
     num_agents_max=32,
-    num_timesteps=1000,
+    schedule=DiffusionScheduleConfig(num_timesteps=1000),
     context_dim=128,
     state_dim=4,
 )
@@ -89,7 +90,7 @@ for step, (trajectories, scene_context) in enumerate(dataloader):
         mesh=mesh,
     )
     print(f"step={metrics.step}  loss={metrics.total_loss:.4f}  "
-          f"flops={metrics.flops_per_step:.2e}")
+          f"flops={metrics.profile.flops_per_step:.2e}")
 ```
 
 ---
@@ -136,12 +137,12 @@ large for one device is a modelling change, not a mesh change.
 Enable `TrainerConfig(profile_flops=True)` to measure per-step FLOPs with
 `calibrax.profiling.FlopsCounter`. The step function is lowered once on the
 first step, XLA's cost analysis of it is cached, and every
-`TrainingMetrics.flops_per_step` reports it. With profiling off (the default)
+`TrainingMetrics.profile.flops_per_step` reports it. With profiling off (the default)
 the field is an honest `0.0`.
 
 ```python
 trainer = TrajectoryTrainer(model, TrainerConfig(profile_flops=True))
 
 metrics = trainer.train_step_distributed(trajectories, scene_context, key=key, mesh=mesh)
-print(f"FLOPs this step: {metrics.flops_per_step:.2e}")
+print(f"FLOPs this step: {metrics.profile.flops_per_step:.2e}")
 ```

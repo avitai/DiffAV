@@ -42,6 +42,10 @@ from diffav.core.scene import (
     VectorMapBatch,
 )
 from diffav.data.road_edges import fixed_shape_road_edges_from_wod_dict
+from diffav.evaluation.wosac_metametric import TrafficSignalTrack
+
+
+_WOD_LANE_CENTER_TYPES: tuple[int, int, int] = (1, 2, 3)
 
 
 def _masked_finite_diff(series: np.ndarray, valid: np.ndarray, dt: float) -> np.ndarray:
@@ -224,4 +228,148 @@ def wod_dict_to_driving_scene_batch(
         clock=ScenarioClock(dt=dt, history_steps=history_steps, future_steps=future_steps),
         frame=CoordinateFrame.FLU,
         source_dataset="waymo_open_dataset",
+    )
+
+
+def _extract_lane_centerlines(
+    raw: Mapping[str, Any],
+) -> tuple[np.ndarray, np.ndarray, dict[int, int], dict[int, tuple[np.ndarray, np.ndarray]]]:
+    """Extract all valid WOD roadgraph lane centerlines ``(L, P, 2)`` and tangent dirs."""
+    rg_xyz = np.asarray(raw[ROADGRAPH_XYZ], dtype=np.float32).reshape(-1, 3)
+    rg_dir = np.asarray(raw[ROADGRAPH_DIR], dtype=np.float32).reshape(-1, 3)
+    rg_type = np.asarray(raw[ROADGRAPH_TYPE], dtype=np.int32).reshape(-1)
+    rg_id = np.asarray(raw[ROADGRAPH_ID], dtype=np.int64).reshape(-1)
+    rg_valid = (np.asarray(raw[ROADGRAPH_VALID]).reshape(-1) == 1) & np.isin(
+        rg_type, _WOD_LANE_CENTER_TYPES
+    )
+
+    lane_points: list[np.ndarray] = []
+    lane_id_to_idx: dict[int, int] = {}
+    lane_geom: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    for lane_id in np.unique(rg_id[rg_valid]):
+        mask = rg_valid & (rg_id == lane_id)
+        pts = rg_xyz[mask, :2]
+        if pts.shape[0] < 2:
+            continue
+        lane_id_int = int(lane_id)
+        lane_id_to_idx[lane_id_int] = len(lane_points)
+        lane_points.append(pts)
+        lane_geom[lane_id_int] = (pts, rg_dir[mask, :2])
+
+    if not lane_points:
+        return (
+            np.zeros((0, 2, 2), dtype=np.float32),
+            np.zeros((0, 2), dtype=bool),
+            lane_id_to_idx,
+            lane_geom,
+        )
+
+    max_pts = max(p.shape[0] for p in lane_points)
+    polys = np.zeros((len(lane_points), max_pts, 2), dtype=np.float32)
+    valid = np.zeros((len(lane_points), max_pts), dtype=bool)
+    for idx, pts in enumerate(lane_points):
+        polys[idx, : pts.shape[0]] = pts
+        valid[idx, : pts.shape[0]] = True
+    return polys, valid, lane_id_to_idx, lane_geom
+
+
+def _load_tl_window(
+    raw: Mapping[str, Any],
+    *,
+    start_step: int,
+    num_steps: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Read ``(T, S)`` traffic-light arrays from ``traffic_light_state/{all,future}/*``."""
+    prefix = (
+        "traffic_light_state/all"
+        if "traffic_light_state/all/id" in raw
+        else "traffic_light_state/future"
+    )
+    end_step = start_step + num_steps
+    sl = slice(start_step, end_step) if prefix.endswith("/all") else slice(0, num_steps)
+    tl_id = np.asarray(raw[f"{prefix}/id"], dtype=np.int64)[sl]
+    tl_state = np.asarray(raw[f"{prefix}/state"], dtype=np.int32)[sl]
+    tl_valid = np.asarray(raw[f"{prefix}/valid"])[sl] == 1
+    tl_x = np.asarray(raw[f"{prefix}/x"], dtype=np.float32)[sl]
+    tl_y = np.asarray(raw[f"{prefix}/y"], dtype=np.float32)[sl]
+    return tl_id, tl_state, tl_valid, tl_x, tl_y
+
+
+def _lane_tangent_at_point(
+    stop_xy: np.ndarray,
+    lane_pts: np.ndarray,
+    lane_dirs: np.ndarray,
+) -> np.ndarray:
+    """Return unit lane forward tangent at the lane sample nearest ``stop_xy``."""
+    nearest = int(np.argmin(np.sum((lane_pts - stop_xy) ** 2, axis=-1)))
+    tangent = lane_dirs[nearest]
+    norm = float(np.linalg.norm(tangent))
+    if norm > 1e-6:
+        return (tangent / norm).astype(np.float32)
+    seg = lane_pts[min(nearest + 1, lane_pts.shape[0] - 1)] - lane_pts[max(nearest - 1, 0)]
+    seg_norm = float(np.linalg.norm(seg))
+    if seg_norm > 1e-6:
+        return (seg / seg_norm).astype(np.float32)
+    return np.array([1.0, 0.0], dtype=np.float32)
+
+
+def traffic_signal_track_from_wod_dict(
+    raw: Mapping[str, Any],
+    *,
+    start_step: int = WOD_HISTORY_STEPS,
+    num_steps: int = WOD_FUTURE_STEPS,
+) -> TrafficSignalTrack:
+    """Build a lane-associated :class:`TrafficSignalTrack` from a WOD Motion scenario dict.
+
+    Extracts all valid roadgraph lane centerlines (types 1–3) and binds each
+    unique controlled lane ID in ``traffic_light_state/all/*`` (or
+    ``traffic_light_state/future/*``) to its exact lane polyline index and
+    forward lane tangent so :func:`compute_red_light_violation` performs exact
+    nearest-lane association.
+
+    Args:
+        raw: WOD scenario dict carrying ``roadgraph_samples/*`` and
+            ``traffic_light_state/{all,future}/*`` arrays.
+        start_step: First timestep index when slicing ``traffic_light_state/all/*``
+            (defaults to :data:`WOD_HISTORY_STEPS` for the 80-step future horizon).
+        num_steps: Number of timesteps to include in the returned signal track.
+
+    Returns:
+        Populated :class:`TrafficSignalTrack` with lane geometry attached.
+    """
+    lane_polys, lane_valid, lane_id_to_idx, lane_geom = _extract_lane_centerlines(raw)
+    tl_id, tl_state, tl_valid, tl_x, tl_y = _load_tl_window(
+        raw, start_step=start_step, num_steps=num_steps
+    )
+    steps = tl_id.shape[0]
+    active_ids = [int(lid) for lid in np.unique(tl_id[tl_valid]) if int(lid) in lane_id_to_idx]
+    num_signals = len(active_ids)
+    stop_points = np.zeros((num_signals, steps, 2), dtype=np.float32)
+    directions = np.zeros((num_signals, steps, 2), dtype=np.float32)
+    states = np.zeros((num_signals, steps), dtype=np.int32)
+    valid = np.zeros((num_signals, steps), dtype=bool)
+    signal_lane_indices = np.array([lane_id_to_idx[lid] for lid in active_ids], dtype=np.int32)
+
+    for sig_idx, lid in enumerate(active_ids):
+        lane_pts, lane_dirs = lane_geom[lid]
+        match = tl_valid & (tl_id == lid)
+        has_step = np.any(match, axis=1)
+        slot_idx = np.argmax(match, axis=1)
+        t_rows = np.where(has_step)[0]
+        for t in t_rows:
+            slot = int(slot_idx[t])
+            pt = np.array([tl_x[t, slot], tl_y[t, slot]], dtype=np.float32)
+            stop_points[sig_idx, t] = pt
+            directions[sig_idx, t] = _lane_tangent_at_point(pt, lane_pts, lane_dirs)
+            states[sig_idx, t] = tl_state[t, slot]
+            valid[sig_idx, t] = True
+
+    return TrafficSignalTrack(
+        stop_points=jnp.asarray(stop_points),
+        directions=jnp.asarray(directions),
+        states=jnp.asarray(states),
+        valid=jnp.asarray(valid),
+        lane_polylines=jnp.asarray(lane_polys),
+        lane_valid=jnp.asarray(lane_valid),
+        signal_lane_indices=jnp.asarray(signal_lane_indices),
     )

@@ -130,6 +130,9 @@ class TestWosacTenFeatureAndNeighborMasking:
             ),
             states=jnp.ones((1, steps), dtype=jnp.int32),  # 1 = LANE_STATE_ARROW_STOP / RED
             valid=jnp.ones((1, steps), dtype=bool),
+            lane_polylines=jnp.array([[[-5.0, 0.0], [10.0, 0.0]]], dtype=jnp.float32),
+            lane_valid=jnp.ones((1, 2), dtype=bool),
+            signal_lane_indices=jnp.array([0], dtype=jnp.int32),
         )
 
         violations = compute_red_light_violation(traj, valid, signals)
@@ -180,6 +183,77 @@ class TestWosacTenFeatureAndNeighborMasking:
         )
         violations = compute_red_light_violation(traj, valid, signals)
         assert not bool(jnp.any(violations))
+
+        # Empty lane_polylines is rejected rather than silently falling back to corridor matching.
+        empty_lanes = TrafficSignalTrack(
+            stop_points=signals.stop_points,
+            directions=signals.directions,
+            states=signals.states,
+            valid=signals.valid,
+            lane_polylines=jnp.zeros((0, 2, 2), dtype=jnp.float32),
+            lane_valid=jnp.zeros((0, 2), dtype=bool),
+            signal_lane_indices=jnp.array([0], dtype=jnp.int32),
+        )
+        with pytest.raises(ValueError, match="lane_polylines"):
+            compute_red_light_violation(traj, valid, empty_lanes)
+
+    def test_traffic_signal_track_from_wod_dict_populates_lanes_and_ignores_through_lane(
+        self,
+    ) -> None:
+        """WOD adapter extracts all lane centerlines and binds signals to controlled lanes."""
+        from diffav.adapters.wod import traffic_signal_track_from_wod_dict
+
+        steps = 6
+        # Lane 10: uncontrolled through lane at y=0.0; Lane 20: red left-turn pocket at y=3.0
+        # with stop line set back by 5 m at x=-3.0.
+        rg_xyz = np.array(
+            [
+                [-10.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [-10.0, 3.0, 0.0],
+                [10.0, 3.0, 0.0],
+            ],
+            dtype=np.float32,
+        )
+        rg_dir = np.tile(np.array([[1.0, 0.0, 0.0]], dtype=np.float32), (4, 1))
+        tl_id = np.zeros((steps, 16), dtype=np.int64)
+        tl_state = np.zeros((steps, 16), dtype=np.int32)
+        tl_valid = np.zeros((steps, 16), dtype=np.int64)
+        tl_x = np.zeros((steps, 16), dtype=np.float32)
+        tl_y = np.zeros((steps, 16), dtype=np.float32)
+        tl_id[:, 0] = 20
+        tl_state[:, 0] = 1  # ARROW_STOP on lane 20 only
+        tl_valid[:, 0] = 1
+        tl_x[:, 0] = -3.0
+        tl_y[:, 0] = 3.0
+
+        wod_dict = {
+            "roadgraph_samples/xyz": rg_xyz,
+            "roadgraph_samples/dir": rg_dir,
+            "roadgraph_samples/type": np.array([[1], [1], [1], [1]], dtype=np.int64),
+            "roadgraph_samples/id": np.array([[10], [10], [20], [20]], dtype=np.int64),
+            "roadgraph_samples/valid": np.ones((4, 1), dtype=np.int64),
+            "traffic_light_state/future/id": tl_id,
+            "traffic_light_state/future/state": tl_state,
+            "traffic_light_state/future/valid": tl_valid,
+            "traffic_light_state/future/x": tl_x,
+            "traffic_light_state/future/y": tl_y,
+        }
+        track = traffic_signal_track_from_wod_dict(wod_dict, num_steps=steps)
+        assert track.lane_polylines.shape == (2, 2, 2)
+        assert track.stop_points.shape == (1, steps, 2)
+        assert int(track.signal_lane_indices[0]) == 1
+
+        # Vehicle 0 drives through y=0.0 past x=-3.0 -> no violation;
+        # Vehicle 1 runs red turn pocket at y=3.0 past x=-3.0 -> violation.
+        xs = jnp.linspace(-6.0, 2.0, steps)
+        traj = jnp.zeros((1, 2, steps, 4), dtype=jnp.float32)
+        traj = traj.at[0, 0, :, 0].set(xs)
+        traj = traj.at[0, 1, :, 0].set(xs).at[0, 1, :, 1].set(3.0)
+        valid = jnp.ones((2, steps), dtype=bool)
+        violations = compute_red_light_violation(traj, valid, track)
+        assert not bool(jnp.any(violations[0, 0]))
+        assert bool(jnp.any(violations[0, 1]))
 
     def test_post_dropout_sim_collision_detected_and_pedestrian_excluded_from_ttc(self) -> None:
         """Post-dropout simulated collisions stay scored; pedestrians excluded from TTC."""

@@ -496,16 +496,41 @@ class TestAlignmentRewardsAndExport:
         assert mlir_path.exists() and mlir_path.stat().st_size > 0
         serial_path = out_dir / "diffav_scenario_miner.jax_export"
         restored = jax.export.deserialize(bytearray(serial_path.read_bytes()))
+        map_model.eval()
+        # Feed real SceneTokenizer output (token count determined dynamically by tokenizer)
+        # plus its scene_token_valid mask into the symbolically exported StableHLO function.
+        n_rg = 20
+        raw_scene = {
+            "state/all/x": jnp.ones((2, 91), dtype=jnp.float32),
+            "state/all/y": jnp.zeros((2, 91), dtype=jnp.float32),
+            "state/all/bbox_yaw": jnp.zeros((2, 91), dtype=jnp.float32),
+            "state/all/velocity_x": jnp.ones((2, 91), dtype=jnp.float32),
+            "state/all/velocity_y": jnp.zeros((2, 91), dtype=jnp.float32),
+            "state/all/valid": jnp.ones((2, 91), dtype=jnp.int32),
+            "state/is_sdc": jnp.array([1, 0], dtype=jnp.int32),
+            "roadgraph_samples/xyz": jnp.ones((n_rg, 3), dtype=jnp.float32),
+            "roadgraph_samples/dir": jnp.ones((n_rg, 3), dtype=jnp.float32),
+            "roadgraph_samples/type": jnp.ones((n_rg, 1), dtype=jnp.int32),
+            "roadgraph_samples/id": jnp.repeat(jnp.arange(4, dtype=jnp.int32), 5).reshape(-1, 1),
+            "roadgraph_samples/valid": jnp.ones((n_rg, 1), dtype=jnp.int32),
+        }
+        anchor, real_tokens, real_valid = map_model.encode_conditioning(
+            raw_scene, jnp.array([0, 1], dtype=jnp.int32)
+        )
+        assert real_tokens.shape[0] != spec.max_agents + 1
         x_in = jnp.ones((2, 4, 4), dtype=jnp.float32)
         t_in = jnp.array(1.0, dtype=jnp.float32)
-        ctx_in = jnp.ones((2, 16), dtype=jnp.float32)
-        tokens_in = jnp.ones((3, 16), dtype=jnp.float32)
-        exported_out = restored.call(x_in, t_in, ctx_in, tokens_in)
-        map_model.eval()
-        direct_out = map_model.diffusion.predict_noise(x_in, t_in, ctx_in, scene_tokens=tokens_in)
+        exported_out = restored.call(x_in, t_in, anchor, real_tokens, real_valid)
+        direct_out = map_model.diffusion.predict_noise(
+            x_in,
+            t_in,
+            anchor,
+            scene_tokens=real_tokens,
+            scene_token_valid=real_valid,
+        )
         assert_forward_error(
             exported_out,
             direct_out,
             condition=1.0,
-            what="map-conditioned StableHLO export vs checkpoint",
+            what="map-conditioned StableHLO export vs real tokenizer conditioning",
         )

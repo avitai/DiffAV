@@ -84,6 +84,9 @@ _TEMPORAL_FLOAT_FIELDS: tuple[str, ...] = (
     "z",
 )
 _TEMPORAL_INT_FIELDS: tuple[str, ...] = ("timestamp_micros", "valid")
+_TL_SLOTS = 16
+_TL_INT_FIELDS: tuple[str, ...] = ("id", "state", "valid")
+_TL_FLOAT_FIELDS: tuple[str, ...] = ("x", "y")
 
 FeatureSpec = tuple[tuple[int, ...], np.dtype[Any]]
 
@@ -536,6 +539,36 @@ class WODSource(DataSourceModule):
         )
         raise FileNotFoundError(msg)
 
+    @staticmethod
+    def _extract_optional_traffic_lights(
+        wire_features: Mapping[str, np.ndarray | list[bytes]],
+    ) -> dict[str, np.ndarray]:
+        """Aggregate optional ``traffic_light_state`` slices into ``traffic_light_state/all/*``."""
+        tl_fields = [
+            *((f, np.int64) for f in _TL_INT_FIELDS),
+            *((f, np.float32) for f in _TL_FLOAT_FIELDS),
+        ]
+        result: dict[str, np.ndarray] = {}
+        for field, dtype in tl_fields:
+            past = wire_features.get(f"traffic_light_state/past/{field}")
+            curr = wire_features.get(f"traffic_light_state/current/{field}")
+            fut = wire_features.get(f"traffic_light_state/future/{field}")
+            if not (
+                isinstance(past, np.ndarray)
+                and isinstance(curr, np.ndarray)
+                and isinstance(fut, np.ndarray)
+            ):
+                return {}
+            result[f"traffic_light_state/all/{field}"] = np.concatenate(
+                [
+                    past.astype(dtype, copy=False).reshape(_PAST_STEPS, _TL_SLOTS),
+                    curr.astype(dtype, copy=False).reshape(_CURRENT_STEPS, _TL_SLOTS),
+                    fut.astype(dtype, copy=False).reshape(_FUTURE_STEPS, _TL_SLOTS),
+                ],
+                axis=0,
+            )
+        return result
+
     def _parse_single_record(
         self,
         raw_record: bytes,
@@ -562,6 +595,7 @@ class WODSource(DataSourceModule):
                 scenario_dict[key] = arr[:max_agents]
             else:
                 scenario_dict[key] = arr
+        scenario_dict.update(self._extract_optional_traffic_lights(wire_features))
         scenario_dict[SCENARIO_ID] = np.array([scenario_id])
         return scenario_dict
 
