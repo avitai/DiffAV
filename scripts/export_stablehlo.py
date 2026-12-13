@@ -185,13 +185,14 @@ def _export_step_surface(model: TrajectoryDiffusionModel) -> jax.export.Exported
     )
     if cfg.use_map_cross_attention:
         token_dim = cfg.hidden_dim if cfg.scene_token_dim is None else cfg.scene_token_dim
-        num_tokens = cfg.num_agents_max + 1
+        (num_tokens,) = jax.export.symbolic_shape("num_tokens", constraints=("num_tokens >= 1",))
 
         def predict_noise_map_fn(
             noisy_traj: jax.Array,
             t: jax.Array,
             scene_context: jax.Array,
             scene_tokens: jax.Array,
+            scene_token_valid: jax.Array,
         ) -> jax.Array:
             frozen = nnx.merge(graphdef, model_state)
             eval_model = nnx.view(
@@ -200,13 +201,20 @@ def _export_step_surface(model: TrajectoryDiffusionModel) -> jax.export.Exported
                 use_running_average=True,
                 raise_if_not_found=False,
             )
-            return eval_model.predict_noise(noisy_traj, t, scene_context, scene_tokens=scene_tokens)
+            return eval_model.predict_noise(
+                noisy_traj,
+                t,
+                scene_context,
+                scene_tokens=scene_tokens,
+                scene_token_valid=scene_token_valid,
+            )
 
         tokens_spec = jax.ShapeDtypeStruct(shape=(num_tokens, token_dim), dtype=jnp.float32)
+        valid_spec = jax.ShapeDtypeStruct(shape=(num_tokens,), dtype=jnp.bool_)
         return jax.export.export(
             jax.jit(predict_noise_map_fn),
             platforms=["cuda", "cpu"],
-        )(noisy_spec, t_spec, ctx_spec, tokens_spec)
+        )(noisy_spec, t_spec, ctx_spec, tokens_spec, valid_spec)
 
     def predict_noise_fn(
         noisy_traj: jax.Array,
@@ -240,11 +248,12 @@ def _export_sample_surface(model: TrajectoryDiffusionModel) -> jax.export.Export
     seed_spec = jax.ShapeDtypeStruct(shape=(), dtype=jnp.uint32)
     if cfg.use_map_cross_attention:
         token_dim = cfg.hidden_dim if cfg.scene_token_dim is None else cfg.scene_token_dim
-        num_tokens = cfg.num_agents_max + 1
+        (num_tokens,) = jax.export.symbolic_shape("num_tokens", constraints=("num_tokens >= 1",))
 
         def sample_map_fn(
             scene_context: jax.Array,
             scene_tokens: jax.Array,
+            scene_token_valid: jax.Array,
             seed: jax.Array,
         ) -> jax.Array:
             frozen = nnx.merge(graphdef, model_state)
@@ -258,13 +267,15 @@ def _export_sample_surface(model: TrajectoryDiffusionModel) -> jax.export.Export
                 scene_context,
                 key=jax.random.key(seed),
                 scene_tokens=scene_tokens,
+                scene_token_valid=scene_token_valid,
             ).trajectories
 
         tokens_spec = jax.ShapeDtypeStruct(shape=(num_tokens, token_dim), dtype=jnp.float32)
+        valid_spec = jax.ShapeDtypeStruct(shape=(num_tokens,), dtype=jnp.bool_)
         return jax.export.export(
             jax.jit(sample_map_fn),
             platforms=["cuda", "cpu"],
-        )(ctx_spec, tokens_spec, seed_spec)
+        )(ctx_spec, tokens_spec, valid_spec, seed_spec)
 
     def sample_fn(scene_context: jax.Array, seed: jax.Array) -> jax.Array:
         frozen = nnx.merge(graphdef, model_state)

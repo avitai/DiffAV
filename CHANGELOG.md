@@ -112,7 +112,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `wxyz` unit quaternions, `AgentTrajectoryBatch`, `VectorMapBatch`,
   `ControlActionBatch`, `TrafficSignalBatch`, `ScenarioClock`), guarded third-order
   `cartesian_to_frenet` and `frenet_to_cartesian` conversions (`diffav.core.geometry`),
-  and `wod_dict_to_driving_scene_batch` (`diffav.adapters.wod`).
+  `wod_dict_to_driving_scene_batch`, and `traffic_signal_track_from_wod_dict`
+  (`diffav.adapters.wod`).
 - Add PyTree-registered `SceneMaskBundle` (`diffav.core.masks`) and vectorized parallel
   masked Signal Temporal Logic quantitative robustness operators (`diffav.core.stl`:
   `Predicate`, `Negation`, `And`, `Or`, `Implies`, `Always`, `Eventually`, `Until`,

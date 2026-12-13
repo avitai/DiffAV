@@ -126,8 +126,8 @@ entrypoints on a Modal A100/H100 — see `deploy/README.md` in the repository.
 
 ## Performance Profiling
 
-`TrainingMetrics` (returned by `TrajectoryTrainer.train_step()`) exposes a
-`flops_per_step` field measuring one forward + backward pass. Enable it with
+`TrainingMetrics` (returned by `TrajectoryTrainer.train_step()`) exposes
+`profile.flops_per_step` measuring one forward + backward pass. Enable it with
 `TrainerConfig(profile_flops=True)` — the count is measured once via
 calibrax's `FlopsCounter` and cached; with profiling off the field is `0.0`.
 
@@ -138,7 +138,7 @@ trainer = TrajectoryTrainer(model, TrainerConfig(profile_flops=True))
 metrics = trainer.train_step(trajectories, scene_context, key=jax.random.key(0))
 
 print(f"Loss:          {metrics.total_loss:.4f}")
-print(f"FLOPs / step:  {metrics.flops_per_step / 1e9:.1f} GFLOPs")
+print(f"FLOPs / step:  {metrics.profile.flops_per_step / 1e9:.1f} GFLOPs")
 print(f"Grad norm:     {metrics.grad_norm:.4f}")
 ```
 
@@ -148,8 +148,8 @@ To profile end-to-end throughput use JAX's built-in profiler:
 import jax
 
 with jax.profiler.trace("/tmp/jax-trace", create_perfetto_link=True):
-    for batch in dataloader:
-        metrics = trainer.train_step(batch, key=key)
+    for trajectories, scene_context in dataloader:
+        metrics = trainer.train_step(trajectories, scene_context, key=key)
 ```
 
 Open the resulting Perfetto trace at <https://ui.perfetto.dev> to inspect

@@ -26,7 +26,11 @@ from diffav.api.map_conditioned import MapConditionedTrajectoryModel
 from diffav.api.map_conditioned_steering import sample_scene_candidates
 from diffav.core.constants import ROADGRAPH_VALID
 from diffav.evaluation.map_conditioned_evaluator import ValidationScene
-from diffav.evaluation.wosac_metametric import compute_metametric_features, WosacMetametric
+from diffav.evaluation.wosac_metametric import (
+    compute_metametric_features,
+    sim_validity_from_log,
+    WosacMetametric,
+)
 
 
 def select_adversary_victim(scene: ValidationScene) -> tuple[int, int] | None:
@@ -77,15 +81,16 @@ def rollout_realism(
     rollouts: jax.Array, scene: ValidationScene, *, offroad_chunk_size: int
 ) -> float:
     """WOSAC normalized metametric of the rollouts against the logged scenario."""
-    valid = scene.valid.astype(bool)
+    log_valid = scene.valid.astype(bool)
+    sim_valid = sim_validity_from_log(log_valid)
     log_features = compute_metametric_features(
         scene.trajectories[jnp.newaxis],
-        valid,
+        log_valid,
         scene.road_edges,
         offroad_chunk_size=offroad_chunk_size,
     )
     sim_features = compute_metametric_features(
-        rollouts, valid, scene.road_edges, offroad_chunk_size=offroad_chunk_size
+        rollouts, sim_valid, scene.road_edges, offroad_chunk_size=offroad_chunk_size
     )
     return WosacMetametric().compute(log_features, sim_features).normalized_metametric
 

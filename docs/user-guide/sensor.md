@@ -86,6 +86,8 @@ All clip output to `[0, 1]` by default via the `clip_range` config field.
 ### Individual usage
 
 ```python
+import jax
+from datarax.core.element_batch import Element
 from flax import nnx
 from diffav.sensor import FogAugmentation, FogConfig
 
@@ -93,13 +95,15 @@ fog = FogAugmentation(
     FogConfig(field_key="image", intensity=0.5),
     rngs=nnx.Rngs(0),
 )
-out_data, _, _ = fog.apply({"image": image}, {}, {})
-foggy_image = out_data["image"]  # (H, W, 3)
+out = fog.apply(Element(data={"image": image}), key=jax.random.key(0))
+foggy_image = out.data["image"]  # (H, W, 3)
 ```
 
 ### Composing into a pipeline
 
 ```python
+import jax
+from datarax.core.element_batch import Element
 from datarax.operators.composite_operator import (
     CompositeOperatorConfig, CompositeOperatorModule, CompositionStrategy,
 )
@@ -120,7 +124,8 @@ pipeline = CompositeOperatorModule(
         operators=[rain, fog, glare],
     ),
 )
-out_data, _, _ = pipeline.apply({"image": image}, {}, {})
+out = pipeline.apply(Element(data={"image": image}), key=jax.random.key(0))
+augmented_image = out.data["image"]
 ```
 
 ## LiDAR Ray Caster

@@ -18,6 +18,7 @@ from flax import nnx
 from diffav.api.adversarial_metrics import (
     map_sensitivity,
     map_zeroed_scene,
+    rollout_realism,
     select_adversary_victim,
 )
 from diffav.api.map_conditioned import build_map_conditioned_model, MapConditionedBuildSpec
@@ -135,3 +136,31 @@ class TestMapSensitivity:
         )
         assert np.isfinite(sensitivity)
         assert sensitivity >= 0.0
+
+
+class TestRolloutRealism:
+    def test_post_dropout_simulated_collision_lowers_realism(self) -> None:
+        """``rollout_realism`` uses simulated validity so post-dropout collisions are scored."""
+        steps = 6
+        log_valid = jnp.array(
+            [
+                [1.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+                [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            ],
+            dtype=jnp.float32,
+        )
+        # Keep three vehicles separated across the horizon in the logged scene.
+        log_traj = jnp.zeros((3, steps, 4), dtype=jnp.float32)
+        log_traj = log_traj.at[0, :, 0].set(jnp.linspace(-10.0, -5.0, steps))
+        log_traj = log_traj.at[1, :, 0].set(jnp.linspace(5.0, 10.0, steps))
+        log_traj = log_traj.at[2, :, 1].set(10.0)
+        scene = dataclasses.replace(_scene(), trajectories=log_traj, valid=log_valid)
+
+        clean_rollouts = jnp.broadcast_to(log_traj[jnp.newaxis], (4, 3, steps, 4))
+        # Agent 0 collides with Agent 1 at step 4 (after Agent 0's logged track dropped out).
+        colliding_rollouts = clean_rollouts.at[:, 0, 4, 0].set(log_traj[1, 4, 0])
+
+        clean_score = rollout_realism(clean_rollouts, scene, offroad_chunk_size=4)
+        colliding_score = rollout_realism(colliding_rollouts, scene, offroad_chunk_size=4)
+        assert colliding_score < clean_score

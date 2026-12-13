@@ -183,8 +183,10 @@ the enriched dict forward.
 The pipeline is invoked via:
 
 ```python
-result, state, metadata = tokenizer.apply(wod_dict, {}, {})
-scene_embedding = result["scene_embedding"]  # [total_tokens, embed_dim]
+from datarax.core.element_batch import Element
+
+out = tokenizer.apply(Element(data=wod_dict))
+scene_embedding = out.data["scene_embedding"]  # [total_tokens, embed_dim]
 ```
 
 Because every operator uses JAX operations, the entire pipeline is
