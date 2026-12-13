@@ -1,6 +1,6 @@
 # WOD Data Loading
 
-> Ran in 2.3 s on 1 cpu (python 3.12.14, jax 0.11.1, substrax 0.1.45, diffav 0.1.2), from [`examples/core/wod_loading.py`](https://github.com/avitai/DiffAV/blob/main/examples/core/wod_loading.py) ([notebook](https://github.com/avitai/DiffAV/blob/main/examples/core/wod_loading.ipynb)). Run it from the repository root:
+> Ran in 4.2 s on 1 cpu (python 3.12.14, jax 0.11.1, substrax 0.1.45, diffav 0.1.2), from [`examples/core/wod_loading.py`](https://github.com/avitai/DiffAV/blob/main/examples/core/wod_loading.py) ([notebook](https://github.com/avitai/DiffAV/blob/main/examples/core/wod_loading.ipynb)). Run it from the repository root:
 
 ```bash
 source ./activate.sh
@@ -160,11 +160,11 @@ if __name__ == "__main__":
 ```
 
     Config: split=val, mode=streaming, total_steps=91
-      Scenario 0: id=b1a62b81ab2e557c, split=val, features=24
-      Scenario 1: id=21ddeec557eacfa3, split=val, features=24
-      Scenario 2: id=7a8e5e15784c350, split=val, features=24
-      Scenario 3: id=befb50d537f4b734, split=val, features=24
-      Scenario 4: id=25eba7d16eb582d1, split=val, features=24
+      Scenario 0: id=b1a62b81ab2e557c, split=val, features=29
+      Scenario 1: id=21ddeec557eacfa3, split=val, features=29
+      Scenario 2: id=7a8e5e15784c350, split=val, features=29
+      Scenario 3: id=befb50d537f4b734, split=val, features=29
+      Scenario 4: id=25eba7d16eb582d1, split=val, features=29
     Lookup by ID (b1a62b81ab2e557c): found
     Ego position: (2720.50, -1325.12)
     Ego heading:  2.679 rad
@@ -187,4 +187,4 @@ if __name__ == "__main__":
 - [WOD Motion Metrics](../evaluation/wod_metrics.md): evaluate predictions against WOD ground truth
 - [Tokenization User Guide](../../user-guide/tokenization.md): WOD schema and operator pipeline
 
-<!-- substrax-notebooks: {"page": {"body": "e63eadffbd57339384baba447c967bf43d95358db2939f2e2852b08ce763f105", "figures": {}, "record": "827c827436b9198191212fa92edf76447397f3d81bcf68d3a2f92e6caaf8d081"}, "provenance": {"device": "1 cpu", "outputs": [[], [], [], ["text"]], "seconds": 2.3, "sha256": "8289587dd23779bce728ecc4dc306b24b267f0628e9ca6553e3aae2d6aa72718", "source": "examples/core/wod_loading.py", "versions": {"diffav": "0.1.2", "jax": "0.11.1", "python": "3.12.14", "substrax": "0.1.45"}}} -->
+<!-- substrax-notebooks: {"page": {"body": "3a61b257b6c18bb98d5e87cb06f4156cc52fcd69939e66f5eada54d3c59f5455", "figures": {}, "record": "97edd9f617a7d5b909f1483f84f66d85190082f4b4cc29d830fb60353647cb12"}, "provenance": {"device": "1 cpu", "outputs": [[], [], [], ["text"]], "seconds": 4.2, "sha256": "8289587dd23779bce728ecc4dc306b24b267f0628e9ca6553e3aae2d6aa72718", "source": "examples/core/wod_loading.py", "versions": {"diffav": "0.1.2", "jax": "0.11.1", "python": "3.12.14", "substrax": "0.1.45"}}} -->
