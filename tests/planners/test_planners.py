@@ -1,0 +1,424 @@
+"""Tests for pure-JAX closed-loop ego planners and differentiable CBF-QP / MRM safety shield."""
+
+from __future__ import annotations
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from substrax.testing.accuracy import assert_forward_error
+
+from diffav.core.geometry import RoadEdges
+from diffav.physics.kinematics import BicycleModelConfig
+from diffav.planners import (
+    calibrate_mrm_guard,
+    cbf_qp_safety_filter,
+    CBFShieldConfig,
+    ClosedLoopPlanner,
+    DifferentiableMPCShieldPlanner,
+    IDMConfig,
+    IDMRoutePlanner,
+    MPCShieldPlannerConfig,
+    PDMClosedConfig,
+    PDMClosedPlanner,
+    PiecewiseJerkSpeedConfig,
+    PlannerAction,
+    PlannerObservation,
+    rollout_bicycle_controls,
+    SelectiveMRMGuard,
+    solve_piecewise_jerk_speed_qp,
+)
+
+
+def _straight_route(length_m: float = 120.0, num_points: int = 41) -> tuple[jax.Array, jax.Array]:
+    xs = jnp.linspace(0.0, length_m, num_points, dtype=jnp.float32)
+    ys = jnp.zeros_like(xs)
+    return jnp.stack([xs, ys], axis=-1), jnp.ones((num_points,), dtype=bool)
+
+
+def _obs(
+    *,
+    ego_speed: float = 10.0,
+    agents: list[list[float]] | None = None,
+    agent_valid: list[bool] | None = None,
+    road_edges: RoadEdges | None = None,
+    ego_uncertainty: float | None = None,
+) -> PlannerObservation:
+    route, route_valid = _straight_route()
+    ego_state = jnp.array([0.0, 0.0, 0.0, ego_speed], dtype=jnp.float32)
+    if agents is None:
+        agent_arr = jnp.zeros((2, 4), dtype=jnp.float32)
+        valid_arr = jnp.zeros((2,), dtype=bool)
+    else:
+        agent_arr = jnp.asarray(agents, dtype=jnp.float32)
+        valid_arr = (
+            jnp.ones((len(agents),), dtype=bool)
+            if agent_valid is None
+            else jnp.asarray(agent_valid, dtype=bool)
+        )
+    unc_arr = None if ego_uncertainty is None else jnp.asarray(ego_uncertainty, dtype=jnp.float32)
+    return PlannerObservation(
+        ego_state=ego_state,
+        route_waypoints=route,
+        route_valid=route_valid,
+        agent_states=agent_arr,
+        agent_valid=valid_arr,
+        road_edges=road_edges,
+        ego_uncertainty=unc_arr,
+    )
+
+
+class TestBicycleRolloutAndProtocol:
+    """Shared kinematic bicycle integrator and PyTree contracts."""
+
+    def test_constant_acceleration_matches_analytical_kinematics(self) -> None:
+        """Zero-steering constant acceleration integrates exactly over H steps."""
+        cfg = BicycleModelConfig(dt=0.1, max_velocity=40.0, max_acceleration=8.0)
+        init = jnp.array([0.0, 0.0, 0.0, 5.0], dtype=jnp.float32)
+        steps = 10
+        acc = jnp.full((steps,), 2.0, dtype=jnp.float32)
+        steer = jnp.zeros((steps,), dtype=jnp.float32)
+        traj = rollout_bicycle_controls(init, acc, steer, config=cfg)
+
+        # Exact discrete Euler-midpoint/trapezoidal positions in float64.
+        dt = 0.1
+        v = 5.0
+        x = 0.0
+        expected_x = []
+        expected_v = []
+        for _ in range(steps):
+            x = x + v * dt + 0.5 * 2.0 * dt * dt
+            v = v + 2.0 * dt
+            expected_x.append(x)
+            expected_v.append(v)
+
+        assert traj.shape == (steps, 4)
+        assert_forward_error(
+            traj[:, 0],
+            np.asarray(expected_x, dtype=np.float64),
+            condition=float(steps),
+            what="constant-acceleration longitudinal position",
+        )
+        assert_forward_error(
+            traj[:, 3],
+            np.asarray(expected_v, dtype=np.float64),
+            condition=float(steps),
+            what="constant-acceleration speed",
+        )
+
+    def test_actuator_lag_damps_step_input(self) -> None:
+        """Positive actuator_tau smooths sudden acceleration step commands."""
+        cfg = BicycleModelConfig(dt=0.1)
+        init = jnp.array([0.0, 0.0, 0.0, 5.0], dtype=jnp.float32)
+        acc = jnp.full((8,), 4.0, dtype=jnp.float32)
+        steer = jnp.zeros((8,), dtype=jnp.float32)
+        instant = rollout_bicycle_controls(init, acc, steer, config=cfg, actuator_tau=0.0)
+        lagged = rollout_bicycle_controls(init, acc, steer, config=cfg, actuator_tau=0.3)
+        assert float(lagged[0, 3]) < float(instant[0, 3])
+        assert float(lagged[-1, 3]) > float(init[3])
+
+    def test_observation_and_action_are_pytrees(self) -> None:
+        obs = _obs()
+        assert len(jax.tree_util.tree_leaves(obs)) >= 5
+        planner = IDMRoutePlanner()
+        assert isinstance(planner, ClosedLoopPlanner)
+        action = planner.plan(obs)
+        assert isinstance(action, PlannerAction)
+        assert len(jax.tree_util.tree_leaves(action)) == 4
+
+
+class TestIDMRoutePlanner:
+    """Pure-JAX Intelligent Driver Model + Pure-Pursuit route follower."""
+
+    def test_accelerates_on_free_road_and_brakes_for_slow_lead(self) -> None:
+        planner = IDMRoutePlanner(IDMConfig(target_speed=15.0, horizon_steps=15))
+        free_action = planner.plan(_obs(ego_speed=5.0))
+        assert float(free_action.acceleration) > 1.0
+        assert float(free_action.planned_trajectory[-1, 3]) > 5.0
+
+        # Close slow lead directly ahead at x=8m, v=2m/s -> must brake hard.
+        blocked_action = planner.plan(
+            _obs(ego_speed=12.0, agents=[[8.0, 0.0, 0.0, 2.0]], agent_valid=[True])
+        )
+        assert float(blocked_action.acceleration) < -1.0
+
+    def test_ignores_invalid_and_adjacent_lane_agents(self) -> None:
+        planner = IDMRoutePlanner(IDMConfig(target_speed=15.0, lateral_corridor_m=2.0))
+        free = planner.plan(_obs(ego_speed=8.0))
+        invalid_lead = planner.plan(
+            _obs(ego_speed=8.0, agents=[[6.0, 0.0, 0.0, 0.0]], agent_valid=[False])
+        )
+        adjacent_lane = planner.plan(
+            _obs(ego_speed=8.0, agents=[[6.0, 4.5, 0.0, 0.0]], agent_valid=[True])
+        )
+        assert float(invalid_lead.acceleration) == pytest.approx(float(free.acceleration), abs=1e-6)
+        assert float(adjacent_lane.acceleration) == pytest.approx(
+            float(free.acceleration), abs=1e-6
+        )
+
+    def test_jit_vmap_and_grad_compatible(self) -> None:
+        planner = IDMRoutePlanner(IDMConfig(horizon_steps=10))
+        obs = _obs(ego_speed=10.0, agents=[[15.0, 0.0, 0.0, 6.0]], agent_valid=[True])
+
+        jitted_action = jax.jit(planner.plan)(obs)
+        assert bool(jnp.all(jnp.isfinite(jitted_action.planned_trajectory)))
+
+        # Batch via vmap over ego states.
+        ego_batch = jnp.stack([obs.ego_state, obs.ego_state.at[3].set(6.0)], axis=0)
+        batched = jax.vmap(
+            lambda ego: (
+                planner.plan(
+                    PlannerObservation(
+                        ego_state=ego,
+                        route_waypoints=obs.route_waypoints,
+                        route_valid=obs.route_valid,
+                        agent_states=obs.agent_states,
+                        agent_valid=obs.agent_valid,
+                    )
+                ).acceleration
+            )
+        )(ego_batch)
+        assert batched.shape == (2,)
+        assert bool(jnp.all(jnp.isfinite(batched)))
+
+        # Differentiable w.r.t. ego_state.
+        grad_ego = jax.grad(
+            lambda ego: (
+                planner.plan(
+                    PlannerObservation(
+                        ego_state=ego,
+                        route_waypoints=obs.route_waypoints,
+                        route_valid=obs.route_valid,
+                        agent_states=obs.agent_states,
+                        agent_valid=obs.agent_valid,
+                    )
+                ).acceleration
+            )
+        )(obs.ego_state)
+        assert bool(jnp.all(jnp.isfinite(grad_ego)))
+
+
+class TestPDMClosedPlanner:
+    """Pure-JAX PDM-Closed candidate-set scoring planner."""
+
+    def test_advances_on_clear_road_and_avoids_blocked_centerline(self) -> None:
+        planner = PDMClosedPlanner(
+            PDMClosedConfig(
+                target_speeds=(0.0, 6.0, 12.0),
+                lateral_offsets=(-2.5, 0.0, 2.5),
+                horizon_steps=15,
+                collision_radius_m=2.0,
+            )
+        )
+        clear = planner.plan(_obs(ego_speed=8.0))
+        assert float(clear.planned_trajectory[-1, 0]) > 10.0
+        assert abs(float(clear.planned_trajectory[-1, 1])) < 0.5
+
+        # Stationary obstacle squarely on centerline ahead -> should steer laterally or stop safely.
+        blocked_obs = _obs(
+            ego_speed=8.0,
+            agents=[[12.0, 0.0, 0.0, 0.0]],
+            agent_valid=[True],
+        )
+        avoid = planner.plan(blocked_obs)
+        obs_xy = jnp.array([12.0, 0.0], dtype=jnp.float32)
+        min_dist = float(
+            jnp.min(jnp.linalg.norm(avoid.planned_trajectory[:, :2] - obs_xy, axis=-1))
+        )
+        assert min_dist >= 1.8
+
+    def test_respects_road_edges_and_compiles_under_jit(self) -> None:
+        # Narrow road corridor y in [-1.5, 1.5] around x in [-10, 150].
+        corridor = np.array(
+            [
+                [-10.0, -1.5, 0.0],
+                [150.0, -1.5, 0.0],
+                [150.0, 1.5, 0.0],
+                [-10.0, 1.5, 0.0],
+                [-10.0, -1.5, 0.0],
+            ],
+            dtype=np.float32,
+        )
+        edges = RoadEdges.from_polylines([corridor])
+        planner = PDMClosedPlanner(
+            PDMClosedConfig(
+                target_speeds=(0.0, 8.0),
+                lateral_offsets=(-3.0, 0.0, 3.0),
+                horizon_steps=12,
+            )
+        )
+        action = jax.jit(planner.plan)(_obs(ego_speed=6.0, road_edges=edges))
+        assert abs(float(action.planned_trajectory[-1, 1])) < 1.5
+        assert bool(jnp.all(jnp.isfinite(action.planned_trajectory)))
+
+
+class TestCBFQPAndPiecewiseJerkAndMRM:
+    """opifex.solvers.qp CBF-QP safety shield, piecewise-jerk QP, and RCPS MRM guard."""
+
+    def test_cbf_qp_passes_safe_control_and_shields_imminent_collision(self) -> None:
+        cfg = CBFShieldConfig(safe_distance_m=5.0, k0=1.0, k1=2.0)
+        ego_safe = jnp.array([0.0, 0.0, 0.0, 8.0], dtype=jnp.float32)
+        far_agents = jnp.array([[60.0, 0.0, 0.0, 8.0]], dtype=jnp.float32)
+        valid = jnp.array([True])
+
+        safe_a, safe_d, ok = cbf_qp_safety_filter(
+            jnp.asarray(1.5, dtype=jnp.float32),
+            jnp.asarray(0.05, dtype=jnp.float32),
+            ego_safe,
+            far_agents,
+            valid,
+            config=cfg,
+        )
+        assert bool(ok)
+        assert float(safe_a) == pytest.approx(1.5, abs=1e-2)
+        assert float(safe_d) == pytest.approx(0.05, abs=1e-2)
+
+        # Imminent collision: obstacle 6m ahead moving at 0 m/s, ego at 10 m/s requesting a=+3.
+        close_agents = jnp.array([[6.0, 0.0, 0.0, 0.0]], dtype=jnp.float32)
+        shield_a, shield_d, ok_shield = cbf_qp_safety_filter(
+            jnp.asarray(3.0, dtype=jnp.float32),
+            jnp.asarray(0.0, dtype=jnp.float32),
+            jnp.array([0.0, 0.0, 0.0, 10.0], dtype=jnp.float32),
+            close_agents,
+            valid,
+            config=cfg,
+        )
+        assert bool(ok_shield)
+        assert float(shield_a) < 0.0
+        assert abs(float(shield_a)) <= cfg.bicycle.max_acceleration + 1e-3
+        assert abs(float(shield_d)) <= cfg.bicycle.max_steering_angle + 1e-3
+
+    def test_cbf_qp_supports_jit_vmap_grad_and_jvp(self) -> None:
+        cfg = CBFShieldConfig(safe_distance_m=5.0)
+        ego = jnp.array([0.0, 0.0, 0.0, 10.0], dtype=jnp.float32)
+        agents = jnp.array([[7.0, 0.0, 0.0, 2.0]], dtype=jnp.float32)
+        valid = jnp.array([True])
+
+        def _shield_accel(a_nom: jax.Array) -> jax.Array:
+            a_out, _, _ = cbf_qp_safety_filter(
+                a_nom,
+                jnp.asarray(0.0, dtype=jnp.float32),
+                ego,
+                agents,
+                valid,
+                config=cfg,
+            )
+            return a_out
+
+        a0 = jnp.asarray(2.0, dtype=jnp.float32)
+        jitted = jax.jit(_shield_accel)(a0)
+        grad_a = jax.grad(_shield_accel)(a0)
+        primal, tangent = jax.jvp(_shield_accel, (a0,), (jnp.asarray(1.0, dtype=jnp.float32),))
+        batched = jax.vmap(_shield_accel)(jnp.array([-1.0, 2.0], dtype=jnp.float32))
+
+        assert bool(jnp.isfinite(jitted))
+        assert bool(jnp.isfinite(grad_a))
+        assert bool(jnp.isfinite(primal))
+        assert bool(jnp.isfinite(tangent))
+        assert batched.shape == (2,)
+        assert bool(jnp.all(jnp.isfinite(batched)))
+
+    def test_piecewise_jerk_speed_qp_satisfies_dynamics_and_corridor_bounds(self) -> None:
+        cfg = PiecewiseJerkSpeedConfig(horizon_steps=10, dt=0.2, max_speed=15.0, max_accel=4.0)
+        lead_s = jnp.linspace(12.0, 20.0, cfg.horizon_steps, dtype=jnp.float32)
+        sol = solve_piecewise_jerk_speed_qp(
+            initial_speed=jnp.asarray(8.0, dtype=jnp.float32),
+            target_speed=jnp.asarray(12.0, dtype=jnp.float32),
+            lead_positions=lead_s,
+            config=cfg,
+        )
+        assert bool(sol.converged)
+        assert sol.positions.shape == (cfg.horizon_steps,)
+        assert sol.speeds.shape == (cfg.horizon_steps,)
+        assert sol.accelerations.shape == (cfg.horizon_steps,)
+        # Kinematic consistency: v_{k+1} = v_k + dt * a_k
+        v_next = sol.speeds[:-1] + cfg.dt * sol.accelerations[:-1]
+        assert jnp.allclose(sol.speeds[1:], v_next, atol=1e-2)
+        # Longitudinal clearance: s_k <= lead_s_k - safe_distance
+        assert bool(jnp.all(sol.positions <= lead_s - cfg.safe_distance_m + 5e-2))
+
+        # Differentiable w.r.t. target_speed.
+        grad_v = jax.grad(
+            lambda v_ref: jnp.sum(
+                solve_piecewise_jerk_speed_qp(
+                    initial_speed=jnp.asarray(8.0, dtype=jnp.float32),
+                    target_speed=v_ref,
+                    lead_positions=lead_s,
+                    config=cfg,
+                ).speeds
+            )
+        )(jnp.asarray(10.0, dtype=jnp.float32))
+        assert bool(jnp.isfinite(grad_v))
+
+    def test_selective_mrm_guard_preflight_and_abstention(self) -> None:
+        # Underfilled calibration set must raise ValueError (no silent +inf).
+        with pytest.raises(ValueError, match="minimum_calibration_size"):
+            calibrate_mrm_guard(
+                calibration_confidences=jnp.linspace(0.1, 0.9, 5, dtype=jnp.float32),
+                calibration_losses=jnp.zeros((5,), dtype=jnp.float32),
+                alpha=0.1,
+                delta=0.1,
+            )
+
+        # Valid calibration set: low confidence -> high loss, high confidence -> 0 loss.
+        confs = jnp.linspace(0.0, 1.0, 60, dtype=jnp.float32)
+        losses = (confs < 0.5).astype(jnp.float32)
+        guard = calibrate_mrm_guard(
+            calibration_confidences=confs,
+            calibration_losses=losses,
+            alpha=0.15,
+            delta=0.15,
+        )
+        assert isinstance(guard, SelectiveMRMGuard)
+        assert bool(jnp.isfinite(guard.confidence_threshold))
+
+        planner = DifferentiableMPCShieldPlanner(
+            MPCShieldPlannerConfig(mrm_guard=guard, horizon_steps=10)
+        )
+        assert isinstance(planner, ClosedLoopPlanner)
+
+        # High confidence (low uncertainty = 0.0 -> conf = 1.0) -> no MRM fallback.
+        normal_action = jax.jit(planner.plan)(_obs(ego_speed=8.0, ego_uncertainty=0.0))
+        assert not bool(normal_action.is_fallback_mrm)
+
+        # Very high uncertainty (= 10.0 -> conf = 1/(1+10) < threshold) -> MRM braking activates.
+        mrm_action = jax.jit(planner.plan)(_obs(ego_speed=8.0, ego_uncertainty=10.0))
+        assert bool(mrm_action.is_fallback_mrm)
+        assert float(mrm_action.acceleration) <= 0.0
+
+    def test_planner_config_and_guard_validation_and_unguarded_mode(self) -> None:
+        """Invalid config parameters raise ValueError; unguarded MPC shield runs cleanly."""
+        with pytest.raises(ValueError, match="actuator_tau"):
+            rollout_bicycle_controls(
+                jnp.zeros((4,), dtype=jnp.float32),
+                jnp.zeros((2,), dtype=jnp.float32),
+                jnp.zeros((2,), dtype=jnp.float32),
+                config=BicycleModelConfig(),
+                actuator_tau=-0.1,
+            )
+        with pytest.raises(ValueError, match="horizon_steps"):
+            IDMConfig(horizon_steps=0)
+        with pytest.raises(ValueError, match="target_speeds"):
+            PDMClosedConfig(target_speeds=())
+        with pytest.raises(ValueError, match="lateral_offsets"):
+            PDMClosedConfig(lateral_offsets=())
+        with pytest.raises(ValueError, match="horizon_steps"):
+            PDMClosedConfig(horizon_steps=0)
+        with pytest.raises(ValueError, match="actuator_tau"):
+            PDMClosedConfig(actuator_tau=-0.1)
+        with pytest.raises(ValueError, match="qp_max_iterations"):
+            CBFShieldConfig(qp_max_iterations=0)
+        with pytest.raises(ValueError, match="horizon_steps"):
+            PiecewiseJerkSpeedConfig(horizon_steps=1)
+        with pytest.raises(ValueError, match="horizon_steps"):
+            MPCShieldPlannerConfig(horizon_steps=0)
+        with pytest.raises(ValueError, match="matching shape"):
+            calibrate_mrm_guard(
+                calibration_confidences=jnp.ones((20,), dtype=jnp.float32),
+                calibration_losses=jnp.zeros((19,), dtype=jnp.float32),
+            )
+
+        unguarded = DifferentiableMPCShieldPlanner(MPCShieldPlannerConfig(horizon_steps=6))
+        action = unguarded.plan(_obs(ego_speed=6.0))
+        assert not bool(action.is_fallback_mrm)
+        assert action.planned_trajectory.shape == (6, 4)

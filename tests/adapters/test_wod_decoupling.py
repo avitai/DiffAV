@@ -181,6 +181,7 @@ modules = [
     "diffav.data.wod_source",
     "diffav.physics",
     "diffav.models",
+    "diffav.planners",
     "diffav.occupancy",
     "diffav.sensor",
     "diffav.alignment",
@@ -325,7 +326,7 @@ else:
         layer_contracts = [c for c in contracts if c["type"] == "layers"]
         forbidden_contracts = [c for c in contracts if c["type"] == "forbidden"]
         assert len(layer_contracts) == 1
-        assert len(forbidden_contracts) == 3
+        assert len(forbidden_contracts) == 4
 
         listed_subpackages = {
             token.strip() for layer in layer_contracts[0]["layers"] for token in layer.split("|")
@@ -343,6 +344,10 @@ else:
         }
         expected_edges = {
             ("diffav.models", "diffav.data"),
+            ("diffav.planners", "diffav.data"),
+            ("diffav.planners", "diffav.models"),
+            ("diffav.planners", "diffav.occupancy"),
+            ("diffav.planners", "diffav.sensor"),
             ("diffav.alignment", "diffav.data"),
             ("diffav.evaluation", "diffav.data"),
             ("diffav.evaluation", "diffav.models"),
