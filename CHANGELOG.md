@@ -140,6 +140,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Delegate `TrajectoryDiffusionModel` velocity-prediction targets, clean-state
+  reconstruction, and Min-SNR-gamma timestep weighting to `artifex` `NoiseSchedule`
+  (`predict_v`, `predict_start_from_v`, `snr`) to eliminate float32 `1 - alpha_bar`
+  cancellation at low timesteps, guard lane-centerline distance square roots with
+  `substrax.math.safe_sqrt` and remove duplicate `_divide_no_nan` in
+  `diffav.core.geometry`, batch candidate-pool host transfers in
+  `diffav.alignment.steering_spine`, wrap `build_dpo_arm` and
+  `ScenarioMiner._train_steering_expert` optimizers with `optax.apply_if_finite` via
+  `create_finite_guarded_optimizer`, and slice eager `WODSource.get_batch_at` batches
+  on host NumPy arrays before device transfer while preserving `jax.jit` traceability.
 - Declare `flatbuffers>=25.12` in core runtime dependencies so `jax.export.Exported`
   serialization works without `diffav[wod]`, guard `nan_safe_gradients` and
   `build_optimizer` (`optax.apply_if_finite`) against both `NaN` and `±Inf` values,

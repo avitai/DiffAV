@@ -439,3 +439,21 @@ class TestMapConditionedDpoStep:
         assert full_margin != 0.0  # the distinct reference makes the weighting matter
         assert full_loss == pytest.approx(accum_loss, rel=1e-4)
         assert full_margin == pytest.approx(accum_margin, rel=1e-4, abs=1e-5)
+
+    def test_build_dpo_arm_optimizer_skips_nonfinite_gradients(self) -> None:
+        """build_dpo_arm wraps its optimizer in apply_if_finite so NaN grads leave params intact."""
+        policy, _, optimizer = build_dpo_arm(_model(), learning_rate=1e-2)
+        params_before = jax.tree_util.tree_map(jnp.array, nnx.state(policy, nnx.Param))
+        nan_grads = jax.tree_util.tree_map(
+            lambda leaf: jnp.full_like(leaf, jnp.nan),
+            nnx.state(policy, nnx.Param),
+        )
+        optimizer.update(policy, nan_grads)
+        params_after = nnx.state(policy, nnx.Param)
+        for before, after in zip(
+            jax.tree_util.tree_leaves(params_before),
+            jax.tree_util.tree_leaves(params_after),
+            strict=True,
+        ):
+            assert bool(jnp.all(jnp.isfinite(after)))
+            assert jnp.array_equal(before, after)

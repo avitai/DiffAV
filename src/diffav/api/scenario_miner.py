@@ -13,7 +13,7 @@ import jax.numpy as jnp
 import optax
 from flax import nnx
 from substrax.math import safe_atan2, safe_hypot
-from substrax.optim import create_optimizer, OptimizerConfig
+from substrax.optim import OptimizerConfig
 
 from diffav.alignment.dpo_trainer import DPOAlignmentConfig, DPOAlignmentTrainer
 from diffav.alignment.rewards import compute_scenario_reward
@@ -32,7 +32,7 @@ from diffav.core.constants import (
     WOD_HISTORY_STEPS,
     WOD_STEP_DURATION_SECONDS,
 )
-from diffav.core.training_utils import nan_safe_gradients
+from diffav.core.training_utils import create_finite_guarded_optimizer, nan_safe_gradients
 from diffav.core.types import (
     AgentState,
     AgentType,
@@ -472,7 +472,7 @@ class ScenarioMiner:
             The fine-tuned clone; the miner's own model stays untouched.
         """
         expert = nnx.clone(self.model, arrays=True)
-        optimizer = create_optimizer(
+        optimizer = create_finite_guarded_optimizer(
             expert,
             OptimizerConfig(optimizer_type="adam", learning_rate=1e-4, gradient_clip_norm=1.0),
         )

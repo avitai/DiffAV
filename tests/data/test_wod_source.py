@@ -360,6 +360,31 @@ class TestWODSourceIndexedAccess:
         for key in eager:
             np.testing.assert_array_equal(np.asarray(traced[key]), np.asarray(eager[key]))
 
+    def test_get_batch_at_eager_slices_on_host_before_device_transfer(
+        self,
+        source: WODSource,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Eager get_batch_at slices NumPy rows on host before transferring to JAX."""
+        import jax
+
+        import diffav.data.wod_source as wod_module
+
+        transferred_leading_dims: list[int] = []
+        real_asarray = wod_module.jnp.asarray
+
+        def recording_asarray(value: Any, *args: Any, **kwargs: Any) -> jax.Array:
+            arr = np.asarray(value)
+            if arr.ndim >= 2:
+                transferred_leading_dims.append(int(arr.shape[0]))
+            return real_asarray(value, *args, **kwargs)
+
+        monkeypatch.setattr(wod_module.jnp, "asarray", recording_asarray)
+        batch = source.get_batch_at(1, 2)
+        assert batch
+        assert transferred_leading_dims
+        assert max(transferred_leading_dims) <= 2
+
     def test_get_batch_at_streaming_raises(self, streaming_source: WODSource) -> None:
         """Streaming mode has no random access."""
         with pytest.raises(NotImplementedError, match="streaming"):
