@@ -791,6 +791,53 @@ class TestGuidance:
         assert bool(jnp.all(jnp.isfinite(smooth_grad)))
         assert not bool(jnp.allclose(smooth_grad, plain_grad))
 
+        # Forward-mode AD (jax.jvp) must also succeed on both finite and non-finite guidance.
+        tangent_in = jnp.ones_like(x0)
+        _, plain_jvp = jax.jvp(
+            lambda x_in: model.p_sample_step(x_in, 1, ctx, key=key),
+            (x0,),
+            (tangent_in,),
+        )
+        _, bad_jvp = jax.jvp(
+            lambda x_in: model.p_sample_step(x_in, 1, ctx, key=key, guidance=bad_guidance),
+            (x0,),
+            (tangent_in,),
+        )
+        assert bool(jnp.all(jnp.isfinite(bad_jvp)))
+        assert_forward_error(
+            bad_jvp,
+            plain_jvp,
+            condition=2.0,
+            what="nonfinite guidance fallback JVP matches unguided p_sample_step JVP",
+        )
+
+        _, smooth_jvp = jax.jvp(
+            lambda x_in: model.p_sample_step(x_in, 1, ctx, key=key, guidance=smooth_guidance),
+            (x0,),
+            (tangent_in,),
+        )
+        assert bool(jnp.all(jnp.isfinite(smooth_jvp)))
+        assert not bool(jnp.allclose(smooth_jvp, plain_jvp))
+
+        # Mixed finite/non-finite batch under vmap(jvp) and vmap(grad) keeps all lanes finite.
+        x_batch = jnp.stack([jnp.full_like(x0, 2.0), x0], axis=0)
+        vmap_jvp = jax.vmap(
+            lambda xi: jax.jvp(
+                lambda x_in: model.p_sample_step(x_in, 1, ctx, key=key, guidance=bad_guidance),
+                (xi,),
+                (tangent_in,),
+            )[1]
+        )(x_batch)
+        vmap_grad = jax.vmap(
+            lambda xi: jax.grad(
+                lambda x_in: jnp.sum(
+                    model.p_sample_step(x_in, 1, ctx, key=key, guidance=bad_guidance)
+                )
+            )(xi)
+        )(x_batch)
+        assert bool(jnp.all(jnp.isfinite(vmap_jvp)))
+        assert bool(jnp.all(jnp.isfinite(vmap_grad)))
+
     def test_guided_sampling_jit_compatible(self) -> None:
         """Guidance compiles under jit and keeps its directional effect.
 
