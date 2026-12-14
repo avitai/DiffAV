@@ -171,6 +171,68 @@ class TestEvaluateCandidatePromotion:
                 continuous_metrics={},
                 key=jax.random.key(0),
             )
+        with pytest.raises(ValueError, match="finite"):
+            evaluate_candidate_promotion(
+                binary_metrics={},
+                continuous_metrics={
+                    "m": (
+                        ContinuousMetricSpec(name="m", margin=0.05, num_resamples=100),
+                        np.array([np.nan, 1.0, 2.0], dtype=np.float32),
+                        np.zeros(3, dtype=np.float32),
+                    )
+                },
+                key=jax.random.key(0),
+            )
+        with pytest.raises(ValueError, match="match spec.name"):
+            evaluate_candidate_promotion(
+                binary_metrics={
+                    "wrong_key": (
+                        BinaryGuardrailSpec(name="safe", margin=0.05),
+                        np.ones(4, dtype=bool),
+                        np.ones(4, dtype=bool),
+                    )
+                },
+                continuous_metrics={},
+                key=jax.random.key(0),
+            )
+        with pytest.raises(ValueError, match="block_length"):
+            evaluate_candidate_promotion(
+                binary_metrics={},
+                continuous_metrics={
+                    "m": (
+                        ContinuousMetricSpec(
+                            name="m", margin=0.05, num_resamples=100, block_length=5
+                        ),
+                        np.ones(4, dtype=np.float32),
+                        np.zeros(4, dtype=np.float32),
+                    )
+                },
+                key=jax.random.key(0),
+            )
+
+    def test_bca_bootstrap_mode_supported_for_iid_continuous_metrics(self) -> None:
+        """BCa bootstrap runs cleanly for i.i.d. continuous metrics (block_length == 1)."""
+        n = 60
+        base = np.linspace(0.5, 0.7, n, dtype=np.float32)
+        cand = base + np.linspace(0.01, 0.04, n, dtype=np.float32)
+        report = evaluate_candidate_promotion(
+            binary_metrics={},
+            continuous_metrics={
+                "realism": (
+                    ContinuousMetricSpec(
+                        name="realism",
+                        margin=0.01,
+                        higher_is_better=True,
+                        num_resamples=300,
+                        bootstrap_method="bca",
+                    ),
+                    cand,
+                    base,
+                )
+            },
+            key=jax.random.key(4),
+        )
+        assert report.policy.decision == PromotionDecision.PROMOTE
 
 
 class TestParetoNondominatedIndices:
@@ -203,4 +265,9 @@ class TestParetoNondominatedIndices:
             pareto_nondominated_indices(np.array([1.0, 2.0]), higher_is_better=(True,))
         with pytest.raises(ValueError, match="higher_is_better"):
             pareto_nondominated_indices(np.ones((2, 3)), higher_is_better=(True, False))
+        with pytest.raises(ValueError, match="finite"):
+            pareto_nondominated_indices(
+                np.array([[np.nan, 1.0], [0.5, 0.5]]),
+                higher_is_better=(True, True),
+            )
         assert pareto_nondominated_indices(np.empty((0, 2)), higher_is_better=(True, True)) == ()

@@ -168,8 +168,73 @@ class TestMakeRewardedSoup:
         for s, p0, p1 in zip(
             _param_leaves(extrap), _param_leaves(m0), _param_leaves(m1), strict=True
         ):
-            expected = -0.5 * p0 + 1.5 * p1
-            assert jnp.allclose(s, expected, rtol=1e-5, atol=1e-6)
+            with jax.enable_x64(True):
+                ref = -0.5 * jnp.asarray(np.asarray(p0, dtype=np.float64)) + 1.5 * jnp.asarray(
+                    np.asarray(p1, dtype=np.float64)
+                )
+            if float(np.max(np.abs(np.asarray(ref)))) == 0.0:
+                np.testing.assert_array_equal(np.asarray(s), np.zeros_like(np.asarray(s)))
+            else:
+                cond = mixed_condition_number(lambda a, b: -0.5 * a + 1.5 * b, p0, p1)
+                assert_forward_error(s, ref, condition=cond, what="affine extrapolated soup")
+
+    def test_map_conditioned_trajectory_model_rewarded_soup(self) -> None:
+        """Three-expert Rewarded Soup interpolates a full MapConditionedTrajectoryModel."""
+        from diffav.api.map_conditioned import (
+            MapConditionedTrajectoryConfig,
+            MapConditionedTrajectoryModel,
+        )
+        from diffav.core.types import FusionStrategy, ModalityMode
+        from diffav.data.tokenizer import ModalitySelectionConfig, TokenizerConfig
+
+        cfg = MapConditionedTrajectoryConfig(
+            tokenizer=TokenizerConfig(
+                embed_dim=16,
+                num_heads=2,
+                num_egnn_layers=1,
+                fusion_strategy=FusionStrategy.ADDITIVE,
+                modalities=ModalitySelectionConfig(
+                    lidar=ModalityMode.OFF,
+                    camera=ModalityMode.OFF,
+                ),
+            ),
+            diffusion=support.make_diffusion_config(
+                future_steps=FUTURE_STEPS,
+                num_agents_max=NUM_AGENTS + 1,
+                context_dim=16,
+                use_map_cross_attention=True,
+                scene_token_dim=16,
+            ),
+        )
+        models = tuple(
+            MapConditionedTrajectoryModel(cfg, rngs=nnx.Rngs(params=jax.random.key(i)))
+            for i in range(3)
+        )
+        soup = make_rewarded_soup(models, (0.2, 0.5, 0.3))
+        assert isinstance(soup, MapConditionedTrajectoryModel)
+        assert (
+            soup.diffusion.noise_schedule.alphas_cumprod
+            is not models[0].diffusion.noise_schedule.alphas_cumprod
+        )
+        # Verify parameter leaves match convex combination.
+        s_leaves = jax.tree_util.tree_leaves(nnx.state(soup, nnx.Param))
+        p_lists = [jax.tree_util.tree_leaves(nnx.state(m, nnx.Param)) for m in models]
+        for s, p0, p1, p2 in zip(s_leaves, p_lists[0], p_lists[1], p_lists[2], strict=True):
+            with jax.enable_x64(True):
+                ref = (
+                    0.2 * jnp.asarray(np.asarray(p0, dtype=np.float64))
+                    + 0.5 * jnp.asarray(np.asarray(p1, dtype=np.float64))
+                    + 0.3 * jnp.asarray(np.asarray(p2, dtype=np.float64))
+                )
+            if float(np.max(np.abs(np.asarray(ref)))) == 0.0:
+                np.testing.assert_array_equal(np.asarray(s), np.zeros_like(np.asarray(s)))
+            else:
+                cond = mixed_condition_number(
+                    lambda a, b, c: 0.2 * a + 0.5 * b + 0.3 * c, p0, p1, p2
+                )
+                assert_forward_error(
+                    s, ref, condition=cond, what="MapConditionedTrajectoryModel soup"
+                )
 
 
 class TestSimplexGrid:

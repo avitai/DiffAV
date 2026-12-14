@@ -27,6 +27,36 @@ from calibrax.statistics.noninferiority import (
 from jax.typing import ArrayLike
 
 
+def _require_bounded(
+    name: str,
+    value: float,
+    *,
+    low: float,
+    high: float | None = None,
+    strict_low: bool = False,
+) -> None:
+    """Validate that a float scalar is finite and within specified bounds."""
+    above_low = value > low if strict_low else value >= low
+    below_high = True if high is None else value < high
+    if not (math.isfinite(value) and above_low and below_high):
+        msg = f"{name} is out of valid finite bounds: {value}"
+        raise ValueError(msg)
+
+
+def _require_min_int(name: str, value: int, minimum: int = 1) -> None:
+    """Validate that an integer parameter is at least ``minimum``."""
+    if value < minimum:
+        msg = f"{name} must be >= {minimum}, got {value}"
+        raise ValueError(msg)
+
+
+def _check_metric_key(kind: str, key_name: str, spec_name: str) -> None:
+    """Ensure a metrics-dict key matches the attached specification's name."""
+    if key_name != spec_name:
+        msg = f"{kind} key '{key_name}' must match spec.name '{spec_name}'"
+        raise ValueError(msg)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class BinaryGuardrailSpec:
     """Specification for a paired binary compliance or safety guardrail.
@@ -46,12 +76,8 @@ class BinaryGuardrailSpec:
 
     def __post_init__(self) -> None:
         """Validate margin and significance level."""
-        if not (math.isfinite(self.margin) and 0.0 <= self.margin < 1.0):
-            msg = f"margin must be finite and in [0, 1), got {self.margin}"
-            raise ValueError(msg)
-        if not (math.isfinite(self.alpha) and 0.0 < self.alpha < 1.0):
-            msg = f"alpha must be finite and in (0, 1), got {self.alpha}"
-            raise ValueError(msg)
+        _require_bounded("margin", self.margin, low=0.0, high=1.0)
+        _require_bounded("alpha", self.alpha, low=0.0, high=1.0, strict_low=True)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -67,6 +93,8 @@ class ContinuousMetricSpec:
         block_length: Contiguous block length for serially dependent series
             (``1`` for i.i.d. scenarios).
         block_method: Block boundary convention (``"circular"`` or ``"moving"``).
+        bootstrap_method: Bootstrap interval method (``"percentile"`` or ``"bca"``;
+            ``"bca"`` requires ``block_length == 1``).
         batch_size: Optional ``jax.lax.map`` chunk size for memory-bounded resamples.
     """
 
@@ -77,21 +105,17 @@ class ContinuousMetricSpec:
     num_resamples: int = DEFAULT_RESAMPLES
     block_length: int = 1
     block_method: Literal["moving", "circular"] = "circular"
+    bootstrap_method: Literal["percentile", "bca"] = "percentile"
     batch_size: int | None = None
 
     def __post_init__(self) -> None:
         """Validate margin, alpha, and bootstrap parameters."""
-        if not (math.isfinite(self.margin) and self.margin >= 0.0):
-            msg = f"margin must be finite and >= 0, got {self.margin}"
-            raise ValueError(msg)
-        if not (math.isfinite(self.alpha) and 0.0 < self.alpha < 0.5):
-            msg = f"alpha must be finite and in (0, 0.5), got {self.alpha}"
-            raise ValueError(msg)
-        if self.num_resamples < 1:
-            msg = f"num_resamples must be >= 1, got {self.num_resamples}"
-            raise ValueError(msg)
-        if self.block_length < 1:
-            msg = f"block_length must be >= 1, got {self.block_length}"
+        _require_bounded("margin", self.margin, low=0.0)
+        _require_bounded("alpha", self.alpha, low=0.0, high=0.5, strict_low=True)
+        _require_min_int("num_resamples", self.num_resamples)
+        _require_min_int("block_length", self.block_length)
+        if self.bootstrap_method == "bca" and self.block_length > 1:
+            msg = "bootstrap_method='bca' requires block_length == 1"
             raise ValueError(msg)
 
 
@@ -149,7 +173,11 @@ class CandidatePromotionReport:
 
 
 def _validate_paired_1d(
-    name: str, candidate: ArrayLike, baseline: ArrayLike
+    name: str,
+    candidate: ArrayLike,
+    baseline: ArrayLike,
+    *,
+    require_finite: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Convert paired observations to 1-D NumPy arrays and validate matching lengths."""
     cand_arr = np.asarray(candidate)
@@ -164,6 +192,9 @@ def _validate_paired_1d(
             f"Metric '{name}' requires non-empty arrays of equal length, "
             f"got {cand_arr.shape[0]} and {base_arr.shape[0]}"
         )
+        raise ValueError(msg)
+    if require_finite and not (np.all(np.isfinite(cand_arr)) and np.all(np.isfinite(base_arr))):
+        msg = f"Metric '{name}' requires all paired values to be finite"
         raise ValueError(msg)
     return cand_arr, base_arr
 
@@ -223,11 +254,21 @@ def _evaluate_continuous_metric(
     key: jax.Array,
 ) -> tuple[ContinuousMetricEvaluation, PopulationMetricOutcome]:
     """Evaluate a paired continuous metric via calibrax (block) bootstrap."""
-    cand_raw, base_raw = _validate_paired_1d(spec.name, candidate, baseline)
+    cand_raw, base_raw = _validate_paired_1d(spec.name, candidate, baseline, require_finite=True)
+    if spec.block_length > cand_raw.shape[0]:
+        msg = (
+            f"Metric '{spec.name}' block_length ({spec.block_length}) "
+            f"cannot exceed sample size ({cand_raw.shape[0]})"
+        )
+        raise ValueError(msg)
     cand_f32 = jnp.asarray(cand_raw, dtype=jnp.float32)
     base_f32 = jnp.asarray(base_raw, dtype=jnp.float32)
     diffs = cand_f32 - base_f32 if spec.higher_is_better else base_f32 - cand_f32
 
+    is_constant = bool(np.all(np.asarray(diffs) == np.asarray(diffs)[0]))
+    effective_method: Literal["percentile", "bca"] = (
+        "percentile" if is_constant or cand_raw.shape[0] < 2 else spec.bootstrap_method
+    )
     interval = bootstrap_interval(
         jnp.mean,
         diffs,
@@ -235,7 +276,7 @@ def _evaluate_continuous_metric(
         num_resamples=spec.num_resamples,
         confidence=1.0 - 2.0 * spec.alpha,
         batch_size=spec.batch_size,
-        method="percentile",
+        method=effective_method,
         block_length=spec.block_length,
         block_method=spec.block_method,
     )
@@ -296,11 +337,13 @@ def evaluate_candidate_promotion(
     continuous_results: dict[str, ContinuousMetricEvaluation] = {}
 
     for name, (spec, cand, base) in binary_metrics.items():
+        _check_metric_key("binary_metrics", name, spec.name)
         evaluation, outcome = _evaluate_binary_guardrail(spec, cand, base)
         binary_results[name] = evaluation
         outcomes.append(outcome)
 
     for idx, (name, (spec, cand, base)) in enumerate(continuous_metrics.items()):
+        _check_metric_key("continuous_metrics", name, spec.name)
         step_key = jax.random.fold_in(key, idx)
         evaluation, outcome = _evaluate_continuous_metric(spec, cand, base, step_key)
         continuous_results[name] = evaluation
@@ -316,6 +359,27 @@ def evaluate_candidate_promotion(
         binary_results=binary_results,
         continuous_results=continuous_results,
     )
+
+
+def _validate_pareto_matrix(
+    objectives: ArrayLike,
+    higher_is_better: Sequence[bool],
+) -> np.ndarray:
+    """Convert and validate the 2-D finite objective matrix for Pareto selection."""
+    arr = np.asarray(objectives, dtype=np.float64)
+    if arr.ndim != 2:
+        msg = f"objectives must be a 2-D array, got shape {arr.shape}"
+        raise ValueError(msg)
+    if len(higher_is_better) != arr.shape[1]:
+        msg = (
+            f"higher_is_better length ({len(higher_is_better)}) must match "
+            f"number of objectives ({arr.shape[1]})"
+        )
+        raise ValueError(msg)
+    if arr.shape[0] > 0 and not np.all(np.isfinite(arr)):
+        msg = "objectives must contain only finite numeric values"
+        raise ValueError(msg)
+    return arr
 
 
 def pareto_nondominated_indices(
@@ -338,24 +402,14 @@ def pareto_nondominated_indices(
         Tuple of 0-based indices of non-dominated points in ascending order.
 
     Raises:
-        ValueError: If ``objectives`` is not 2-D or ``higher_is_better`` length
-            does not match ``objectives.shape[1]``.
+        ValueError: If ``objectives`` is not 2-D, contains non-finite entries, or
+            ``higher_is_better`` length does not match ``objectives.shape[1]``.
     """
-    arr = np.asarray(objectives, dtype=np.float64)
-    if arr.ndim != 2:
-        msg = f"objectives must be a 2-D array, got shape {arr.shape}"
-        raise ValueError(msg)
-    num_points, num_obj = arr.shape
-    if len(higher_is_better) != num_obj:
-        msg = (
-            f"higher_is_better length ({len(higher_is_better)}) must match "
-            f"number of objectives ({num_obj})"
-        )
-        raise ValueError(msg)
-    if num_points == 0:
+    arr = _validate_pareto_matrix(objectives, higher_is_better)
+    if arr.shape[0] == 0:
         return ()
 
-    signs = np.array([1.0 if hi else -1.0 for hi in higher_is_better], dtype=np.float64)
+    signs = np.where(np.asarray(higher_is_better, dtype=bool), 1.0, -1.0)
     oriented = arr * signs[np.newaxis, :]  # Maximize every column.
 
     # Pairwise dominance: oriented[j] >= oriented[i] in all cols and > in >= 1 col.
