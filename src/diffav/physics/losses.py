@@ -13,10 +13,13 @@ from typing import cast
 import jax
 import jax.numpy as jnp
 from opifex.core.physics.losses import AdaptiveWeightScheduler
-from substrax.math import safe_norm
 
 from diffav.core.config import validate_positive
-from diffav.core.geometry import RoadEdges, signed_distances_to_road_edges
+from diffav.core.geometry import (
+    pairwise_collision_penalty,
+    RoadEdges,
+    signed_distances_to_road_edges,
+)
 from diffav.core.types import PhysicsScheduleType
 from diffav.physics.kinematics import BicycleModelConfig, BicycleModelConstraint
 
@@ -128,6 +131,8 @@ class DiffAVPhysicsLoss:
         epoch: jax.Array | int,
         road_edges: RoadEdges | None = None,
         valid_mask: jax.Array | None = None,
+        *,
+        box_dimensions: jax.Array | None = None,
     ) -> tuple[jax.Array, dict[str, jax.Array]]:
         """Compute combined physics loss for generated trajectories.
 
@@ -144,6 +149,10 @@ class DiffAVPhysicsLoss:
                 steps are excluded from the kinematic, collision, and boundary
                 terms (masked averages over the valid entries). ``None``
                 (default) averages over every entry.
+            box_dimensions: Optional agent ``[length, width]`` array of shape
+                ``(num_agents, 2)``. When provided, pairwise collision uses
+                rounded-OBB signed clearance instead of centre-to-centre
+                Euclidean distance.
 
         Returns:
             Tuple of (scalar loss, component dict) where the dict contains
@@ -156,7 +165,11 @@ class DiffAVPhysicsLoss:
         kinematic_loss = self._bicycle.compute_residuals(trajectories, valid_mask)
 
         # Collision penalty: pairwise soft penalty
-        collision_loss = self._compute_collision_loss(trajectories, valid_mask)
+        collision_loss = self._compute_collision_loss(
+            trajectories,
+            valid_mask,
+            box_dimensions=box_dimensions,
+        )
 
         # Off-road boundary penalty
         boundary_loss = self._compute_boundary_loss(trajectories, road_edges, valid_mask)
@@ -203,49 +216,16 @@ class DiffAVPhysicsLoss:
         self,
         trajectories: jax.Array,
         valid_mask: jax.Array | None = None,
+        *,
+        box_dimensions: jax.Array | None = None,
     ) -> jax.Array:
-        """Compute pairwise collision penalty.
-
-        For each timestep, computes soft penalty for agent pairs closer
-        than ``collision_threshold``: ``max(0, threshold - dist)^2``.
-
-        Args:
-            trajectories: Shape ``(num_agents, future_steps, 4)``.
-            valid_mask: Optional per-step validity ``(num_agents,
-                future_steps)``; a pair contributes at a step only when both
-                agents are valid there.
-
-        Returns:
-            Scalar collision loss.
-        """
-        # Extract positions: (num_agents, future_steps, 2)
-        positions = trajectories[:, :, :2]
-        num_agents = positions.shape[0]
-
-        if num_agents < 2:
-            return jnp.array(0.0)
-
-        # Pairwise distances: (num_agents, num_agents, future_steps)
-        # positions[:, None] => (A, 1, T, 2), positions[None, :] => (1, A, T, 2)
-        diff = positions[:, None, :, :] - positions[None, :, :, :]
-        dist = safe_norm(diff, axis=-1)
-
-        # Soft penalty: max(0, threshold - dist)^2
-        penalty = jnp.maximum(0.0, self.config.collision_threshold - dist) ** 2
-
-        # Zero out self-pairs.
-        not_self = ~jnp.eye(num_agents, dtype=bool)[:, :, None]
-        penalty = jnp.where(not_self, penalty, 0.0)
-
-        if valid_mask is None:
-            # Mean over all ordered pairs and timesteps.
-            return jnp.sum(penalty) / (num_agents * (num_agents - 1) * positions.shape[1])
-
-        # A pair contributes at step t only when both agents are valid there.
-        step_bool = valid_mask.astype(bool)
-        pair_bool = step_bool[:, None, :] & step_bool[None, :, :] & not_self
-        pair_valid = pair_bool.astype(penalty.dtype)
-        return jnp.sum(jnp.where(pair_bool, penalty, 0.0)) / jnp.maximum(jnp.sum(pair_valid), 1.0)
+        """Compute pairwise collision penalty via :func:`pairwise_collision_penalty`."""
+        return pairwise_collision_penalty(
+            trajectories,
+            self.config.collision_threshold,
+            valid_mask=valid_mask,
+            box_dimensions=box_dimensions,
+        )
 
     def _compute_boundary_loss(
         self,

@@ -697,3 +697,219 @@ def frenet_to_cartesian(
         eps,
     )
     return x, y, theta, kappa, v, a
+
+
+CORNER_ROUNDING_FACTOR: float = 0.7
+
+
+def _ccw_box_corners(
+    centers: jax.Array,
+    headings: jax.Array,
+    dims: jax.Array,
+) -> jax.Array:
+    """Build counter-clockwise 2D box vertices ``(N, 4, 2)``."""
+    hl = 0.5 * dims[:, 0]
+    hw = 0.5 * dims[:, 1]
+    local_x = jnp.stack([-hl, hl, hl, -hl], axis=-1)
+    local_y = jnp.stack([-hw, -hw, hw, hw], axis=-1)
+    cos_h = jnp.cos(headings)[:, jnp.newaxis]
+    sin_h = jnp.sin(headings)[:, jnp.newaxis]
+    world_x = local_x * cos_h - local_y * sin_h + centers[:, 0:1]
+    world_y = local_x * sin_h + local_y * cos_h + centers[:, 1:2]
+    return jnp.stack([world_x, world_y], axis=-1)
+
+
+def _downmost_edge(box: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Return downmost vertex index ``(B, 1)`` and unit CCW edge vector ``(B, 1, 2)``."""
+    idx = jnp.argmin(box[..., 1], axis=-1)[:, jnp.newaxis]
+    next_idx = (idx + 1) % 4
+    start = jnp.take_along_axis(box, idx[:, :, jnp.newaxis], axis=1)
+    end = jnp.take_along_axis(box, next_idx[:, :, jnp.newaxis], axis=1)
+    edge = end - start
+    direction = safe_divide(edge, safe_norm(edge, axis=-1, keepdims=True))
+    return idx, direction
+
+
+def _minkowski_sum_ccw_boxes(box1: jax.Array, box2: jax.Array) -> jax.Array:
+    """Compute CCW 8-vertex Minkowski sum ``(B, 8, 2)`` of two CCW 2D boxes."""
+    order_a = jnp.array([0, 0, 1, 1, 2, 2, 3, 3], dtype=jnp.int32)
+    order_b = jnp.array([0, 1, 1, 2, 2, 3, 3, 0], dtype=jnp.int32)
+    idx1, dir1 = _downmost_edge(box1)
+    idx2, dir2 = _downmost_edge(box2)
+    cross = dir1[..., 0] * dir2[..., 1] - dir1[..., 1] * dir2[..., 0]
+    cond = cross >= 0.0
+
+    seq1 = (jnp.where(cond, order_b[jnp.newaxis, :], order_a[jnp.newaxis, :]) + idx1) % 4
+    seq2 = (jnp.where(cond, order_a[jnp.newaxis, :], order_b[jnp.newaxis, :]) + idx2) % 4
+    pts1 = jnp.take_along_axis(box1, seq1[:, :, jnp.newaxis], axis=1)
+    pts2 = jnp.take_along_axis(box2, seq2[:, :, jnp.newaxis], axis=1)
+    return pts1 + pts2
+
+
+def _origin_signed_distance_to_ccw_polygon(polygon: jax.Array) -> jax.Array:
+    """Signed distance from the origin ``(0, 0)`` to a batched CCW convex polygon ``(B, M, 2)``."""
+    shifted = jnp.concatenate([polygon[:, 1:, :], polygon[:, :1, :]], axis=1)
+    edges = shifted - polygon
+    edge_lengths = safe_norm(edges, axis=-1)
+    tangents = safe_divide(edges, edge_lengths[:, :, jnp.newaxis])
+    normals = jnp.stack([-tangents[..., 1], tangents[..., 0]], axis=-1)
+
+    to_origin = -polygon
+    vertex_dists = safe_norm(to_origin, axis=-1)
+    edge_signed_perp = jnp.sum(-normals * to_origin, axis=-1)
+    # A degenerate 0-area polygon (point or 1-D segment at corner_rounding_factor=1.0)
+    # has empty interior; checking positive shoelace area prevents sign inversion.
+    two_area = jnp.sum(
+        polygon[..., 0] * shifted[..., 1] - polygon[..., 1] * shifted[..., 0],
+        axis=-1,
+    )
+    is_inside = (two_area > 0.0) & jnp.all(edge_signed_perp <= 0.0, axis=-1)
+
+    proj = jnp.sum(tangents * to_origin, axis=-1)
+    prop = safe_divide(proj, edge_lengths, fill_value=-1.0)
+    on_edge = (edge_lengths > 0.0) & (prop >= 0.0) & (prop <= 1.0)
+    edge_dists = jnp.where(on_edge, jnp.abs(edge_signed_perp), jnp.inf)
+
+    min_dist = jnp.min(jnp.concatenate([edge_dists, vertex_dists], axis=-1), axis=-1)
+    return jnp.where(is_inside, -min_dist, min_dist)
+
+
+def pairwise_rounded_box_distances(
+    centers: jax.Array,
+    headings: jax.Array,
+    box_dimensions: jax.Array,
+    *,
+    corner_rounding_factor: float = CORNER_ROUNDING_FACTOR,
+) -> jax.Array:
+    """Compute full ``(N, N)`` signed clearance matrix between 2D rounded OBBs.
+
+    Supports sharp OBBs (``corner_rounding_factor=0.0``), WOSAC rounded OBBs
+    (``0.7``), and exact analytic capsules/circles (``1.0``) under one unified
+    differentiable Minkowski formulation.
+
+    Args:
+        centers: Planar box centres ``(num_agents, 2)``.
+        headings: Box headings in radians ``(num_agents,)``.
+        box_dimensions: Box ``[length, width]`` in metres ``(num_agents, 2)``.
+        corner_rounding_factor: Corner-rounding ratio in ``[0, 1]``.
+
+    Returns:
+        Symmetric signed clearance matrix ``(num_agents, num_agents)``.
+    """
+    num_agents = centers.shape[0]
+    shrinking = jnp.minimum(box_dimensions[:, 0], box_dimensions[:, 1]) * (
+        0.5 * corner_rounding_factor
+    )
+    core_dims = jnp.maximum(box_dimensions - 2.0 * shrinking[:, jnp.newaxis], 0.0)
+    corners = _ccw_box_corners(centers, headings, core_dims)
+    neg_corners = -corners
+
+    box1 = jnp.broadcast_to(corners[:, jnp.newaxis, :, :], (num_agents, num_agents, 4, 2)).reshape(
+        num_agents * num_agents, 4, 2
+    )
+    box2 = jnp.broadcast_to(
+        neg_corners[jnp.newaxis, :, :, :], (num_agents, num_agents, 4, 2)
+    ).reshape(num_agents * num_agents, 4, 2)
+
+    minkowski = _minkowski_sum_ccw_boxes(box1, box2)
+    signed_core = _origin_signed_distance_to_ccw_polygon(minkowski).reshape(num_agents, num_agents)
+    return signed_core - shrinking[:, jnp.newaxis] - shrinking[jnp.newaxis, :]
+
+
+def compute_rounded_box_distances(
+    centers: jax.Array,
+    headings: jax.Array,
+    box_dimensions: jax.Array,
+    valid: jax.Array,
+    *,
+    corner_rounding_factor: float = CORNER_ROUNDING_FACTOR,
+) -> jax.Array:
+    """Signed nearest-neighbour clearance between rounded 2D oriented bounding boxes.
+
+    Args:
+        centers: Planar box centres ``(num_agents, 2)``.
+        headings: Box headings in radians ``(num_agents,)``.
+        box_dimensions: Box ``[length, width]`` in metres ``(num_agents, 2)``.
+        valid: Per-agent boolean validity ``(num_agents,)``.
+        corner_rounding_factor: Corner-rounding ratio in ``[0, 1]`` (default ``0.7``).
+
+    Returns:
+        Minimum signed clearance to any valid other agent ``(num_agents,)``
+        (negative when overlapping, :data:`EXTREMELY_LARGE_DISTANCE` when isolated).
+    """
+    num_agents = centers.shape[0]
+    if num_agents < 2:
+        return jnp.full((num_agents,), EXTREMELY_LARGE_DISTANCE, dtype=centers.dtype)
+
+    signed = pairwise_rounded_box_distances(
+        centers,
+        headings,
+        box_dimensions,
+        corner_rounding_factor=corner_rounding_factor,
+    )
+    valid_bool = jnp.asarray(valid).astype(bool)
+    pair_valid = (
+        valid_bool[:, jnp.newaxis] & valid_bool[jnp.newaxis, :] & (~jnp.eye(num_agents, dtype=bool))
+    )
+    masked = jnp.where(pair_valid, signed, EXTREMELY_LARGE_DISTANCE)
+    return jnp.min(masked, axis=1)
+
+
+def pairwise_collision_penalty(
+    trajectories: jax.Array,
+    threshold: float,
+    *,
+    valid_mask: jax.Array | None = None,
+    box_dimensions: jax.Array | None = None,
+    corner_rounding_factor: float = CORNER_ROUNDING_FACTOR,
+) -> jax.Array:
+    """Compute mean squared pairwise clearance violation ``max(0, threshold - d)^2``.
+
+    Uses centre-to-centre Euclidean distance when ``box_dimensions`` is ``None``
+    and exact rounded-OBB signed clearance (:func:`pairwise_rounded_box_distances`)
+    when ``box_dimensions`` ``(num_agents, 2)`` is supplied.
+
+    Args:
+        trajectories: Scene trajectories ``(num_agents, future_steps, 4)``.
+        threshold: Minimum safe clearance threshold in metres.
+        valid_mask: Optional per-step validity ``(num_agents, future_steps)``.
+        box_dimensions: Optional per-agent ``[length, width]`` ``(num_agents, 2)``.
+        corner_rounding_factor: OBB corner-rounding ratio in ``[0, 1]``.
+
+    Returns:
+        Scalar non-negative collision penalty.
+    """
+    positions = trajectories[:, :, :2]
+    num_agents = positions.shape[0]
+    if num_agents < 2:
+        return jnp.asarray(0.0, dtype=trajectories.dtype)
+
+    if box_dimensions is None:
+        diff = positions[:, jnp.newaxis, :, :] - positions[jnp.newaxis, :, :, :]
+        dist = safe_norm(diff, axis=-1)
+    else:
+        headings = trajectories[:, :, 2]
+        dims = jnp.asarray(box_dimensions, dtype=trajectories.dtype)
+        # vmap over time axis T: (T, N, 2) & (T, N) -> (T, N, N) -> (N, N, T).
+        dist_t = jax.vmap(
+            lambda pos_t, head_t: pairwise_rounded_box_distances(
+                pos_t,
+                head_t,
+                dims,
+                corner_rounding_factor=corner_rounding_factor,
+            )
+        )(jnp.swapaxes(positions, 0, 1), jnp.swapaxes(headings, 0, 1))
+        dist = jnp.moveaxis(dist_t, 0, -1)
+
+    penalty = jax.nn.relu(jnp.asarray(threshold, dtype=dist.dtype) - dist) ** 2
+    not_self = ~jnp.eye(num_agents, dtype=bool)[:, :, jnp.newaxis]
+    penalty = jnp.where(not_self, penalty, 0.0)
+
+    if valid_mask is None:
+        denom = float(num_agents * (num_agents - 1) * positions.shape[1])
+        return jnp.sum(penalty) / max(denom, 1.0)
+
+    step_bool = valid_mask.astype(bool)
+    pair_bool = step_bool[:, jnp.newaxis, :] & step_bool[jnp.newaxis, :, :] & not_self
+    pair_count = jnp.sum(pair_bool.astype(penalty.dtype))
+    return safe_divide(jnp.sum(jnp.where(pair_bool, penalty, 0.0)), pair_count)
