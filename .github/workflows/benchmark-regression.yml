@@ -37,7 +37,7 @@ jobs:
         run: uv sync --locked --extra dev --extra test
 
       - name: Restore benchmark baseline
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: temp/benchmark_results.json
           key: benchmark-baseline-${{ github.ref_name }}
@@ -50,7 +50,7 @@ jobs:
 
       - name: Save benchmark baseline
         if: success()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: temp/benchmark_results.json
           key: benchmark-baseline-${{ github.ref_name }}-${{ github.run_id }}

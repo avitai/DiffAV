@@ -23,8 +23,9 @@ dependencies = [
   "avitai-artifex>=0.1.19,<0.1.20",
   "calibrax>=0.1.30,<0.1.31",
   "datarax>=0.1.18,<0.1.19",
+  "flatbuffers>=25.12",
   "flax>=0.12.12",
-  "google-crc32c>=1.7",
+  "google-crc32c>=1.8",
   "jax>=0.11.1,<0.11.2",
   "numpy>=2.1,<2.4.0",
   "opifex>=0.2.21,<0.2.22",
@@ -184,6 +185,7 @@ pyyaml = "yaml"
 
 [tool.deptry.per_rule_ignores]
 DEP002 = [
+  "flatbuffers",
   "google-crc32c",
   "jax-metal",
   "tf-keras"
@@ -283,6 +285,10 @@ addopts = "--strict-markers --strict-config --tb=short --color=yes --durations=1
 cache_dir = ".pytest_cache"
 console_output_style = "progress"
 filterwarnings = [
+  "error:'.value' access is now deprecated:DeprecationWarning",
+  "error:'.value' setter is now deprecated:DeprecationWarning",
+  "error:'Data' is deprecated:DeprecationWarning",
+  "error:Explicitly requested dtype (float64|complex128):UserWarning",
   "ignore:'.type' is deprecated:DeprecationWarning",
   "ignore:.*CUDA-enabled jaxlib.*",
   "ignore:.*cuSPARSE.*",
