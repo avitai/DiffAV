@@ -1,7 +1,7 @@
 # Architecture
 
 DiffAV is structured as a modular evaluation pipeline for autonomous driving,
-built on the JAX ecosystem with integration across four sister repositories.
+built on the JAX ecosystem with integration across five sister repositories.
 
 ## High-Level Architecture
 
@@ -52,22 +52,25 @@ agent's own local frame, with one context row per agent.
 ```mermaid
 graph LR
     subgraph "diffav"
-        core[core.types<br/>core.constants<br/>core.config]
+        core[core.types<br/>core.constants<br/>core.config<br/>core.geometry]
         data[data.wod_source<br/>data.parsers<br/>data.encoders]
         models[models]
+        planners[planners]
         physics[physics]
         alignment[alignment]
         evaluation[evaluation]
         occupancy[occupancy]
         sensor[sensor]
+        adapters[adapters]
         api[api]
     end
 
     subgraph "Sister Repos"
-        datarax[datarax<br/>DataSourceModule<br/>operators]
-        artifex[artifex<br/>Noise schedules]
-        opifex[opifex<br/>Optimizers, physics]
-        calibrax[calibrax<br/>Profiling, reporting]
+        substrax[substrax<br/>Optimizers, math, checkpoints]
+        datarax[datarax<br/>DataSourceModule, TFRecord<br/>operators]
+        artifex[artifex<br/>Noise schedules, DPO]
+        opifex[opifex<br/>QP solvers, conformal, physics]
+        calibrax[calibrax<br/>Metrics, statistics, reporting]
     end
 
     data --> core
@@ -75,10 +78,15 @@ graph LR
     data --> artifex
     models --> core
     models --> artifex
-    models --> opifex
+    models --> substrax
     models --> calibrax
+    planners --> core
+    planners --> physics
+    planners --> opifex
+    planners --> substrax
     physics --> core
     physics --> opifex
+    physics --> substrax
     alignment --> core
     alignment --> models
     alignment --> physics
@@ -91,9 +99,11 @@ graph LR
     sensor --> core
     sensor --> datarax
     sensor --> opifex
+    adapters --> core
     api --> alignment
     api --> models
-    api --> opifex
+    api --> planners
+    api --> substrax
 ```
 
 ## Design Principles
@@ -121,11 +131,13 @@ immutable snapshots, enabling:
 ### Zero-TensorFlow Core and Optional Dataset Adapters
 
 Core `diffav` has zero runtime TensorFlow dependency: `WODSource` reads
-TFRecord frames directly through `grain.experimental.TFRecordIterDataset` and
-decodes `Example` wire records in NumPy, while dataset-specific translations
-into the 3D FLU `DrivingSceneBatch` intermediate representation live under
-`diffav.adapters`. An optional TensorFlow `tf.data` converter is isolated in
-`diffav.adapters.wod.tf_converter` under the `diffav[wod]` extra.
+TFRecord frames directly through `datarax.sources.iter_tfrecord_records`
+(with C-accelerated Castagnoli CRC32C verification and transparent GZIP
+decompression) and decodes `Example` wire records in NumPy, while
+dataset-specific translations into the 3D FLU `DrivingSceneBatch` intermediate
+representation live under `diffav.adapters`. An optional TensorFlow `tf.data`
+converter is isolated in `diffav.adapters.wod.tf_converter` under the
+`diffav[wod]` extra.
 
 ### datarax Integration
 

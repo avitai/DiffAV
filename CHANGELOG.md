@@ -154,6 +154,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix degenerate zero-area core polygon sign inversion at `corner_rounding_factor = 1.0`
+  (exact analytic capsule geometry) in `compute_rounded_box_distances`, move the unified
+  Minkowski rounded-OBB/capsule distance and `pairwise_collision_penalty` primitives into
+  `diffav.core.geometry`, and wire optional `box_dimensions` rounded-OBB clearances into
+  `DiffAVPhysicsLoss` and `CollisionReward`/`SafetyReward`.
+- Harden `calibrate_mrm_guard` against `NaN`/out-of-range losses, underfilled Hoeffding
+  sample counts, and uncalibrated random-scoring AURC warrants; upgrade
+  `cbf_qp_safety_filter` to exact bicycle curvature `tan(delta) / L` with top-K
+  multi-obstacle slack-lifted QP constraints; wire `DifferentiableMPCShieldPlanner`
+  through `solve_piecewise_jerk_speed_qp` and closed-loop Pure-Pursuit tracking; and guard
+  `N == 0` / `M <= 1` empty-agent and degenerate-route planner inputs.
+- Harden `diffav.evaluation.promotion` (`evaluate_candidate_promotion` and
+  `pareto_nondominated_indices`) to reject non-finite inputs, mismatched spec keys, and
+  invalid `block_length > n`, and switch bootstrap confidence intervals to
+  `bootstrap_method="bca"` with a constant-difference fallback.
+- Record non-dominated Pareto-front cell tags in `benchmarks/steering_bakeoff.py` reports
+  and complete `diffav.planners` and `diffav.evaluation.promotion` API reference pages.
 - Delegate `TrajectoryDiffusionModel` velocity-prediction targets, clean-state
   reconstruction, and Min-SNR-gamma timestep weighting to `artifex` `NoiseSchedule`
   (`predict_v`, `predict_start_from_v`, `snr`) to eliminate float32 `1 - alpha_bar`
