@@ -3,7 +3,7 @@
 [![Python](https://img.shields.io/badge/Python-3.12%20%7C%203.13-blue)](https://www.python.org/)
 [![JAX](https://img.shields.io/badge/JAX-0.11-green)](https://github.com/jax-ml/jax)
 [![Flax](https://img.shields.io/badge/Flax-NNX-orange)](https://github.com/google/flax)
-[![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
+[![License](https://img.shields.io/badge/License-MIT-yellow)](https://github.com/avitai/DiffAV/blob/main/LICENSE)
 
 ## Generative stress-testing for autonomous driving: diffusion world models, steered by physics and RL toward the scenarios that break AV stacks
 
@@ -11,10 +11,12 @@
 
 ---
 
-> **Early Development: API Unstable**
+> **Research preview.** The API will change while we iterate toward v1.0, so pin a version if you
+> need stability, and do not put this in production yet. Results and benchmarks are reported as-is
+> while training scale and trajectory quality are actively being improved.
 >
-> DiffAV is in early development and undergoing rapid iteration.
-> Breaking changes are expected. Pin to specific commits if stability is required.
+> This is public this early on purpose. Issues, questions, and pull requests genuinely steer what
+> gets built next, and a star tells us which layer to push on.
 
 ---
 
@@ -27,7 +29,7 @@ DiffAV generates and evaluates adversarial driving scenarios to stress-test auto
 - **Physics-Informed**: Bicycle model kinematics constraints ensure generated trajectories are physically plausible, with no teleporting vehicles or impossible accelerations
 - **RL-Aligned**: Reinforcement learning fine-tuning steers generation toward safety-critical scenarios that expose AV stack weaknesses
 - **JAX-Native**: Built entirely on JAX with Flax NNX modules for JIT compilation, automatic differentiation, and hardware acceleration
-- **WOSAC-Compatible**: Evaluates against standard Waymo challenge metrics (ADE, FDE, collision rate, miss rate), computed as JAX-native Euclidean proxies rather than the official leaderboard implementation
+- **WOSAC-Compatible**: Computes fast in-process JAX-native trajectory and WOSAC-style proxy metrics (ADE, FDE, collision, off-road, and kinematic features) for training and iteration, alongside a hermetic subprocess oracle interface for running the official Waymo scorer in an isolated environment
 - **Modular Architecture**: Clean protocol-based design with frozen dataclass configuration, which makes generative models, physics validators, and evaluation metrics easy to swap
 
 ## Status & Results
@@ -38,7 +40,7 @@ DiffAV is a working research scaffold: every pillar (diffusion world model, DPO/
 - **Adversarial steering (the differentiator).** Test-time reward guidance on the frozen baseline steers a real scene's adversary from **7.30 m → 2.88 m** from its victim while *improving* off-road feasibility (0.21 → 0.08) and holding WOSAC realism (0.673 → 0.653). A map-conditioned Diffusion-DPO fine-tune reproduces this at training time.
 - **Roadmap.** Close the trajectory-quality gap (scale up, fix over-dispersion), then a persistent-WOSAC leaderboard submission and GRPO/R1-style RL fine-tuning (now standard in the winning recipe).
 
-The map-conditioned model (`MapConditionedTrajectoryModel`) and its trainer are driven end-to-end by [`scripts/train_wod.py`](scripts/train_wod.py), with a warmup-cosine schedule, EMA, and held-out validation.
+The map-conditioned model (`MapConditionedTrajectoryModel`) and its trainer are driven end-to-end by [`scripts/train_wod.py`](https://github.com/avitai/DiffAV/blob/main/scripts/train_wod.py), with a warmup-cosine schedule, EMA, and held-out validation.
 
 ## Design
 
@@ -67,9 +69,10 @@ src/diffav/
   core/         # Domain types, 3D FLU DrivingSceneBatch IR, Frenet math, masks, STL
   data/         # Datarax CRC32C TFRecord streaming and multi-modal scene tokenization
   models/       # Trajectory prediction model wrappers (diffusion)
+  planners/     # Closed-loop ego planners (IDM, PDM-Closed, differentiable MPC/CBF safety shield)
   physics/      # Multi-class kinematics and constraint validation
   alignment/    # RL fine-tuning and STL rewards for scenario generation
-  evaluation/   # 10-feature WOSAC metrics, subprocess oracle, and orchestration
+  evaluation/   # 10-feature WOSAC metrics, subprocess oracle, promotion.py statistical gates, and orchestration
   occupancy/    # Fourier Neural Operator occupancy flow prediction
   sensor/       # NeRF/LiDAR sensor simulation for perception testing
   adapters/     # Dataset converters into DrivingSceneBatch and optional diffav[wod]
@@ -78,7 +81,7 @@ src/diffav/
 
 ### Sister Repositories
 
-DiffAV builds on six companion libraries in the Avitai JAX ecosystem:
+DiffAV builds on five companion libraries in the Avitai JAX ecosystem:
 
 | Repository | Role | Key Components Used |
 |---|---|---|
@@ -87,7 +90,6 @@ DiffAV builds on six companion libraries in the Avitai JAX ecosystem:
 | [Datarax](https://github.com/avitai/datarax) | Data pipelines | Operators, cross-modal fusion operators, streaming sources |
 | [Artifex](https://github.com/avitai/artifex) | Generative models & RL | Diffusion schedules, DiT layers, EGNN, DPO/RL alignment trainers and constraint extensions |
 | [Opifex](https://github.com/avitai/opifex) | Scientific ML & physics | Adaptive physics-weight scheduling, multi-scale Fourier neural operators, neural primitives |
-| [Utilifex](https://github.com/avitai/utilifex) | Operational dev & CI tooling | Atomic file replacement, repository configuration verification, cgroup-isolated job execution |
 
 ## Installation
 
@@ -97,18 +99,18 @@ git clone https://github.com/avitai/DiffAV.git
 cd DiffAV
 ./setup.sh
 
-# Or manually with uv (dev tooling is installed by default)
-uv sync                 # CPU
-uv sync --extra cuda12  # Linux with NVIDIA GPU (CUDA 12)
-uv sync --extra wod     # Optional TensorFlow tf.data WOD converter
+# Or manually with uv
+uv sync --extra dev --extra test                # CPU with dev & test tooling
+uv sync --extra dev --extra test --extra cuda12 # Linux with NVIDIA GPU (CUDA 12)
+uv sync --extra wod                             # Optional TensorFlow tf.data WOD converter
 ```
 
 ### Requirements
 
 - Python 3.12 or 3.13
 - JAX >= 0.11.1, < 0.11.2
-- Flax >= 0.12.11
-- Grain >= 0.2.19
+- Flax >= 0.12.12
+- Optax >= 0.2.9
 - Optional: TensorFlow >= 2.20.0 via `diffav[wod]` (`WODSource` itself reads TFRecords natively without TensorFlow)
 - Waymo Open Dataset access (requires [license agreement](https://waymo.com/open/))
 
@@ -120,8 +122,8 @@ from flax import nnx
 
 from diffav.api import MinerConfig, create_scenario_miner
 
-# Configure and create the scenario miner
-config = MinerConfig(model_path="checkpoints/wod-mini")
+# Configure and create the scenario miner (model_path="" initializes random weights)
+config = MinerConfig()
 miner = create_scenario_miner(config, rngs=nnx.Rngs(0))
 
 # Generate scenarios and evaluate a planner
@@ -139,8 +141,8 @@ DiffAV uses `uv` as its package manager and enforces code quality via pre-commit
 ### Running Tests
 
 ```bash
-# Core unit tests
-uv run pytest tests/core/ -v
+# Core unit tests (disable global coverage threshold for a single-directory run)
+uv run pytest tests/core/ --no-cov -v
 
 # Full test suite with coverage
 uv run pytest -v --cov=src/diffav --cov-report=term-missing
@@ -163,4 +165,4 @@ uv run pyright src/             # Type check
 
 ## License
 
-DiffAV is licensed under the [MIT License](LICENSE).
+DiffAV is licensed under the [MIT License](https://github.com/avitai/DiffAV/blob/main/LICENSE).
