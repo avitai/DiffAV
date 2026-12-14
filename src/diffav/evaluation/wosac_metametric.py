@@ -24,7 +24,7 @@ from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
-from substrax.math import safe_divide, safe_norm
+from substrax.math import safe_divide, safe_norm, safe_sqrt
 
 from diffav.core.constants import (
     EXTREMELY_LARGE_DISTANCE,
@@ -512,7 +512,7 @@ def _nearest_lane_for_points(
 
     per_lane_sq = jnp.min(dist_sq, axis=-1)  # (M, L)
     nearest_lane = jnp.argmin(per_lane_sq, axis=-1).reshape(points.shape[:-1])
-    nearest_dist = jnp.sqrt(jnp.maximum(jnp.min(per_lane_sq, axis=-1), 0.0)).reshape(
+    nearest_dist = safe_sqrt(jnp.maximum(jnp.min(per_lane_sq, axis=-1), 0.0)).reshape(
         points.shape[:-1]
     )
     return nearest_lane, nearest_dist

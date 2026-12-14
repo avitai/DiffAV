@@ -184,3 +184,24 @@ class TestWosacMetametric:
         assert corrupt.per_feature["linear_speed"] == pytest.approx(
             clean.per_feature["linear_speed"], abs=1e-6
         )
+
+    def test_nearest_lane_for_points_has_finite_autodiff_on_centerline(self) -> None:
+        """Exact zero distance to a lane centerline stays finite under grad and jvp."""
+        from diffav.evaluation.wosac_metametric import (
+            _nearest_lane_for_points,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        lanes = jnp.array([[[0.0, 0.0], [10.0, 0.0]]], dtype=jnp.float32)
+        lane_valid = jnp.ones((1, 2), dtype=bool)
+        # Point lies exactly on the lane centerline segment (distance == 0).
+        point = jnp.array([[5.0, 0.0]], dtype=jnp.float32)
+
+        def dist_sum(pts: jax.Array) -> jax.Array:
+            _, dist = _nearest_lane_for_points(pts, lanes, lane_valid)
+            return jnp.sum(dist)
+
+        grad = jax.grad(dist_sum)(point)
+        primal, tangent = jax.jvp(dist_sum, (point,), (jnp.ones_like(point),))
+        assert float(primal) == 0.0
+        assert bool(jnp.all(jnp.isfinite(grad)))
+        assert bool(jnp.isfinite(tangent))
