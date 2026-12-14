@@ -200,22 +200,29 @@ def pure_pursuit_steering(
         Clipped steering angle scalar (rad).
     """
     dtype = ego_state.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    num_waypoints = route_waypoints.shape[0]
+    if num_waypoints == 0:
+        return zero
+
     ego_xy = ego_state[:2]
     heading = ego_state[2]
     valid = route_valid.astype(bool)
 
-    # Shift waypoints laterally along the local left-hand normal when offset != 0.
-    diffs = jnp.diff(route_waypoints, axis=0, append=route_waypoints[-1:])
-    last_diff = route_waypoints[-1:] - route_waypoints[-2:-1]
-    tangents = jnp.where(
-        jnp.arange(route_waypoints.shape[0])[:, None] == route_waypoints.shape[0] - 1,
-        last_diff,
-        diffs,
-    )
-    seg_norm = safe_norm(tangents, axis=-1, keepdims=True)
-    unit_t = safe_divide(tangents, seg_norm, fill_value=0.0)
-    left_normal = jnp.stack([-unit_t[:, 1], unit_t[:, 0]], axis=-1)
-    shifted_route = route_waypoints + jnp.asarray(lateral_offset, dtype=dtype) * left_normal
+    if num_waypoints >= 2:
+        diffs = jnp.diff(route_waypoints, axis=0, append=route_waypoints[-1:])
+        last_diff = route_waypoints[-1:] - route_waypoints[-2:-1]
+        tangents = jnp.where(
+            jnp.arange(num_waypoints)[:, None] == num_waypoints - 1,
+            last_diff,
+            diffs,
+        )
+        seg_norm = safe_norm(tangents, axis=-1, keepdims=True)
+        unit_t = safe_divide(tangents, seg_norm, fill_value=0.0)
+        left_normal = jnp.stack([-unit_t[:, 1], unit_t[:, 0]], axis=-1)
+        shifted_route = route_waypoints + jnp.asarray(lateral_offset, dtype=dtype) * left_normal
+    else:
+        shifted_route = route_waypoints
 
     rel = shifted_route - ego_xy[None, :]
     cos_h = jnp.cos(heading)
@@ -236,4 +243,5 @@ def pure_pursuit_steering(
     target_dist = jnp.maximum(safe_norm(jnp.stack([target_x, target_y])), 1.0)
     alpha = safe_atan2(target_y, target_x)
     steer = jnp.arctan(2.0 * wheelbase * jnp.sin(alpha) / target_dist)
-    return jnp.clip(steer, -max_steering_angle, max_steering_angle)
+    clipped = jnp.clip(steer, -max_steering_angle, max_steering_angle)
+    return jnp.where(jnp.any(valid), clipped, zero)

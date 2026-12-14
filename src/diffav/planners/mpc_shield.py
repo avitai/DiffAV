@@ -9,47 +9,60 @@ selective MRM abstention to ``opifex.uncertainty.{selective,conformal}``
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from opifex.solvers.qp import PrimalDualQP, QuadraticProgram, solve_qp
 from opifex.uncertainty.conformal import (
+    hoeffding_upper_bound,
     minimum_calibration_size,
     RiskControlConfig,
     select_threshold_rcps,
 )
-from opifex.uncertainty.selective import abstention_decision
+from opifex.uncertainty.selective import (
+    abstention_decision,
+    area_under_risk_coverage,
+)
 from substrax.math import safe_divide, safe_hypot
 from substrax.solver.status import is_successful
 
 from diffav.core.config import validate_positive
 from diffav.physics.kinematics import BicycleModelConfig
-from diffav.planners.idm import IDMConfig, IDMRoutePlanner
+from diffav.planners.idm import (
+    closest_lead_gap_and_speed,
+    DEFAULT_VEHICLE_LENGTH_M,
+    IDMConfig,
+    IDMRoutePlanner,
+)
 from diffav.planners.protocol import (
+    bicycle_rollout_step,
     PlannerAction,
     PlannerObservation,
     pure_pursuit_steering,
-    rollout_bicycle_controls,
 )
 
 
 _INACTIVE_AGENT_SCORE = 1e9
 _REG_EPS = 1e-5
+_FREE_LEAD_HORIZON_M = 1e4
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CBFShieldConfig:
-    """Configuration for the higher-order Control Barrier Function QP safety filter.
+    """Configuration for the multi-obstacle exact-curvature HOCBF-QP safety filter.
 
     Attributes:
         safe_distance_m: Minimum centre-to-centre safety separation (m).
         k0: Position-barrier gain in ``h_ddot + k1 * h_dot + k0 * h >= 0``.
         k1: Velocity-barrier damping gain.
         accel_weight: Quadratic tracking weight on ``(a - a_nom)^2``.
-        steer_weight: Quadratic tracking weight on ``(delta - delta_nom)^2``.
+        steer_weight: Equivalent steering weight scaled by ``wheelbase^2`` on curvature.
         slack_quad_weight: Quadratic penalty on barrier feasibility slack ``sigma >= 0``.
         slack_linear_weight: Linear penalty on barrier feasibility slack ``sigma >= 0``.
+        max_constraints: Maximum simultaneous top-K obstacle barriers lifted into the QP.
         qp_max_iterations: Maximum PDHG iterations passed to ``opifex.solvers.qp``.
         bicycle: Kinematic bicycle actuator bounds and wheelbase.
     """
@@ -61,11 +74,12 @@ class CBFShieldConfig:
     steer_weight: float = 4.0
     slack_quad_weight: float = 1e3
     slack_linear_weight: float = 1e3
+    max_constraints: int = 4
     qp_max_iterations: int = 2000
     bicycle: BicycleModelConfig = field(default_factory=BicycleModelConfig)
 
     def __post_init__(self) -> None:
-        """Validate positive barrier gains and weights."""
+        """Validate positive barrier gains, constraint cap, and weights."""
         validate_positive("safe_distance_m", self.safe_distance_m)
         validate_positive("k0", self.k0)
         validate_positive("k1", self.k1)
@@ -73,21 +87,33 @@ class CBFShieldConfig:
         validate_positive("steer_weight", self.steer_weight)
         validate_positive("slack_quad_weight", self.slack_quad_weight)
         validate_positive("slack_linear_weight", self.slack_linear_weight)
+        if self.max_constraints < 1:
+            msg = f"max_constraints must be >= 1, got {self.max_constraints}"
+            raise ValueError(msg)
         if self.qp_max_iterations < 1:
             msg = f"qp_max_iterations must be >= 1, got {self.qp_max_iterations}"
             raise ValueError(msg)
 
 
-def _select_critical_obstacle(
+def _select_top_k_obstacles(
     ego_state: jax.Array,
     agent_states: jax.Array,
     agent_valid: jax.Array,
     *,
     safe_distance_m: float,
     k1: float,
+    max_constraints: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Select the valid obstacle with smallest barrier score ``h + (1/k1)*h_dot``."""
+    """Select the ``K`` valid obstacles with smallest barrier score ``h + h_dot / k1``."""
     dtype = ego_state.dtype
+    num_agents = agent_states.shape[0]
+    if num_agents == 0:
+        return (
+            jnp.zeros((1, 2), dtype=dtype),
+            jnp.zeros((1, 2), dtype=dtype),
+            jnp.zeros((1,), dtype=bool),
+        )
+
     ego_p = ego_state[:2]
     ego_v = jnp.stack(
         [ego_state[3] * jnp.cos(ego_state[2]), ego_state[3] * jnp.sin(ego_state[2])],
@@ -107,10 +133,10 @@ def _select_critical_obstacle(
     h_dot = 2.0 * jnp.sum(dp * dv, axis=-1)
 
     valid = agent_valid.astype(bool)
-    has_valid = jnp.any(valid)
     scores = jnp.where(valid, h + h_dot / k1, jnp.asarray(_INACTIVE_AGENT_SCORE, dtype=dtype))
-    idx = jnp.argmin(scores)
-    return dp[idx], dv[idx], has_valid
+    k = min(num_agents, max_constraints)
+    _, top_idx = jax.lax.top_k(-scores, k)
+    return dp[top_idx], dv[top_idx], valid[top_idx]
 
 
 def cbf_qp_safety_filter(
@@ -122,14 +148,12 @@ def cbf_qp_safety_filter(
     *,
     config: CBFShieldConfig | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Project nominal ``(a, delta)`` onto the HOCBF-safe set via ``opifex.solvers.qp``.
+    """Project nominal ``(a, delta)`` onto the multi-obstacle exact-curvature HOCBF set.
 
-    Decision variables ``x = [a, delta, sigma, s]`` solve::
-
-        min  0.5*w_a*(a - a_nom)^2 + 0.5*w_d*(delta - d_nom)^2
-             + 0.5*w_s*sigma^2 + rho_s*sigma
-        s.t. c_a * a + c_d * delta + sigma - s = b_cbf
-             -a_max <= a <= a_max,  -d_max <= delta <= d_max,  sigma >= 0,  s >= 0.
+    Solves directly in acceleration ``a`` and path curvature ``kappa = tan(delta) / L``
+    so kinematic bicycle acceleration ``a * e_par + v^2 * kappa * e_perp`` is exactly
+    affine in the decision vector ``x = [a, kappa, sigma, s_1, ..., s_K]`` with zero
+    small-angle linearization error. Steering is recovered via ``atan(L * kappa)``.
 
     Args:
         nominal_accel: Nominal longitudinal acceleration (m/s^2).
@@ -144,63 +168,94 @@ def cbf_qp_safety_filter(
     """
     cfg = config or CBFShieldConfig()
     dtype = ego_state.dtype
-    dp, dv, has_valid = _select_critical_obstacle(
+    dp, dv, active = _select_top_k_obstacles(
         ego_state,
         agent_states,
         agent_valid,
         safe_distance_m=cfg.safe_distance_m,
         k1=cfg.k1,
+        max_constraints=cfg.max_constraints,
     )
-
+    k = dp.shape[0]
+    wheelbase = jnp.asarray(cfg.bicycle.wheelbase, dtype=dtype)
     heading = ego_state[2]
     speed = ego_state[3]
     e_par = jnp.stack([jnp.cos(heading), jnp.sin(heading)], axis=0)
     e_perp = jnp.stack([-jnp.sin(heading), jnp.cos(heading)], axis=0)
 
-    h = jnp.dot(dp, dp) - jnp.asarray(cfg.safe_distance_m**2, dtype=dtype)
-    h_dot = 2.0 * jnp.dot(dp, dv)
-    c_a_raw = 2.0 * jnp.dot(dp, e_par)
-    c_d_raw = 2.0 * (speed * speed / cfg.bicycle.wheelbase) * jnp.dot(dp, e_perp)
-    b_raw = -(2.0 * jnp.dot(dv, dv) + cfg.k1 * h_dot + cfg.k0 * h)
+    h = jnp.sum(dp**2, axis=-1) - jnp.asarray(cfg.safe_distance_m**2, dtype=dtype)
+    h_dot = 2.0 * jnp.sum(dp * dv, axis=-1)
+    c_a_raw = 2.0 * (dp @ e_par)
+    c_kappa_raw = 2.0 * (speed * speed) * (dp @ e_perp)
+    b_raw = -(2.0 * jnp.sum(dv**2, axis=-1) + cfg.k1 * h_dot + cfg.k0 * h)
 
     zero = jnp.asarray(0.0, dtype=dtype)
-    row_scale = jnp.maximum(jnp.asarray(1.0, dtype=dtype), safe_hypot(c_a_raw, c_d_raw))
-    c_a = jnp.where(has_valid, c_a_raw / row_scale, zero)
-    c_d = jnp.where(has_valid, c_d_raw / row_scale, zero)
-    b_cbf = jnp.where(has_valid, b_raw / row_scale, jnp.asarray(-1.0, dtype=dtype))
+    row_scale = jnp.maximum(jnp.asarray(1.0, dtype=dtype), safe_hypot(c_a_raw, c_kappa_raw))
+    c_a = jnp.where(active, c_a_raw / row_scale, zero)
+    c_kappa = jnp.where(active, c_kappa_raw / row_scale, zero)
+    b_cbf = jnp.where(active, b_raw / row_scale, jnp.asarray(-1.0, dtype=dtype))
 
-    q_mat = jnp.diag(
-        jnp.array(
-            [cfg.accel_weight, cfg.steer_weight, cfg.slack_quad_weight, 0.0],
-            dtype=dtype,
-        )
-    )
-    q_vec = jnp.stack(
+    kappa_nom = jnp.tan(jnp.asarray(nominal_steer, dtype=dtype)) / wheelbase
+    kappa_max = jnp.tan(jnp.asarray(cfg.bicycle.max_steering_angle, dtype=dtype)) / wheelbase
+    kappa_weight = cfg.steer_weight * (cfg.bicycle.wheelbase**2)
+
+    q_diag = jnp.concatenate(
         [
-            -cfg.accel_weight * jnp.asarray(nominal_accel, dtype=dtype),
-            -cfg.steer_weight * jnp.asarray(nominal_steer, dtype=dtype),
-            jnp.asarray(cfg.slack_linear_weight, dtype=dtype),
-            zero,
+            jnp.array([cfg.accel_weight, kappa_weight, cfg.slack_quad_weight], dtype=dtype),
+            jnp.zeros((k,), dtype=dtype),
+        ]
+    )
+    q_mat = jnp.diag(q_diag)
+    q_vec = jnp.concatenate(
+        [
+            jnp.stack(
+                [
+                    -cfg.accel_weight * jnp.asarray(nominal_accel, dtype=dtype),
+                    -kappa_weight * kappa_nom,
+                    jnp.asarray(cfg.slack_linear_weight, dtype=dtype),
+                ]
+            ),
+            jnp.zeros((k,), dtype=dtype),
+        ]
+    )
+    eq_matrix = jnp.concatenate(
+        [
+            c_a[:, None],
+            c_kappa[:, None],
+            jnp.ones((k, 1), dtype=dtype),
+            -jnp.eye(k, dtype=dtype),
         ],
-        axis=0,
+        axis=1,
     )
-    eq_matrix = jnp.stack(
-        [c_a, c_d, jnp.asarray(1.0, dtype=dtype), jnp.asarray(-1.0, dtype=dtype)]
-    )[None, :]
-    eq_rhs = jnp.array([b_cbf], dtype=dtype)
-    lower = jnp.array(
-        [-cfg.bicycle.max_acceleration, -cfg.bicycle.max_steering_angle, 0.0, 0.0],
-        dtype=dtype,
+    lower = jnp.concatenate(
+        [
+            jnp.stack(
+                [
+                    jnp.asarray(-cfg.bicycle.max_acceleration, dtype=dtype),
+                    -kappa_max,
+                    zero,
+                ]
+            ),
+            jnp.zeros((k,), dtype=dtype),
+        ]
     )
-    upper = jnp.array(
-        [cfg.bicycle.max_acceleration, cfg.bicycle.max_steering_angle, jnp.inf, jnp.inf],
-        dtype=dtype,
+    upper = jnp.concatenate(
+        [
+            jnp.stack(
+                [
+                    jnp.asarray(cfg.bicycle.max_acceleration, dtype=dtype),
+                    kappa_max,
+                    jnp.asarray(jnp.inf, dtype=dtype),
+                ]
+            ),
+            jnp.full((k,), jnp.inf, dtype=dtype),
+        ]
     )
 
     problem = QuadraticProgram(
         linear=q_vec,
         eq_matrix=eq_matrix,
-        eq_rhs=eq_rhs,
+        eq_rhs=b_cbf,
         lower=lower,
         upper=upper,
         quadratic=q_mat,
@@ -208,7 +263,8 @@ def cbf_qp_safety_filter(
     method = PrimalDualQP(max_iterations=cfg.qp_max_iterations, polish=True)
     solution = solve_qp(problem, method=method)
     primal = solution.fields["primal"]
-    return primal[0], primal[1], is_successful(solution.status)
+    safe_steer = jnp.arctan(wheelbase * primal[1])
+    return primal[0], safe_steer, is_successful(solution.status)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -277,7 +333,6 @@ def _build_piecewise_jerk_matrices(
     """Assemble static Hessian ``Q`` and kinematic equality matrix ``A``."""
     n_vars = 3 * horizon
     dt = config.dt
-    # Hessian Q: tiny regularizer on s, speed tracking on v, accel + jerk on a.
     diag_s = jnp.full((horizon,), _REG_EPS, dtype=dtype)
     diag_v = jnp.full((horizon,), config.speed_weight, dtype=dtype)
     q_a = jnp.eye(horizon, dtype=dtype) * config.accel_weight
@@ -291,18 +346,15 @@ def _build_piecewise_jerk_matrices(
     q_mat = q_mat.at[horizon : 2 * horizon, horizon : 2 * horizon].set(jnp.diag(diag_v))
     q_mat = q_mat.at[2 * horizon :, 2 * horizon :].set(q_a)
 
-    # Equalities A x = b: s_0 = 0, v_0 = v_init, trapezoidal s_{k+1}, Euler v_{k+1}.
     n_eq = 2 * horizon
     a_mat = jnp.zeros((n_eq, n_vars), dtype=dtype)
     a_mat = a_mat.at[0, 0].set(1.0)
     a_mat = a_mat.at[1, horizon].set(1.0)
     idx = jnp.arange(horizon - 1)
-    # Position dynamics rows [2 .. H]: s_{k+1} - s_k - dt*v_k - 0.5*dt^2*a_k = 0
     a_mat = a_mat.at[2 + idx, idx + 1].set(1.0)
     a_mat = a_mat.at[2 + idx, idx].set(-1.0)
     a_mat = a_mat.at[2 + idx, horizon + idx].set(-dt)
     a_mat = a_mat.at[2 + idx, 2 * horizon + idx].set(-0.5 * dt * dt)
-    # Velocity dynamics rows [H+1 .. 2H-1]: v_{k+1} - v_k - dt*a_k = 0
     row_v = horizon + 1 + idx
     a_mat = a_mat.at[row_v, horizon + idx + 1].set(1.0)
     a_mat = a_mat.at[row_v, horizon + idx].set(-1.0)
@@ -370,8 +422,6 @@ def solve_piecewise_jerk_speed_qp(
     )
     b_vec = jnp.zeros((2 * horizon,), dtype=dtype).at[1].set(v0)
 
-    # Guarantee feasibility even under sudden close cut-ins by lower-bounding
-    # the longitudinal upper corridor by the full-braking trajectory.
     min_brake_s = _min_braking_positions(v0, horizon, cfg.dt, cfg.max_accel)
     upper_s = jnp.maximum(lead_s - cfg.safe_distance_m, min_brake_s)
     lower = jnp.concatenate(
@@ -444,6 +494,38 @@ class SelectiveMRMGuard:
         return decision.rejected_mask[0]
 
 
+def _validate_mrm_calibration_inputs(
+    confs_np: np.ndarray,
+    losses_np: np.ndarray,
+    *,
+    alpha: float,
+    delta: float,
+) -> None:
+    """Enforce shape, finiteness, ``[0, 1]`` range, and Hoeffding RCPS sample floor."""
+    if confs_np.ndim != 1 or losses_np.ndim != 1 or confs_np.shape != losses_np.shape:
+        msg = (
+            f"calibration_confidences and calibration_losses must be 1-D with matching shape, "
+            f"got {confs_np.shape} and {losses_np.shape}"
+        )
+        raise ValueError(msg)
+    if not (np.all(np.isfinite(confs_np)) and np.all(np.isfinite(losses_np))):
+        msg = "calibration_confidences and calibration_losses must be finite"
+        raise ValueError(msg)
+    if np.any((confs_np < 0.0) | (confs_np > 1.0)) or np.any((losses_np < 0.0) | (losses_np > 1.0)):
+        msg = "calibration_confidences and calibration_losses must lie in [0, 1]"
+        raise ValueError(msg)
+    conformal_min = minimum_calibration_size(alpha=alpha)
+    hoeffding_min = math.ceil(math.log(1.0 / delta) / (2.0 * alpha * alpha))
+    required_n = max(conformal_min, hoeffding_min)
+    if confs_np.shape[0] < required_n:
+        msg = (
+            f"Calibration set has {confs_np.shape[0]} samples, below required "
+            f"minimum_calibration_size / Hoeffding RCPS floor = {required_n} "
+            f"(alpha={alpha}, delta={delta})"
+        )
+        raise ValueError(msg)
+
+
 def calibrate_mrm_guard(
     *,
     calibration_confidences: jax.Array,
@@ -452,12 +534,14 @@ def calibrate_mrm_guard(
     delta: float = 0.1,
     num_grid_points: int = 51,
     mrm_deceleration: float = 4.0,
+    require_beats_random: bool = False,
 ) -> SelectiveMRMGuard:
-    """Calibrate a :class:`SelectiveMRMGuard` via ``opifex`` RCPS with sample-size guard.
+    """Calibrate a :class:`SelectiveMRMGuard` via ``opifex`` RCPS with fail-closed guards.
 
-    Enforces ``n >= minimum_calibration_size(alpha=alpha)`` before invoking
-    ``opifex.uncertainty.conformal.select_threshold_rcps`` so underfilled
-    calibration splits fail fast rather than emitting silent ``+inf`` thresholds.
+    Enforces finite ``[0, 1]`` inputs, the Hoeffding RCPS sample-size floor
+    ``ceil(ln(1 / delta) / (2 * alpha^2))``, and non-empty feasible threshold
+    attainment so underfilled, ``NaN``, or unachievable calibration sets fail fast
+    instead of silently disabling abstention.
 
     Args:
         calibration_confidences: 1-D calibration confidence scores ``(n,)`` in ``[0, 1]``.
@@ -466,40 +550,55 @@ def calibrate_mrm_guard(
         delta: Confidence failure probability in ``(0, 1)``.
         num_grid_points: Number of ascending candidate thresholds in ``[0, 1]``.
         mrm_deceleration: Braking deceleration magnitude (m/s^2) during MRM.
+        require_beats_random: If ``True``, also require selective AURC to strictly
+            beat the uncalibrated mean risk.
 
     Returns:
         Calibrated :class:`SelectiveMRMGuard`.
 
     Raises:
-        ValueError: If calibration arrays are underfilled, mismatched, or non-1D.
+        ValueError: If calibration inputs are invalid, underfilled, fail to achieve
+            the Hoeffding risk bound at any threshold, or fail the AURC check.
     """
-    confs = jnp.asarray(calibration_confidences, dtype=jnp.float32)
-    losses = jnp.asarray(calibration_losses, dtype=jnp.float32)
-    if confs.ndim != 1 or losses.ndim != 1 or confs.shape != losses.shape:
-        msg = (
-            f"calibration_confidences and calibration_losses must be 1-D with matching shape, "
-            f"got {confs.shape} and {losses.shape}"
-        )
-        raise ValueError(msg)
-    min_size = minimum_calibration_size(alpha=alpha)
-    if confs.shape[0] < min_size:
-        msg = (
-            f"Calibration set has {confs.shape[0]} samples, below "
-            f"minimum_calibration_size(alpha={alpha}) = {min_size}"
-        )
-        raise ValueError(msg)
-    validate_positive("mrm_deceleration", mrm_deceleration)
-
-    thresholds = jnp.linspace(0.0, 1.0, num_grid_points, dtype=jnp.float32)
-    # Selective loss l(x, tau) = loss(x) * 1[conf(x) >= tau] is monotonically non-increasing in tau.
-    accepted = confs[:, None] >= thresholds[None, :]
-    loss_matrix = losses[:, None] * accepted.astype(jnp.float32)
     rcps_config = RiskControlConfig(
         alpha=alpha,
         delta=delta,
         loss_name="mrm_selective_risk",
         monotonic=True,
     )
+    validate_positive("mrm_deceleration", mrm_deceleration)
+
+    confs_np = np.asarray(calibration_confidences, dtype=np.float64)
+    losses_np = np.asarray(calibration_losses, dtype=np.float64)
+    _validate_mrm_calibration_inputs(confs_np, losses_np, alpha=alpha, delta=delta)
+
+    confs = jnp.asarray(confs_np, dtype=jnp.float32)
+    losses = jnp.asarray(losses_np, dtype=jnp.float32)
+    if require_beats_random:
+        aurc = float(area_under_risk_coverage(confidences=confs, errors=losses))
+        mean_risk = float(jnp.mean(losses))
+        if not (aurc < mean_risk):
+            msg = (
+                f"Confidence ordering fails AURC warrant: "
+                f"AURC={aurc:.4f} >= mean_risk={mean_risk:.4f}"
+            )
+            raise ValueError(msg)
+
+    thresholds = jnp.linspace(0.0, 1.0, num_grid_points, dtype=jnp.float32)
+    accepted = confs[:, None] >= thresholds[None, :]
+    loss_matrix = losses[:, None] * accepted.astype(jnp.float32)
+    ucbs = hoeffding_upper_bound(
+        empirical_mean=jnp.mean(loss_matrix, axis=0),
+        n=losses.shape[0],
+        delta=delta,
+    )
+    if not bool(jnp.any(ucbs <= alpha)):
+        msg = (
+            f"No RCPS threshold satisfies the Hoeffding risk bound <= {alpha} "
+            f"(min UCB = {float(jnp.min(ucbs)):.4f})"
+        )
+        raise ValueError(msg)
+
     state = select_threshold_rcps(thresholds=thresholds, losses=loss_matrix, config=rcps_config)
     return SelectiveMRMGuard(
         confidence_threshold=state.threshold,
@@ -512,9 +611,9 @@ class MPCShieldPlannerConfig:
     """Configuration for :class:`DifferentiableMPCShieldPlanner`.
 
     Attributes:
-        horizon_steps: Rollout horizon length.
+        horizon_steps: Rollout horizon length ``H >= 2``.
         idm: Nominal longitudinal/route IDM parameters.
-        cbf: Higher-order CBF-QP safety filter parameters.
+        cbf: Higher-order multi-obstacle CBF-QP safety filter parameters.
         mrm_guard: Optional calibrated RCPS selective-abstention guard.
         bicycle: Kinematic bicycle model parameters.
     """
@@ -526,14 +625,14 @@ class MPCShieldPlannerConfig:
     bicycle: BicycleModelConfig = field(default_factory=BicycleModelConfig)
 
     def __post_init__(self) -> None:
-        """Validate positive horizon."""
-        if self.horizon_steps < 1:
-            msg = f"horizon_steps must be >= 1, got {self.horizon_steps}"
+        """Validate horizon length."""
+        if self.horizon_steps < 2:
+            msg = f"horizon_steps must be >= 2, got {self.horizon_steps}"
             raise ValueError(msg)
 
 
 class DifferentiableMPCShieldPlanner:
-    """Closed-loop planner combining nominal route tracking, CBF-QP shield, and RCPS MRM."""
+    """Receding-horizon planner composing piecewise-jerk QP, CBF-QP shield, and RCPS MRM."""
 
     def __init__(self, config: MPCShieldPlannerConfig | None = None) -> None:
         """Initialize the shielded planner with static configuration."""
@@ -552,20 +651,59 @@ class DifferentiableMPCShieldPlanner:
                 bicycle=self.config.bicycle,
             )
         )
+        self._speed_qp_config = PiecewiseJerkSpeedConfig(
+            horizon_steps=self.config.horizon_steps,
+            dt=self.config.bicycle.dt,
+            max_speed=self.config.bicycle.max_velocity,
+            max_accel=self.config.bicycle.max_acceleration,
+            safe_distance_m=self.config.cbf.safe_distance_m,
+        )
+
+    def _plan_longitudinal_profile(
+        self,
+        obs: PlannerObservation,
+        nominal_accel: jax.Array,
+    ) -> jax.Array:
+        """Solve receding-horizon speed-QP accelerations along the corridor lead profile."""
+        cfg = self.config
+        dtype = obs.ego_state.dtype
+        gap, lead_speed, has_lead = closest_lead_gap_and_speed(
+            obs.ego_state,
+            obs.agent_states,
+            obs.agent_valid,
+            lateral_corridor_m=cfg.idm.lateral_corridor_m,
+            vehicle_length_m=DEFAULT_VEHICLE_LENGTH_M,
+        )
+        steps = jnp.arange(cfg.horizon_steps, dtype=dtype) * cfg.bicycle.dt
+        lead_s = jnp.where(
+            has_lead,
+            gap + jnp.maximum(lead_speed, jnp.asarray(0.0, dtype=dtype)) * steps,
+            jnp.full((cfg.horizon_steps,), _FREE_LEAD_HORIZON_M, dtype=dtype),
+        )
+        sol = solve_piecewise_jerk_speed_qp(
+            initial_speed=obs.ego_state[3],
+            target_speed=jnp.asarray(cfg.idm.target_speed, dtype=dtype),
+            lead_positions=lead_s,
+            config=self._speed_qp_config,
+        )
+        fallback_accels = jnp.full((cfg.horizon_steps,), nominal_accel, dtype=dtype)
+        return jnp.where(sol.converged, sol.accelerations, fallback_accels)
 
     def plan(self, obs: PlannerObservation) -> PlannerAction:
-        """Plan nominal controls, filter through CBF-QP, and apply RCPS MRM fallback.
+        """Plan via piecewise-jerk speed QP, filter through CBF-QP, and apply RCPS MRM.
 
         Args:
             obs: Current scene observation (including optional ``ego_uncertainty``).
 
         Returns:
-            Safe :class:`PlannerAction` with MRM fallback indicator.
+            Safe :class:`PlannerAction` with closed-loop Pure-Pursuit horizon rollout.
         """
         cfg = self.config
+        dtype = obs.ego_state.dtype
         nominal_action = self._nominal.plan(obs)
+        planned_accels = self._plan_longitudinal_profile(obs, nominal_action.acceleration)
         safe_a, safe_steer, _ = cbf_qp_safety_filter(
-            nominal_action.acceleration,
+            planned_accels[0],
             nominal_action.steering_angle,
             obs.ego_state,
             obs.agent_states,
@@ -573,7 +711,6 @@ class DifferentiableMPCShieldPlanner:
             config=cfg.cbf,
         )
 
-        dtype = obs.ego_state.dtype
         if cfg.mrm_guard is not None and obs.ego_uncertainty is not None:
             is_mrm = cfg.mrm_guard.should_abstain(obs.ego_uncertainty)
             mrm_a = jnp.asarray(-cfg.mrm_guard.mrm_deceleration, dtype=dtype)
@@ -587,14 +724,37 @@ class DifferentiableMPCShieldPlanner:
             )
             final_a = jnp.where(is_mrm, jnp.minimum(safe_a, mrm_a), safe_a)
             final_steer = jnp.where(is_mrm, mrm_steer, safe_steer)
+            horizon_accels = jnp.where(
+                is_mrm,
+                jnp.full((cfg.horizon_steps,), mrm_a, dtype=dtype),
+                planned_accels.at[0].set(final_a),
+            )
         else:
             is_mrm = jnp.asarray(False)
             final_a = safe_a
             final_steer = safe_steer
+            horizon_accels = planned_accels.at[0].set(final_a)
 
-        accels = jnp.full((cfg.horizon_steps,), final_a, dtype=dtype)
-        steers = jnp.full((cfg.horizon_steps,), final_steer, dtype=dtype)
-        traj = rollout_bicycle_controls(obs.ego_state, accels, steers, config=cfg.bicycle)
+        # Roll out closed-loop Pure-Pursuit steering across the planned speed-QP profile.
+        def _closed_loop_step(
+            state: jax.Array,
+            step_inputs: tuple[jax.Array, jax.Array],
+        ) -> tuple[jax.Array, jax.Array]:
+            step_idx, accel_k = step_inputs
+            pp_steer = pure_pursuit_steering(
+                state,
+                obs.route_waypoints,
+                obs.route_valid,
+                wheelbase=cfg.bicycle.wheelbase,
+                lookahead_distance=cfg.idm.lookahead_distance,
+                max_steering_angle=cfg.bicycle.max_steering_angle,
+            )
+            steer_k = jnp.where(step_idx == 0, final_steer, pp_steer)
+            next_state = bicycle_rollout_step(state, accel_k, steer_k, config=cfg.bicycle)
+            return next_state, next_state
+
+        step_indices = jnp.arange(cfg.horizon_steps, dtype=jnp.int32)
+        _, traj = jax.lax.scan(_closed_loop_step, obs.ego_state, (step_indices, horizon_accels))
         return PlannerAction(
             acceleration=final_a,
             steering_angle=final_steer,
