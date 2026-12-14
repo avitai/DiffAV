@@ -311,7 +311,7 @@ class TrajectoryDiffusionModel(nnx.Module):
                 grad = grad * scale
             return grad
 
-        @jax.custom_vjp
+        @jax.custom_jvp
         def _guided_update(x0: jax.Array, scale: jax.Array) -> jax.Array:
             grad = _clipped_grad(x0)
             safe_grad = jnp.where(jnp.isfinite(grad), grad, jnp.zeros_like(grad))
@@ -319,27 +319,27 @@ class TrajectoryDiffusionModel(nnx.Module):
             ok = jnp.all(jnp.isfinite(grad)) & jnp.all(jnp.isfinite(guided))
             return jnp.where(ok, guided, x0)
 
-        def _guided_update_fwd(
-            x0: jax.Array, scale: jax.Array
-        ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array]]:
+        def _guided_update_jvp(
+            primals: tuple[jax.Array, jax.Array],
+            tangents: tuple[jax.Array, jax.Array],
+        ) -> tuple[jax.Array, jax.Array]:
+            x0, scale = primals
+            t_x0, t_scale = tangents
             grad = _clipped_grad(x0)
             safe_grad = jnp.where(jnp.isfinite(grad), grad, jnp.zeros_like(grad))
             guided = x0 + scale * safe_grad
             ok = jnp.all(jnp.isfinite(grad)) & jnp.all(jnp.isfinite(guided))
-            return jnp.where(ok, guided, x0), (x0, ok, safe_grad, scale)
+            out = jnp.where(ok, guided, x0)
+            t_grad = jax.lax.cond(
+                ok,
+                lambda _: jax.jvp(_clipped_grad, (x0,), (t_x0,))[1],
+                lambda _: jnp.zeros_like(t_x0),
+                None,
+            )
+            t_delta = jnp.where(ok, t_scale * safe_grad + scale * t_grad, jnp.zeros_like(t_x0))
+            return out, t_x0 + t_delta
 
-        def _guided_update_bwd(
-            res: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
-            ct: jax.Array,
-        ) -> tuple[jax.Array, jax.Array]:
-            x0, ok, safe_grad, scale = res
-            _, vjp_fn = jax.vjp(_clipped_grad, x0)
-            (ct_grad_x0,) = vjp_fn(scale * ct)
-            safe_ct = jnp.where(ok & jnp.isfinite(ct_grad_x0), ct_grad_x0, jnp.zeros_like(x0))
-            ct_scale = jnp.where(ok, jnp.sum(ct * safe_grad), jnp.zeros_like(scale))
-            return ct + safe_ct, ct_scale
-
-        _guided_update.defvjp(_guided_update_fwd, _guided_update_bwd)
+        _guided_update.defjvp(_guided_update_jvp)
 
         annealing = self.noise_schedule.alphas_cumprod[jnp.asarray(t)]
         step_scale = jnp.asarray(guidance.scale, dtype=x_0_pred.dtype) * annealing

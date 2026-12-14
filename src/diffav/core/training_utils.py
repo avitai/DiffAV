@@ -51,7 +51,7 @@ def nan_safe_gradients(
 ) -> tuple[Any, jax.Array]:
     """Zero gradients when non-finite (NaN or +/-Inf) values appear in loss or gradients.
 
-    JIT-compatible: uses double-``jnp.where`` instead of Python branching so both
+    JIT-compatible: uses ``jnp.where`` instead of Python branching so both
     forward values and reverse-mode derivatives remain finite.
 
     Args:
@@ -65,17 +65,14 @@ def nan_safe_gradients(
     """
     grad_leaves = jax.tree_util.tree_leaves(grads)
 
-    has_nonfinite = ~jnp.isfinite(loss)
+    all_finite = jnp.isfinite(loss)
     for g in grad_leaves:
         if hasattr(g, "shape"):
-            has_nonfinite = has_nonfinite | jnp.any(~jnp.isfinite(g))
+            all_finite = all_finite & jnp.all(jnp.isfinite(g))
+    has_nonfinite = ~all_finite
 
-    def _sanitize_leaf(g: Any) -> Any:
-        if not hasattr(g, "shape"):
-            return g
-        zeros = jnp.zeros_like(g)
-        finite_g = jnp.where(jnp.isfinite(g), g, zeros)
-        return jnp.where(has_nonfinite, zeros, finite_g)
-
-    safe_grads = jax.tree_util.tree_map(_sanitize_leaf, grads)
+    safe_grads = jax.tree_util.tree_map(
+        lambda g: jnp.where(has_nonfinite, jnp.zeros_like(g), g) if hasattr(g, "shape") else g,
+        grads,
+    )
     return safe_grads, has_nonfinite
