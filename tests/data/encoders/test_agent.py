@@ -186,7 +186,7 @@ class TestAgentEncoder:
         num_agents = 4
         data = {
             "stacked_history": jnp.ones((2, num_agents, 128)),
-            "state/all/valid": jnp.ones((2, num_agents, 11), dtype=jnp.int64),
+            "state/all/valid": jnp.ones((2, num_agents, 11), dtype=jnp.int32),
         }
         batch = batch_ops.from_arrays(data)
         result = encoder(batch)

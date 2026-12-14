@@ -88,7 +88,7 @@ class TestEgoEncoder:
         data = {
             "stacked_history": jnp.ones((2, 4, 128)),
             "state/is_sdc": jnp.broadcast_to(jnp.array([1, 0, 0, 0]), (2, 4)),
-            "state/all/valid": jnp.ones((2, 4, 11), dtype=jnp.int64),
+            "state/all/valid": jnp.ones((2, 4, 11), dtype=jnp.int32),
         }
         batch = batch_ops.from_arrays(data)
         result = encoder(batch)

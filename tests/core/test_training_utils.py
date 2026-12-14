@@ -105,14 +105,36 @@ class TestNanSafeGradientsNanLoss:
         _, has_nan = nan_safe_gradients(loss, grads)
         assert bool(has_nan)
 
-    def test_inf_loss_does_not_trigger(self) -> None:
-        """Infinite (but not NaN) loss does not zero gradients (isnan vs isinf)."""
-        loss = jnp.array(float("inf"))
-        grads = {"w": jnp.ones((3,))}
-        safe_grads, _ = nan_safe_gradients(loss, grads)
-        # inf is not nan — behavior depends on implementation
-        # We just verify output is well-formed
-        assert safe_grads["w"].shape == grads["w"].shape
+    def test_inf_loss_zeros_gradients(self) -> None:
+        """Non-finite (+/-inf) loss zeros gradients and sets has_nan to True."""
+        for bad_loss in (float("inf"), float("-inf")):
+            loss = jnp.array(bad_loss)
+            grads = {"w": jnp.ones((3,)), "b": jnp.ones((2,))}
+            safe_grads, has_nan = nan_safe_gradients(loss, grads)
+            assert bool(has_nan)
+            assert jnp.all(safe_grads["w"] == 0.0)
+            assert jnp.all(safe_grads["b"] == 0.0)
+
+    def test_inf_grad_zeros_all_gradients(self) -> None:
+        """Non-finite (+/-inf) in any gradient leaf zeros all gradients."""
+        for bad_val in (float("inf"), float("-inf")):
+            loss = jnp.array(1.0)
+            grads = {"w": jnp.array([1.0, bad_val, 3.0]), "b": jnp.ones((2,))}
+            safe_grads, has_nan = nan_safe_gradients(loss, grads)
+            assert bool(has_nan)
+            assert jnp.all(safe_grads["w"] == 0.0)
+            assert jnp.all(safe_grads["b"] == 0.0)
+
+    def test_vjp_is_finite_under_nonfinite_grad_leaf(self) -> None:
+        """Double-where keeps reverse-mode gradients finite when a leaf is non-finite."""
+
+        def _sum_safe(w: jax.Array) -> jax.Array:
+            safe, _ = nan_safe_gradients(jnp.array(1.0), {"w": w})
+            return jnp.sum(safe["w"])
+
+        cotangent = jax.grad(_sum_safe)(jnp.array([1.0, float("nan"), float("inf")]))
+        assert bool(jnp.all(jnp.isfinite(cotangent)))
+        assert jnp.all(cotangent == 0.0)
 
 
 # ---------------------------------------------------------------------------

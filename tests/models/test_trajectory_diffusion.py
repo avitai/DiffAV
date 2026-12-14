@@ -757,6 +757,40 @@ class TestGuidance:
         )
         assert jnp.array_equal(plain_step, guided_step)
 
+    def test_nonfinite_reward_gradient_has_finite_vjp(self) -> None:
+        """Guarded guidance keeps reverse-mode gradients finite under NaN guidance."""
+        model = _make_model()
+        _, ctx = _sample_data()
+        key = jax.random.key(0)
+        x0 = jnp.full((ctx.shape[0], model.config.future_steps, model.config.state_dim), -1.0)
+        bad_guidance = GuidanceSpec(reward_fn=lambda x: jnp.sum(jnp.sqrt(x)), scale=10.0)
+
+        def _plain_sum(x_in: jax.Array) -> jax.Array:
+            return jnp.sum(model.p_sample_step(x_in, 1, ctx, key=key))
+
+        def _bad_guided_sum(x_in: jax.Array) -> jax.Array:
+            return jnp.sum(model.p_sample_step(x_in, 1, ctx, key=key, guidance=bad_guidance))
+
+        plain_grad = jax.grad(_plain_sum)(x0)
+        bad_grad = jax.grad(_bad_guided_sum)(x0)
+        assert bool(jnp.all(jnp.isfinite(bad_grad)))
+        assert_forward_error(
+            bad_grad,
+            plain_grad,
+            condition=2.0,
+            what="nonfinite guidance fallback VJP matches unguided p_sample_step VJP",
+        )
+
+        # Smooth quadratic guidance preserves non-trivial finite derivatives through guidance.
+        smooth_guidance = GuidanceSpec(reward_fn=lambda x: -0.5 * jnp.sum(x**2), scale=0.2)
+
+        def _smooth_guided_sum(x_in: jax.Array) -> jax.Array:
+            return jnp.sum(model.p_sample_step(x_in, 1, ctx, key=key, guidance=smooth_guidance))
+
+        smooth_grad = jax.grad(_smooth_guided_sum)(x0)
+        assert bool(jnp.all(jnp.isfinite(smooth_grad)))
+        assert not bool(jnp.allclose(smooth_grad, plain_grad))
+
     def test_guided_sampling_jit_compatible(self) -> None:
         """Guidance compiles under jit and keeps its directional effect.
 

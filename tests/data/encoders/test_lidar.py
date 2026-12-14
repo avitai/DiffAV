@@ -88,7 +88,7 @@ class TestLiDAREncoder:
         data = {
             "lidar/points": jnp.zeros((2, 128, 3)),
             "lidar/features": jnp.zeros((2, 128, 2)),
-            "lidar/valid": jnp.ones((2, 128), dtype=jnp.int64),
+            "lidar/valid": jnp.ones((2, 128), dtype=jnp.int32),
         }
         batch = batch_ops.from_arrays(data)
         result = encoder(batch)
