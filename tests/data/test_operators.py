@@ -217,7 +217,7 @@ class TestAgentNormalizationOperator:
             "state/all/bbox_yaw": jnp.zeros((2, num_agents, num_steps)),
             "state/all/velocity_x": jnp.ones((2, num_agents, num_steps)),
             "state/all/velocity_y": jnp.zeros((2, num_agents, num_steps)),
-            "state/all/valid": jnp.ones((2, num_agents, num_steps), dtype=jnp.int64),
+            "state/all/valid": jnp.ones((2, num_agents, num_steps), dtype=jnp.int32),
             "state/is_sdc": jnp.broadcast_to(jnp.array([1, 0]), (2, 2)),
         }
         batch = batch_ops.from_arrays(data)
@@ -236,7 +236,7 @@ class TestAgentNormalizationOperator:
             "state/all/bbox_yaw": jnp.array([[0.0], [0.0]]),
             "state/all/velocity_x": jnp.zeros((2, 1)),
             "state/all/velocity_y": jnp.zeros((2, 1)),
-            "state/all/valid": jnp.ones((2, 1), dtype=jnp.int64),
+            "state/all/valid": jnp.ones((2, 1), dtype=jnp.int32),
             "state/is_sdc": jnp.array([1, 0]),
         }
         data2 = dict(data1)
@@ -309,11 +309,11 @@ class TestMapCroppingOperator:
         n_points = 10
         data = {
             "roadgraph_samples/xyz": jnp.zeros((2, n_points, 3)),
-            "roadgraph_samples/valid": jnp.ones((2, n_points, 1), dtype=jnp.int64),
+            "roadgraph_samples/valid": jnp.ones((2, n_points, 1), dtype=jnp.int32),
             "roadgraph_samples/id": jnp.broadcast_to(
                 jnp.arange(n_points).reshape(1, -1, 1), (2, n_points, 1)
             ),
-            "roadgraph_samples/type": jnp.ones((2, n_points, 1), dtype=jnp.int64),
+            "roadgraph_samples/type": jnp.ones((2, n_points, 1), dtype=jnp.int32),
             "roadgraph_samples/dir": jnp.zeros((2, n_points, 3)),
             "state/is_sdc": jnp.ones((2, 1), dtype=jnp.int32),
             "state/all/x": jnp.zeros((2, 1, 1)),
@@ -325,6 +325,25 @@ class TestMapCroppingOperator:
         result = op(batch)
         assert result.batch_size == 2
         assert result.data["roadgraph_samples/valid"].shape == (2, n_points, 1)
+
+    def test_apply_preserves_valid_dtype_without_x64_warning(
+        self, sample_data: dict[str, Any]
+    ) -> None:
+        """Cropping preserves input valid-mask dtype without JAX int64 truncation warnings."""
+        import warnings
+
+        int32_data = dict(sample_data)
+        int32_data["roadgraph_samples/valid"] = np.asarray(
+            sample_data["roadgraph_samples/valid"], dtype=np.int32
+        )
+        config = MapCroppingConfig(crop_radius=50.0, current_step_idx=0)
+        op = MapCroppingOperator(config, rngs=nnx.Rngs(0))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", UserWarning)
+            result = op.apply(Element(data=int32_data)).data
+        truncation = [w for w in caught if "Explicitly requested dtype int64" in str(w.message)]
+        assert truncation == []
+        assert result["roadgraph_samples/valid"].dtype == jnp.int32
 
 
 class TestTemporalStackingOperator:

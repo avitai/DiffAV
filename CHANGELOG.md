@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Upgrade Avitai sibling dependencies to closed minor ranges: `substrax>=0.1.45,<0.1.46`,
   `calibrax>=0.1.30,<0.1.31`, `datarax>=0.1.18,<0.1.19`,
   `avitai-artifex>=0.1.19,<0.1.20`, and `opifex>=0.2.21,<0.2.22`, with `flax>=0.12.12`,
-  `google-crc32c>=1.7`, `optax>=0.2.9`, `jax>=0.11.1,<0.11.2`, `deptry>=0.25.1` and
+  `flatbuffers>=25.12`, `google-crc32c>=1.8`, `optax>=0.2.9`, `jax>=0.11.1,<0.11.2`,
+  `deptry>=0.25.1` and
   `utilifex>=0.1.1,<0.2.0` in `dev`, `tf-keras>=2.20.0` in `wod`, and
   `substrax[notebooks,testing]>=0.1.45,<0.1.46` in `test`. Rename the `[gpu]` optional
   extra to `[cuda12]` and replace deprecated `XLA_PYTHON_CLIENT_MEM_FRACTION` settings
@@ -139,6 +140,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Declare `flatbuffers>=25.12` in core runtime dependencies so `jax.export.Exported`
+  serialization works without `diffav[wod]`, guard `nan_safe_gradients` and
+  `build_optimizer` (`optax.apply_if_finite`) against both `NaN` and `±Inf` values,
+  preserve finite reverse-mode derivatives when guidance gradients are non-finite via
+  a custom VJP in `TrajectoryDiffusionModel._apply_guidance`, preserve input mask dtypes
+  in `MapCroppingOperator` without `int64` truncation warnings, and isolate cloned
+  device buffers via `nnx.clone(..., arrays=True)`.
 - Gate all-`False` `scene_token_valid` cross-attention outputs and gradients to exact
   zero in `FactorizedSceneBackbone`, exclude invalid polyline slots from `MapEncoder`
   EGNN adjacency graphs, mask padded tokens across all `SceneFusionOperator` fusion

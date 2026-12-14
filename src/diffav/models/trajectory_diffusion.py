@@ -299,18 +299,51 @@ class TrajectoryDiffusionModel(nnx.Module):
             ),
             potential_fn=lambda x0, _ctx: guidance.reward_fn(self._denormalize_states(x0)),
         )
-        grad = ext.potential_grad(x_0_pred, {"sample": x_0_pred})
-        if guidance.grad_clip is not None:
-            grad_norm = safe_norm(grad.reshape(-1))
-            clip_val = jnp.asarray(guidance.grad_clip, dtype=grad.dtype)
-            over = grad_norm > clip_val
-            safe_denom = jnp.where(over, grad_norm, clip_val)
-            scale = jnp.where(over, safe_divide(clip_val, safe_denom), jnp.ones_like(grad_norm))
-            grad = grad * scale
+
+        def _clipped_grad(x0: jax.Array) -> jax.Array:
+            grad = ext.potential_grad(x0, {"sample": x0})
+            if guidance.grad_clip is not None:
+                grad_norm = safe_norm(grad.reshape(-1))
+                clip_val = jnp.asarray(guidance.grad_clip, dtype=grad.dtype)
+                over = grad_norm > clip_val
+                safe_denom = jnp.where(over, grad_norm, clip_val)
+                scale = jnp.where(over, safe_divide(clip_val, safe_denom), jnp.ones_like(grad_norm))
+                grad = grad * scale
+            return grad
+
+        @jax.custom_vjp
+        def _guided_update(x0: jax.Array, scale: jax.Array) -> jax.Array:
+            grad = _clipped_grad(x0)
+            safe_grad = jnp.where(jnp.isfinite(grad), grad, jnp.zeros_like(grad))
+            guided = x0 + scale * safe_grad
+            ok = jnp.all(jnp.isfinite(grad)) & jnp.all(jnp.isfinite(guided))
+            return jnp.where(ok, guided, x0)
+
+        def _guided_update_fwd(
+            x0: jax.Array, scale: jax.Array
+        ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array]]:
+            grad = _clipped_grad(x0)
+            safe_grad = jnp.where(jnp.isfinite(grad), grad, jnp.zeros_like(grad))
+            guided = x0 + scale * safe_grad
+            ok = jnp.all(jnp.isfinite(grad)) & jnp.all(jnp.isfinite(guided))
+            return jnp.where(ok, guided, x0), (x0, ok, safe_grad, scale)
+
+        def _guided_update_bwd(
+            res: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+            ct: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            x0, ok, safe_grad, scale = res
+            _, vjp_fn = jax.vjp(_clipped_grad, x0)
+            (ct_grad_x0,) = vjp_fn(scale * ct)
+            safe_ct = jnp.where(ok & jnp.isfinite(ct_grad_x0), ct_grad_x0, jnp.zeros_like(x0))
+            ct_scale = jnp.where(ok, jnp.sum(ct * safe_grad), jnp.zeros_like(scale))
+            return ct + safe_ct, ct_scale
+
+        _guided_update.defvjp(_guided_update_fwd, _guided_update_bwd)
+
         annealing = self.noise_schedule.alphas_cumprod[jnp.asarray(t)]
         step_scale = jnp.asarray(guidance.scale, dtype=x_0_pred.dtype) * annealing
-        guided = x_0_pred + step_scale * grad
-        return jnp.where(jnp.all(jnp.isfinite(guided)), guided, x_0_pred)
+        return _guided_update(x_0_pred, step_scale)
 
     def p_sample_step(
         self,

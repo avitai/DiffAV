@@ -27,7 +27,7 @@ def _wod_motion_spec() -> dict[str, jax.ShapeDtypeStruct]:
     """Element spec mirroring what WODSource emits: no LiDAR, no camera."""
     num_agents, num_steps, n_rg = 4, 91, 50
     f32 = jnp.float32
-    i64 = jnp.int64
+    i64 = np.int64
     return {
         "state/all/x": jax.ShapeDtypeStruct((num_agents, num_steps), f32),
         "state/all/y": jax.ShapeDtypeStruct((num_agents, num_steps), f32),
@@ -414,13 +414,13 @@ class TestSceneTokenizer:
                 "state/all/bbox_yaw": jax.random.normal(keys[2], (num_agents, num_steps)),
                 "state/all/velocity_x": jax.random.normal(keys[3], (num_agents, num_steps)),
                 "state/all/velocity_y": jax.random.normal(keys[4], (num_agents, num_steps)),
-                "state/all/valid": jnp.ones((num_agents, num_steps), dtype=jnp.int64),
+                "state/all/valid": jnp.ones((num_agents, num_steps), dtype=jnp.int32),
                 "state/is_sdc": jnp.array([1, 0, 0, 0]),
                 "roadgraph_samples/xyz": jax.random.normal(keys[5], (n_rg, 3)),
                 "roadgraph_samples/dir": jnp.zeros((n_rg, 3)),
-                "roadgraph_samples/type": jnp.ones((n_rg, 1), dtype=jnp.int64),
+                "roadgraph_samples/type": jnp.ones((n_rg, 1), dtype=jnp.int32),
                 "roadgraph_samples/id": jnp.repeat(jnp.arange(5), 10).reshape(-1, 1),
-                "roadgraph_samples/valid": jnp.ones((n_rg, 1), dtype=jnp.int64),
+                "roadgraph_samples/valid": jnp.ones((n_rg, 1), dtype=jnp.int32),
                 "lidar/points": jnp.zeros((128, 3)),
                 "camera/images": jnp.zeros((5, 32, 32, 3)),
             }

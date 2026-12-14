@@ -252,8 +252,8 @@ def build_dpo_arm(
         ``reference`` are independent clones; ``reference`` is the frozen KL
         anchor.
     """
-    policy = nnx.clone(model)
-    reference = nnx.clone(model)
+    policy = nnx.clone(model, arrays=True)
+    reference = nnx.clone(model, arrays=True)
     optimizer = create_optimizer(
         policy,
         OptimizerConfig(

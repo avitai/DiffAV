@@ -88,7 +88,7 @@ class TestCameraEncoder:
         """Operator __call__ works with datarax Batch."""
         data = {
             "camera/images": jnp.zeros((2, 5, 32, 32, 3)),
-            "camera/valid": jnp.ones((2, 5), dtype=jnp.int64),
+            "camera/valid": jnp.ones((2, 5), dtype=jnp.int32),
         }
         batch = batch_ops.from_arrays(data)
         result = encoder(batch)

@@ -113,10 +113,11 @@ def build_optimizer(config: TrainingConfig) -> optax.GradientTransformation:
         decay_steps=config.total_steps,
         end_value=config.peak_learning_rate * config.final_lr_fraction,
     )
-    return optax.chain(
+    base_tx = optax.chain(
         optax.clip_by_global_norm(config.gradient_clip),
         optax.adamw(learning_rate=schedule, weight_decay=config.weight_decay),
     )
+    return optax.apply_if_finite(base_tx, max_consecutive_errors=10)
 
 
 def _train_step(

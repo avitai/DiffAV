@@ -143,6 +143,27 @@ class TestBuildOptimizer:
         update_leaf = jnp.asarray(jax.tree_util.tree_leaves(updates)[0])
         assert update_leaf.shape == (3,)
 
+    def test_skips_nonfinite_gradients_without_corrupting_state(self) -> None:
+        """Non-finite (+/-inf, NaN) gradients leave optimizer state and params finite."""
+        config = TrainingConfig(
+            total_steps=100, peak_learning_rate=1e-2, warmup_steps=1, final_lr_fraction=0.1
+        )
+        tx = build_optimizer(config)
+        params = jnp.ones((3,))
+        state = tx.init(params)
+        # Take one finite step so Adam moments are non-zero, then feed +inf and NaN.
+        updates, state = tx.update(jnp.ones((3,)), state, params)
+        params = jax.tree.map(lambda p, u: p + u, params, updates)
+
+        for bad_grad in (
+            jnp.array([1.0, float("inf"), 1.0]),
+            jnp.array([float("nan"), 1.0, 1.0]),
+        ):
+            bad_updates, state = tx.update(bad_grad, state, params)
+            assert bool(jnp.all(jnp.asarray(bad_updates) == 0.0))
+            state_leaves = [leaf for leaf in jax.tree.leaves(state) if isinstance(leaf, jax.Array)]
+            assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in state_leaves)
+
 
 class TestMapConditionedTrainer:
     """Training loop: jitted step, EMA update, and periodic validation."""

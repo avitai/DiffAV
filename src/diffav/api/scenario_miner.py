@@ -471,7 +471,7 @@ class ScenarioMiner:
         Returns:
             The fine-tuned clone; the miner's own model stays untouched.
         """
-        expert = nnx.clone(self.model)
+        expert = nnx.clone(self.model, arrays=True)
         optimizer = create_optimizer(
             expert,
             OptimizerConfig(optimizer_type="adam", learning_rate=1e-4, gradient_clip_norm=1.0),

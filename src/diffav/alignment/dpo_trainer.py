@@ -212,7 +212,7 @@ def create_reference_model(
     Returns:
         Independent copy of the model.
     """
-    return nnx.clone(model)
+    return nnx.clone(model, arrays=True)
 
 
 def _compute_single_log_prob(

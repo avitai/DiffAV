@@ -105,11 +105,11 @@ class TestMapEncoder:
         n_points = 100
         data = {
             "roadgraph_samples/xyz": jnp.zeros((2, n_points, 3)),
-            "roadgraph_samples/type": jnp.ones((2, n_points, 1), dtype=jnp.int64),
+            "roadgraph_samples/type": jnp.ones((2, n_points, 1), dtype=jnp.int32),
             "roadgraph_samples/id": jnp.broadcast_to(
                 jnp.repeat(jnp.arange(10), 10).reshape(1, -1, 1), (2, n_points, 1)
             ),
-            "roadgraph_samples/valid": jnp.ones((2, n_points, 1), dtype=jnp.int64),
+            "roadgraph_samples/valid": jnp.ones((2, n_points, 1), dtype=jnp.int32),
             "roadgraph_samples/dir": jnp.zeros((2, n_points, 3)),
         }
         batch = batch_ops.from_arrays(data)

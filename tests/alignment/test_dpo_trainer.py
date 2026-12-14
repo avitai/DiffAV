@@ -154,6 +154,22 @@ class TestCreateReferenceModel:
         ref = create_reference_model(small_diffusion_model)
         assert isinstance(ref, TrajectoryDiffusionModel)
 
+    def test_clone_owns_distinct_buffers_safe_for_donation(
+        self, small_diffusion_model: TrajectoryDiffusionModel
+    ) -> None:
+        """Cloned reference model does not alias policy buffers under donate_argnums."""
+        ref = create_reference_model(small_diffusion_model)
+        policy_leaf = jax.tree.leaves(nnx.state(small_diffusion_model, nnx.Param))[0]
+        ref_leaf = jax.tree.leaves(nnx.state(ref, nnx.Param))[0]
+
+        @jax.jit(donate_argnums=(0,))
+        def _donate_first(a: jax.Array, b: jax.Array) -> jax.Array:
+            return a + b
+
+        # Fails with INVALID_ARGUMENT if policy_leaf and ref_leaf alias the same buffer.
+        out = _donate_first(policy_leaf, ref_leaf)
+        assert bool(jnp.all(jnp.isfinite(out)))
+
 
 # ---------------------------------------------------------------------------
 # Log-prob computation

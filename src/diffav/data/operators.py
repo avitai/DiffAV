@@ -183,8 +183,8 @@ class MapCroppingOperator(OperatorModule):
         dy = xyz[:, 1] - ego_y
         dist = safe_hypot(dx, dy)
 
-        within_radius = (dist <= self._cfg.crop_radius).astype(jnp.int64)
         existing_valid = jnp.asarray(data[ROADGRAPH_VALID]).flatten()
+        within_radius = (dist <= self._cfg.crop_radius).astype(existing_valid.dtype)
         return element.update_data(
             {ROADGRAPH_VALID: (existing_valid * within_radius).reshape(-1, 1)}
         )
