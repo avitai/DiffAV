@@ -22,7 +22,11 @@ from artifex.generative_models.training.rl.rewards import CompositeReward, Rewar
 from substrax.math import safe_norm
 
 from diffav.core.constants import WOD_STEP_DURATION_SECONDS
-from diffav.core.geometry import mean_offroad_penalty, wrap_angle
+from diffav.core.geometry import (
+    mean_offroad_penalty,
+    pairwise_collision_penalty,
+    wrap_angle,
+)
 from diffav.core.stl import Always, And, ApproxMethod, Eventually, minish, Predicate, STLFormula
 from diffav.core.types import ScenarioType
 from diffav.physics.kinematics import BicycleModelConfig, BicycleModelConstraint
@@ -59,44 +63,15 @@ class SafetyRewardConfig:
                 raise ValueError(msg)
 
 
-def _compute_collision_penalty(
-    trajectories: jax.Array,
-    threshold: float,
-) -> jax.Array:
-    """Compute pairwise collision penalty for a single scene.
-
-    Args:
-        trajectories: Shape ``(num_agents, future_steps, 4)``.
-        threshold: Minimum safe distance (metres).
-
-    Returns:
-        Scalar collision penalty (non-negative).
-    """
-    positions = trajectories[:, :, :2]
-    num_agents = positions.shape[0]
-
-    # Pairwise distances: (A, A, T)
-    diff = positions[:, None, :, :] - positions[None, :, :, :]
-    dist = safe_norm(diff, axis=-1)
-
-    # Soft penalty: max(0, threshold - dist)^2
-    penalty = jnp.maximum(0.0, threshold - dist) ** 2
-
-    # Zero out self-pairs
-    not_self = ~jnp.eye(num_agents, dtype=bool)[:, :, None]
-    penalty = jnp.where(not_self, penalty, 0.0)
-
-    # Mean over all pairs and timesteps
-    return jnp.sum(penalty) / jnp.maximum(num_agents * (num_agents - 1) * positions.shape[1], 1.0)
-
-
 class CollisionReward:
     """Pairwise agent distance penalty, negated (higher = safer).
 
     Input shape: ``(batch, num_agents, future_steps, 4)``.
     Output shape: ``(batch,)``.
 
-    Math: ``-mean(max(0, threshold - dist)^2)`` per sample.
+    Math: ``-mean(max(0, threshold - dist)^2)`` per sample. Uses centre-to-centre
+    distance by default or rounded-OBB signed clearance when ``box_dimensions``
+    is supplied via ``**kwargs``.
     """
 
     def __init__(self, threshold: float = 2.0) -> None:
@@ -118,13 +93,32 @@ class CollisionReward:
         Args:
             samples: Trajectories ``(batch, num_agents, future_steps, 4)``.
             conditions: Unused, present for protocol compatibility.
-            **kwargs: Unused.
+            **kwargs: Optional ``box_dimensions`` ``(num_agents, 2)`` or
+                ``(batch, num_agents, 2)`` and ``valid_mask``.
 
         Returns:
             Collision rewards ``(batch,)``, non-positive.
         """
-        del conditions, kwargs
-        return -jax.vmap(lambda traj: _compute_collision_penalty(traj, self.threshold))(samples)
+        del conditions
+        box_dimensions = kwargs.get("box_dimensions")
+        valid_mask = kwargs.get("valid_mask")
+        if box_dimensions is not None and jnp.asarray(box_dimensions).ndim == 3:
+            return -jax.vmap(
+                lambda traj, dims: pairwise_collision_penalty(
+                    traj,
+                    self.threshold,
+                    valid_mask=valid_mask,
+                    box_dimensions=dims,
+                )
+            )(samples, box_dimensions)
+        return -jax.vmap(
+            lambda traj: pairwise_collision_penalty(
+                traj,
+                self.threshold,
+                valid_mask=valid_mask,
+                box_dimensions=box_dimensions,
+            )
+        )(samples)
 
 
 class KinematicReward:

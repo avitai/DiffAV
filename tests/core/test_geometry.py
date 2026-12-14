@@ -533,3 +533,60 @@ class TestAgentFrame:
         out = jax.vmap(to_agent_frame)(batched_traj, batched_pose)
         assert out.shape == (4, *_TRAJ.shape)
         assert jnp.allclose(out[0], to_agent_frame(_TRAJ, _POSE), atol=1e-6)
+
+
+class TestRoundedBoxDistancesCore:
+    """Unified sharp-OBB (0.0), WOSAC rounded-OBB (0.7), and capsule (1.0) SDF in core."""
+
+    @pytest.mark.parametrize("crf", [0.0, 0.7, 1.0])
+    def test_separated_square_and_rect_exact_sign_and_dual_ad(self, crf: float) -> None:
+        """Positive clearance at crf in {0.0, 0.7, 1.0} with finite grad and jvp."""
+        from diffav.core.geometry import compute_rounded_box_distances
+
+        centers = jnp.array([[0.0, 0.0], [10.0, 0.0]], dtype=jnp.float32)
+        headings = jnp.array([0.0, 0.0], dtype=jnp.float32)
+        valid = jnp.array([True, True])
+
+        sq_dims = jnp.array([[2.0, 2.0], [2.0, 2.0]], dtype=jnp.float32)
+        sq_dist = compute_rounded_box_distances(
+            centers, headings, sq_dims, valid, corner_rounding_factor=crf
+        )
+        assert_forward_error(
+            sq_dist,
+            np.array([8.0, 8.0], dtype=np.float64),
+            condition=2.0,
+            what=f"square box clearance at crf={crf}",
+        )
+
+        rect_dims = jnp.array([[4.0, 2.0], [4.0, 2.0]], dtype=jnp.float32)
+        rect_dist = compute_rounded_box_distances(
+            centers, headings, rect_dims, valid, corner_rounding_factor=crf
+        )
+        assert_forward_error(
+            rect_dist,
+            np.array([6.0, 6.0], dtype=np.float64),
+            condition=2.0,
+            what=f"rectangular box clearance at crf={crf}",
+        )
+
+        grad_c = jax.grad(
+            lambda c: jnp.sum(
+                compute_rounded_box_distances(
+                    c, headings, rect_dims, valid, corner_rounding_factor=crf
+                )
+            )
+        )(centers)
+        _, jvp_c = jax.jvp(
+            lambda c: compute_rounded_box_distances(
+                c, headings, rect_dims, valid, corner_rounding_factor=crf
+            ),
+            (centers,),
+            (jnp.ones_like(centers),),
+        )
+        assert bool(jnp.all(jnp.isfinite(grad_c)))
+        assert bool(jnp.all(jnp.isfinite(jvp_c)))
+
+        solo = compute_rounded_box_distances(
+            centers[:1], headings[:1], rect_dims[:1], valid[:1], corner_rounding_factor=crf
+        )
+        assert float(solo[0]) > 1e5

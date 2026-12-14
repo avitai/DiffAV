@@ -386,3 +386,26 @@ class TestValidityAwarePhysics:
             np.asarray(grad_origin),
             np.array([0.0, 0.0], dtype=np.float32),
         )
+
+    def test_obb_collision_loss_respects_box_dimensions_and_differentiates(self) -> None:
+        """Supplying box_dimensions uses rounded-OBB clearance rather than centre distance."""
+        loss_fn = DiffAVPhysicsLoss(DiffAVPhysicsConfig(collision_threshold=1.0))
+        # Two vehicles 3.5 m apart longitudinally: centre dist 3.5 > 1.0 (0 centre loss),
+        # but with 5.0 m length they overlap by 1.5 m -> strictly positive OBB collision loss!
+        t = jnp.arange(6, dtype=jnp.float32) * 0.1
+        a0 = jnp.stack([5.0 * t, jnp.zeros_like(t), jnp.zeros_like(t), jnp.full_like(t, 5.0)], -1)
+        a1 = jnp.stack(
+            [3.5 + 5.0 * t, jnp.zeros_like(t), jnp.zeros_like(t), jnp.full_like(t, 5.0)], -1
+        )
+        traj = jnp.stack([a0, a1], axis=0)
+        box_dims = jnp.array([[5.0, 2.0], [5.0, 2.0]], dtype=jnp.float32)
+
+        _, centre_comp = loss_fn.compute_loss(traj, epoch=0)
+        _, obb_comp = loss_fn.compute_loss(traj, epoch=0, box_dimensions=box_dims)
+        assert float(centre_comp["collision_loss"]) == 0.0
+        assert float(obb_comp["collision_loss"]) > 0.0
+
+        grad = jax.grad(lambda tr: loss_fn.compute_loss(tr, epoch=0, box_dimensions=box_dims)[0])(
+            traj
+        )
+        assert bool(jnp.all(jnp.isfinite(grad)))

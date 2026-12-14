@@ -395,3 +395,27 @@ class TestSafetyReward:
         collision_score = reward(collision_trajectories)
         # Safe should score higher (less negative) than collision
         assert float(jnp.mean(safe_score)) > float(jnp.mean(collision_score))
+
+    def test_safety_reward_accepts_box_dimensions_for_obb_clearance(self) -> None:
+        """Passing box_dimensions evaluates rounded-OBB clearance in CollisionReward."""
+        reward = SafetyReward(
+            SafetyRewardConfig(
+                collision_threshold=1.0,
+                collision_weight=1.0,
+                kinematic_weight=0.0,
+                boundary_weight=0.0,
+                comfort_weight=0.0,
+            )
+        )
+        t = jnp.arange(6, dtype=jnp.float32) * 0.1
+        a0 = jnp.stack([5.0 * t, jnp.zeros_like(t), jnp.zeros_like(t), jnp.full_like(t, 5.0)], -1)
+        a1 = jnp.stack(
+            [3.5 + 5.0 * t, jnp.zeros_like(t), jnp.zeros_like(t), jnp.full_like(t, 5.0)], -1
+        )
+        batch = jnp.stack([a0, a1], axis=0)[None]  # (1, 2, 6, 4)
+        box_dims = jnp.array([[5.0, 2.0], [5.0, 2.0]], dtype=jnp.float32)
+
+        centre_score = reward(batch)
+        obb_score = reward(batch, box_dimensions=box_dims)
+        assert float(centre_score[0]) == 0.0
+        assert float(obb_score[0]) < 0.0
