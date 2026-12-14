@@ -10,6 +10,7 @@ source code docstrings.
 | [Core](#core) | Domain types, constants, and shared configuration validators |
 | [Data](#data) | WOD ingestion, tokenization, parsing, and format conversion |
 | [Models](#models) | Trajectory diffusion model, trainer, and checkpointing |
+| [Planners](#planners) | Closed-loop ego planners, CBF-QP safety shield, and RCPS-calibrated MRM guard |
 | [Physics](#physics) | Kinematic constraints and physics-informed loss functions |
 | [Alignment](#alignment) | Reward functions, preference construction, DPO fine-tuning, and steering |
 | [Evaluation](#evaluation) | Motion metrics, realism metametric, runner, and dashboard |
@@ -45,7 +46,7 @@ Domain types, constants, and shared configuration validators.
 | [stl](core/stl.md) | Parallel masked Signal Temporal Logic quantitative robustness operators |
 | [config](core/config.md) | Shared configuration field validators |
 | [constants](core/constants.md) | WOD/WOSAC constants, scenario-dict keys, and estimator configs |
-| [geometry](core/geometry.md) | Signed road-edge distance, `RoadEdges`, off-road penalties, and guarded 3rd-order Frenet conversions |
+| [geometry](core/geometry.md) | Signed road-edge distance, `RoadEdges`, rounded-OBB/capsule signed clearances, collision penalties, and guarded 3rd-order Frenet conversions |
 | [training_utils](core/training_utils.md) | NaN-safe gradient filtering |
 
 ## Data
@@ -72,6 +73,17 @@ Trajectory generation models, physics-informed training loop, and checkpointing.
 | [trainer](models/trainer.md) | `TrajectoryTrainer` — physics-informed training loop with adaptive weighting |
 | [checkpointing](models/checkpointing.md) | `DiffAVCheckpointManager` — Orbax-backed model state persistence |
 
+## Planners
+
+Pure-JAX closed-loop ego planners, safety filters, and risk-controlled minimum-risk maneuver guards.
+
+| Module | Description |
+|--------|-------------|
+| [protocol](planners/protocol.md) | `ClosedLoopPlanner`, `PlannerObservation`, `PlannerAction`, kinematic bicycle rollout, and Pure-Pursuit tracking |
+| [idm](planners/idm.md) | `IDMRoutePlanner` — Intelligent Driver Model longitudinal control with Pure-Pursuit path tracking |
+| [pdm_closed](planners/pdm_closed.md) | `PDMClosedPlanner` — multi-proposal lateral/longitudinal planner with differentiable rollout scoring |
+| [mpc_shield](planners/mpc_shield.md) | `DifferentiableMPCShieldPlanner`, multi-obstacle slack-lifted `cbf_qp_safety_filter`, `solve_piecewise_jerk_speed_qp`, and `SelectiveMRMGuard` |
+
 ## Physics
 
 Kinematic vehicle constraints and composite physics-informed loss functions.
@@ -92,7 +104,7 @@ Safety reward functions, DPO preference construction, and trajectory alignment t
 | [dpo_trainer](alignment/dpo_trainer.md) | `DPOAlignmentTrainer` — Diffusion-DPO with Monte Carlo log-probability estimation |
 | [scenario_steering](alignment/scenario_steering.md) | `ScenarioSteeringTrainer` — ranked-DPO steering toward a target scenario type |
 | [steering_spine](alignment/steering_spine.md) | `sample_and_score`, `build_steering_pairs` — shared candidate scoring and gating |
-| [weight_soup](alignment/weight_soup.md) | `make_weight_soup` — parameter interpolation between base and steering expert |
+| [weight_soup](alignment/weight_soup.md) | `make_weight_soup`, `make_rewarded_soup`, `simplex_grid` — 2-way and N-model parameter interpolation |
 
 ## Evaluation
 
@@ -104,6 +116,7 @@ Motion metrics, WOSAC-style realism scoring, batch orchestration, and reporting.
 | [estimators](evaluation/estimators.md) | WOSAC histogram/Bernoulli log-likelihood estimators |
 | [wosac_metametric](evaluation/wosac_metametric.md) | `WosacMetametric` — per-feature realism scoring vs the 2025 config |
 | [wosac_oracle](evaluation/wosac_oracle.md) | Hermetic subprocess oracle protocol for external WOSAC verification |
+| [promotion](evaluation/promotion.md) | `evaluate_candidate_promotion`, `BinaryGuardrailSpec`, `ContinuousMetricSpec`, `pareto_nondominated_indices` — paired statistical promotion and rollback gates |
 | [runner](evaluation/runner.md) | `EvaluationRunner` and the `TrajectorySampler` model seam |
 | [dashboard](evaluation/dashboard.md) | `MetricsDashboard` — CSV/HTML table export via calibrax |
 

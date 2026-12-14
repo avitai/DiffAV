@@ -226,6 +226,11 @@ nav:
           - trajectory_diffusion: api/models/trajectory_diffusion.md
           - checkpointing: api/models/checkpointing.md
           - trainer: api/models/trainer.md
+      - Planners:
+          - protocol: api/planners/protocol.md
+          - idm: api/planners/idm.md
+          - pdm_closed: api/planners/pdm_closed.md
+          - mpc_shield: api/planners/mpc_shield.md
       - Physics:
           - kinematics: api/physics/kinematics.md
           - losses: api/physics/losses.md
@@ -241,6 +246,7 @@ nav:
           - estimators: api/evaluation/estimators.md
           - wosac_metametric: api/evaluation/wosac_metametric.md
           - wosac_oracle: api/evaluation/wosac_oracle.md
+          - promotion: api/evaluation/promotion.md
           - runner: api/evaluation/runner.md
           - dashboard: api/evaluation/dashboard.md
       - Occupancy:
