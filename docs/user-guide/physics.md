@@ -158,7 +158,7 @@ repository:
 |-----------|------|---------|
 | `AdaptiveWeightScheduler` | `opifex.core.physics.losses` | Weight scheduling |
 | `create_optimizer` | `substrax.optim` | Optimizer creation |
-| `ErrorRecoveryManager` | `opifex.core.training.components.recovery` | NaN detection |
+| `apply_if_finite` | `optax` | Non-finite gradient step guarding |
 
 The trainer can also profile step FLOPs via calibrax's `FlopsCounter`
 when `TrainerConfig.profile_flops` is enabled.

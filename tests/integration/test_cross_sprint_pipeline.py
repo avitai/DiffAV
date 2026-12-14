@@ -160,8 +160,9 @@ class TestDataToMetricsPipeline:
 class TestSdkGeneratesEvaluableScenarios:
     """Verify that SDK-generated scenarios can be fed directly into EvaluationRunner."""
 
+    @staticmethod
     @pytest.fixture(scope="class")
-    def miner(self) -> ScenarioMiner:
+    def miner() -> ScenarioMiner:
         """Create a small ScenarioMiner with minimal config.
 
         Returns:

@@ -7,7 +7,10 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
+from flax import nnx
 
+from diffav.alignment.dpo_trainer import DPOAlignmentConfig, DPOAlignmentTrainer
 from diffav.core.geometry import (
     cartesian_to_frenet,
     FrenetReferencePoint,
@@ -16,6 +19,12 @@ from diffav.core.geometry import (
 )
 from diffav.core.stl import Always, And, Eventually, Predicate
 from diffav.evaluation.wosac_metametric import compute_rounded_box_distances
+from diffav.models.trainer import TrainerConfig, TrajectoryTrainer
+from diffav.models.trajectory_diffusion import (
+    DiffusionScheduleConfig,
+    TrajectoryDiffusionConfig,
+    TrajectoryDiffusionModel,
+)
 from diffav.physics.kinematics import BicycleModelConstraint, compute_kinematic_features
 
 
@@ -91,3 +100,61 @@ def test_bench_bicycle_and_frenet_primitives(benchmark: Any) -> None:
     _kernel(traj).block_until_ready()
     out = benchmark(lambda: _kernel(traj).block_until_ready())
     assert bool(jnp.isfinite(out))
+
+
+def _small_diffusion_config() -> TrajectoryDiffusionConfig:
+    """Small diffusion config matching the historical trainer regression workload."""
+    return TrajectoryDiffusionConfig(
+        hidden_dim=32,
+        num_blocks=2,
+        num_temporal_layers=1,
+        num_social_layers=1,
+        num_heads=2,
+        future_steps=8,
+        num_agents_max=5,
+        schedule=DiffusionScheduleConfig(num_timesteps=10),
+        context_dim=16,
+        state_dim=4,
+    )
+
+
+def test_bench_trajectory_trainer_step(benchmark: Any) -> None:
+    """Benchmark JIT-compiled TrajectoryTrainer.compute_train_step on named hardware."""
+    model = TrajectoryDiffusionModel(
+        _small_diffusion_config(), rngs=nnx.Rngs(params=jax.random.key(0))
+    )
+    trajectories = jnp.ones((4, 8, 4))
+    scene_ctx = jnp.ones((4, 16))
+    step_key = jax.random.key(1)
+    with TrajectoryTrainer(model, TrainerConfig(num_epochs=1, log_interval=50)) as trainer:
+        jitted = nnx.jit(trainer.compute_train_step)
+        jitted(trainer.model, trainer.optimizer, trajectories, scene_ctx, step_key, 0)[
+            0
+        ].block_until_ready()
+        loss = benchmark(
+            lambda: jitted(trainer.model, trainer.optimizer, trajectories, scene_ctx, step_key, 0)[
+                0
+            ].block_until_ready()
+        )
+    assert bool(jnp.isfinite(loss))
+
+
+def test_bench_dpo_trainer_step(benchmark: Any) -> None:
+    """Benchmark JIT-compiled DPOAlignmentTrainer.compute_dpo_step on named hardware."""
+    model = TrajectoryDiffusionModel(
+        _small_diffusion_config(), rngs=nnx.Rngs(params=jax.random.key(0))
+    )
+    optimizer = nnx.Optimizer(model, optax.adam(1e-4), wrt=nnx.Param)
+    trainer = DPOAlignmentTrainer(model, optimizer, config=DPOAlignmentConfig(reference_free=True))
+    jitted = nnx.jit(trainer.compute_dpo_step)
+    batch = {
+        "chosen": jnp.ones((2, 4, 8, 4)),
+        "rejected": jnp.zeros((2, 4, 8, 4)),
+        "scene_contexts": jnp.ones((2, 4, 16)),
+    }
+    step_key = jax.random.key(2)
+    jitted(trainer.model, trainer.optimizer, batch, step_key)[0].block_until_ready()
+    loss = benchmark(
+        lambda: jitted(trainer.model, trainer.optimizer, batch, step_key)[0].block_until_ready()
+    )
+    assert bool(jnp.isfinite(loss))

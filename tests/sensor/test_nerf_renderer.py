@@ -62,8 +62,9 @@ def test_config_validates_far_gt_near() -> None:
 class TestNeRFRenderer:
     """Tests for NeRFRenderer forward pass."""
 
+    @staticmethod
     @pytest.fixture(scope="class")
-    def renderer(self) -> NeRFRenderer:
+    def renderer() -> NeRFRenderer:
         """Create a small NeRFRenderer for fast testing."""
         cfg = NeRFRendererConfig(
             height=4,
