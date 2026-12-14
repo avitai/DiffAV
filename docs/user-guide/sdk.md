@@ -12,7 +12,8 @@ from flax import nnx
 
 from diffav.api import MinerConfig, create_scenario_miner
 
-config = MinerConfig(model_path="checkpoints/wod-mini")
+# Default model_path="" initializes random weights; pass a checkpoint path to load trained weights
+config = MinerConfig()
 miner = create_scenario_miner(config, rngs=nnx.Rngs(0))
 
 # 1. Generate scenarios
