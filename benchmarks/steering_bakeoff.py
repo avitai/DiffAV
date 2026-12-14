@@ -39,6 +39,7 @@ from diffav.alignment.steering_spine import candidate_offroad_fractions
 from diffav.api.config import MinerConfig, Scenario
 from diffav.api.scenario_miner import create_scenario_miner
 from diffav.core.geometry import RoadEdges
+from diffav.evaluation.promotion import pareto_nondominated_indices
 from diffav.evaluation.wosac_metametric import (
     compute_metametric_features,
     sim_validity_from_log,
@@ -226,12 +227,53 @@ def run_steering_bakeoff(config: BakeoffConfig) -> list[BakeoffCell]:
             feasibility,
         )
 
-    _write_report(cells, config.output_dir)
+    write_report(cells, config.output_dir)
     return cells
 
 
-def _write_report(cells: list[BakeoffCell], output_dir: Path) -> Path:
-    """Write the bake-off table as CSV + HTML via calibrax."""
+def pareto_front_cells(cells: list[BakeoffCell]) -> list[BakeoffCell]:
+    """Return the non-dominated cells maximizing adversariality/realism and minimizing offroad.
+
+    Args:
+        cells: Evaluated bake-off grid cells.
+
+    Returns:
+        Subset of ``cells`` on the 3-objective Pareto skyline.
+    """
+    if not cells:
+        return []
+    objectives = np.array(
+        [[cell.adversariality, cell.realism, cell.feasibility] for cell in cells],
+        dtype=np.float64,
+    )
+    front_indices = pareto_nondominated_indices(
+        objectives,
+        higher_is_better=(True, True, False),
+    )
+    return [cells[idx] for idx in front_indices]
+
+
+def write_report(cells: list[BakeoffCell], output_dir: Path) -> Path:
+    """Write the bake-off table as CSV and HTML via calibrax with Pareto skyline tags.
+
+    Args:
+        cells: Evaluated bake-off grid cells.
+        output_dir: Parent directory where the ``steering/`` report folder is created.
+
+    Returns:
+        Path to the created ``steering/`` report directory.
+    """
+    pareto_indices = set(
+        pareto_nondominated_indices(
+            np.array(
+                [[cell.adversariality, cell.realism, cell.feasibility] for cell in cells],
+                dtype=np.float64,
+            ),
+            higher_is_better=(True, True, False),
+        )
+        if cells
+        else ()
+    )
     points = tuple(
         Point(
             name=f"{cell.strategy.value}@{cell.strength:.2f}",
@@ -242,9 +284,10 @@ def _write_report(cells: list[BakeoffCell], output_dir: Path) -> Path:
                 "realism": Metric(value=cell.realism),
                 "feasibility": Metric(value=cell.feasibility),
                 "strength": Metric(value=cell.strength),
+                "is_pareto": Metric(value=1.0 if idx in pareto_indices else 0.0),
             },
         )
-        for cell in cells
+        for idx, cell in enumerate(cells)
     )
     run = Run(points=points)
     report_dir = output_dir / "steering"
