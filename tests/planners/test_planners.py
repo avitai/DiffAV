@@ -333,7 +333,12 @@ class TestCBFQPAndPiecewiseJerkAndMRM:
         assert sol.accelerations.shape == (cfg.horizon_steps,)
         # Kinematic consistency: v_{k+1} = v_k + dt * a_k
         v_next = sol.speeds[:-1] + cfg.dt * sol.accelerations[:-1]
-        assert jnp.allclose(sol.speeds[1:], v_next, atol=1e-2)
+        assert_forward_error(
+            sol.speeds[1:],
+            np.asarray(v_next, dtype=np.float64),
+            condition=200.0,
+            what="piecewise-jerk speed QP kinematic consistency",
+        )
         # Longitudinal clearance: s_k <= lead_s_k - safe_distance
         assert bool(jnp.all(sol.positions <= lead_s - cfg.safe_distance_m + 5e-2))
 
@@ -422,3 +427,149 @@ class TestCBFQPAndPiecewiseJerkAndMRM:
         action = unguarded.plan(_obs(ego_speed=6.0))
         assert not bool(action.is_fallback_mrm)
         assert action.planned_trajectory.shape == (6, 4)
+
+    def test_mrm_guard_rejects_underfilled_hoeffding_nan_and_unachievable_risk(self) -> None:
+        """RCPS guard enforces Hoeffding floor, [0,1] finiteness, and fail-closed risk."""
+        # Hoeffding floor at alpha=0.1, delta=0.1 is ceil(ln(10)/0.02) = 116 > 50.
+        with pytest.raises(ValueError, match="Hoeffding"):
+            calibrate_mrm_guard(
+                calibration_confidences=jnp.linspace(0.0, 1.0, 50, dtype=jnp.float32),
+                calibration_losses=jnp.zeros((50,), dtype=jnp.float32),
+                alpha=0.1,
+                delta=0.1,
+            )
+        # NaN losses must raise rather than silently returning threshold=0.0.
+        with pytest.raises(ValueError, match="finite"):
+            calibrate_mrm_guard(
+                calibration_confidences=jnp.linspace(0.0, 1.0, 140, dtype=jnp.float32),
+                calibration_losses=jnp.full((140,), jnp.nan, dtype=jnp.float32),
+                alpha=0.1,
+                delta=0.1,
+            )
+        # Losses outside [0, 1] violate Hoeffding boundedness.
+        with pytest.raises(ValueError, match=r"\[0, 1\]"):
+            calibrate_mrm_guard(
+                calibration_confidences=jnp.linspace(0.0, 1.0, 140, dtype=jnp.float32),
+                calibration_losses=jnp.full((140,), 1.5, dtype=jnp.float32),
+                alpha=0.1,
+                delta=0.1,
+            )
+        # Constant conf=1.0, loss=1.0 cannot meet alpha = 0.1 at any threshold -> must fail closed.
+        with pytest.raises(ValueError, match="No RCPS threshold"):
+            calibrate_mrm_guard(
+                calibration_confidences=jnp.ones((140,), dtype=jnp.float32),
+                calibration_losses=jnp.ones((140,), dtype=jnp.float32),
+                alpha=0.1,
+                delta=0.1,
+            )
+        # Inverted confidences fail optional selective_aurc < mean_risk warrant.
+        confs = jnp.linspace(0.0, 1.0, 140, dtype=jnp.float32)
+        inverted_losses = (confs > 0.92).astype(jnp.float32)
+        with pytest.raises(ValueError, match="AURC"):
+            calibrate_mrm_guard(
+                calibration_confidences=confs,
+                calibration_losses=inverted_losses,
+                alpha=0.25,
+                delta=0.1,
+                require_beats_random=True,
+            )
+
+    def test_multi_obstacle_exact_curvature_cbf_and_receding_horizon_tracking(self) -> None:
+        """CBF-QP handles multiple obstacles simultaneously with exact curvature kappa=tan(d)/L."""
+        # Two simultaneous close obstacles: one ahead (+x) and one ahead-left (+x, +y).
+        cfg = CBFShieldConfig(safe_distance_m=5.0, max_constraints=4)
+        ego = jnp.array([0.0, 0.0, 0.0, 10.0], dtype=jnp.float32)
+        agents = jnp.array(
+            [
+                [6.0, 0.0, 0.0, 0.0],
+                [5.5, 2.5, 0.0, 0.0],
+            ],
+            dtype=jnp.float32,
+        )
+        valid = jnp.array([True, True])
+        safe_a, safe_d, ok = cbf_qp_safety_filter(
+            jnp.asarray(3.0, dtype=jnp.float32),
+            jnp.asarray(0.55, dtype=jnp.float32),
+            ego,
+            agents,
+            valid,
+            config=cfg,
+        )
+        assert bool(ok)
+        assert float(safe_a) < 0.0
+        # Steering left (+0.55 rad) toward the left obstacle must be damped/redirected.
+        assert float(safe_d) < 0.55
+
+        # Receding-horizon DifferentiableMPCShieldPlanner tracks a curved route instead of
+        # rolling out constant open-loop controls.
+        s_grid = jnp.linspace(0.0, 40.0, 41, dtype=jnp.float32)
+        curved_route = jnp.stack([s_grid, 0.02 * (s_grid**2)], axis=-1)
+        curved_obs = PlannerObservation(
+            ego_state=jnp.array([0.0, 0.0, 0.0, 8.0], dtype=jnp.float32),
+            route_waypoints=curved_route,
+            route_valid=jnp.ones((41,), dtype=bool),
+            agent_states=jnp.zeros((0, 4), dtype=jnp.float32),
+            agent_valid=jnp.zeros((0,), dtype=bool),
+        )
+        planner = DifferentiableMPCShieldPlanner(MPCShieldPlannerConfig(horizon_steps=12))
+        action = jax.jit(planner.plan)(curved_obs)
+        assert action.planned_trajectory.shape == (12, 4)
+        assert float(action.planned_trajectory[-1, 1]) > 0.5
+        assert bool(jnp.all(jnp.isfinite(action.planned_trajectory)))
+
+    def test_degenerate_routes_and_empty_agents_do_not_crash_or_leak(self) -> None:
+        """1-waypoint routes, all-invalid routes, and N=0 agents are safe across all planners."""
+        from diffav.planners.protocol import pure_pursuit_steering
+
+        ego = jnp.array([0.0, 0.0, 0.0, 5.0], dtype=jnp.float32)
+        zero_wp = pure_pursuit_steering(
+            ego,
+            jnp.zeros((0, 2), dtype=jnp.float32),
+            jnp.zeros((0,), dtype=bool),
+            wheelbase=2.7,
+            lookahead_distance=8.0,
+            max_steering_angle=0.7,
+        )
+        assert float(zero_wp) == 0.0
+
+        with pytest.raises(ValueError, match="max_constraints"):
+            CBFShieldConfig(max_constraints=0)
+
+        one_wp = pure_pursuit_steering(
+            ego,
+            jnp.array([[10.0, 2.0]], dtype=jnp.float32),
+            jnp.array([True]),
+            wheelbase=2.7,
+            lookahead_distance=8.0,
+            max_steering_angle=0.7,
+        )
+        assert bool(jnp.isfinite(one_wp))
+        assert float(one_wp) > 0.0
+
+        invalid_steer = pure_pursuit_steering(
+            ego,
+            jnp.array([[5.0, 10.0], [10.0, 10.0]], dtype=jnp.float32),
+            jnp.array([False, False]),
+            wheelbase=2.7,
+            lookahead_distance=8.0,
+            max_steering_angle=0.7,
+        )
+        assert float(invalid_steer) == 0.0
+
+        empty_obs = PlannerObservation(
+            ego_state=ego,
+            route_waypoints=jnp.array([[0.0, 0.0], [20.0, 0.0]], dtype=jnp.float32),
+            route_valid=jnp.array([True, True]),
+            agent_states=jnp.zeros((0, 4), dtype=jnp.float32),
+            agent_valid=jnp.zeros((0,), dtype=bool),
+        )
+        for planner in (
+            IDMRoutePlanner(IDMConfig(horizon_steps=6)),
+            PDMClosedPlanner(
+                PDMClosedConfig(target_speeds=(0.0, 8.0), lateral_offsets=(0.0,), horizon_steps=6)
+            ),
+            DifferentiableMPCShieldPlanner(MPCShieldPlannerConfig(horizon_steps=6)),
+        ):
+            act = planner.plan(empty_obs)
+            assert act.planned_trajectory.shape == (6, 4)
+            assert bool(jnp.all(jnp.isfinite(act.planned_trajectory)))

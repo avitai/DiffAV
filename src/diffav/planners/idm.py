@@ -24,7 +24,7 @@ from diffav.planners.protocol import (
 
 
 _NO_LEAD_GAP_M = 1e6
-_DEFAULT_VEHICLE_LENGTH_M = 4.5
+DEFAULT_VEHICLE_LENGTH_M = 4.5
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -70,7 +70,7 @@ class IDMConfig:
             raise ValueError(msg)
 
 
-def _closest_lead_gap_and_speed(
+def closest_lead_gap_and_speed(
     ego_state: jax.Array,
     agent_states: jax.Array,
     agent_valid: jax.Array,
@@ -78,8 +78,25 @@ def _closest_lead_gap_and_speed(
     lateral_corridor_m: float,
     vehicle_length_m: float,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Find the closest valid leading vehicle inside ego's longitudinal corridor."""
+    """Find the closest valid leading vehicle inside ego's longitudinal corridor.
+
+    Args:
+        ego_state: Ego state ``(4,)`` as ``[x, y, heading, speed]``.
+        agent_states: Surrounding agent states ``(N, 4)``.
+        agent_valid: Boolean validity mask ``(N,)``.
+        lateral_corridor_m: Half-width of ego longitudinal corridor (m).
+        vehicle_length_m: Nominal bumper-to-bumper vehicle length subtraction (m).
+
+    Returns:
+        Tuple ``(gap, lead_speed_along_ego, has_lead)`` for the nearest valid lead.
+    """
     dtype = ego_state.dtype
+    if agent_states.shape[0] == 0:
+        return (
+            jnp.asarray(_NO_LEAD_GAP_M, dtype=dtype),
+            jnp.asarray(0.0, dtype=dtype),
+            jnp.asarray(False),
+        )
     cos_h = jnp.cos(ego_state[2])
     sin_h = jnp.sin(ego_state[2])
     dx = agent_states[:, 0] - ego_state[0]
@@ -138,12 +155,12 @@ def idm_acceleration(
         -b_comf * jnp.tanh(v),
     )
 
-    gap, lead_speed, has_lead = _closest_lead_gap_and_speed(
+    gap, lead_speed, has_lead = closest_lead_gap_and_speed(
         ego_state,
         agent_states,
         agent_valid,
         lateral_corridor_m=config.lateral_corridor_m,
-        vehicle_length_m=_DEFAULT_VEHICLE_LENGTH_M,
+        vehicle_length_m=DEFAULT_VEHICLE_LENGTH_M,
     )
     delta_v = v - lead_speed
     braking_denom = 2.0 * safe_sqrt(a_max * b_comf)
