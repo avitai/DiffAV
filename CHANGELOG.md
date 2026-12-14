@@ -15,8 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Upgrade Avitai sibling dependencies to closed minor ranges: `substrax>=0.1.45,<0.1.46`,
-  `calibrax>=0.1.30,<0.1.31`, `datarax>=0.1.18,<0.1.19`,
-  `avitai-artifex>=0.1.19,<0.1.20`, and `opifex>=0.2.21,<0.2.22`, with `flax>=0.12.12`,
+  `calibrax>=0.1.31,<0.1.32`, `datarax>=0.1.19,<0.1.20`,
+  `avitai-artifex>=0.1.20,<0.1.21`, and `opifex>=0.2.23,<0.2.24`, with `flax>=0.12.12`,
   `flatbuffers>=25.12`, `google-crc32c>=1.8`, `optax>=0.2.9`, `jax>=0.11.1,<0.11.2`,
   `deptry>=0.25.1` and
   `utilifex>=0.1.1,<0.2.0` in `dev`, `tf-keras>=2.20.0` in `wod`, and
@@ -108,6 +108,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add on-manifold `SE(2)` trajectory smoothing (`smooth_se2_trajectory`, `SE2SmootherConfig`,
+  `SE2SmootherResult` in `diffav.planners.se2_smoother`) composing `opifex.geometry.algebra.SE2Group`
+  and `opifex.solvers.nonlinear_least_squares.LevenbergMarquardt` (`blockwise=True`, thin
+  Householder QR, optional Coleman-Li corridor bounds, and `ImplicitAdjoint` dual-mode AD),
+  and add Conformal Risk Control (`method="crc"` via `opifex.uncertainty.conformal.select_threshold_crc`)
+  to `calibrate_mrm_guard`.
 - Add pure-JAX closed-loop ego planners package (`diffav.planners`) with
   `ClosedLoopPlanner` protocol, `PlannerObservation`/`PlannerAction` PyTrees,
   kinematic bicycle rollout with actuator lag (`rollout_bicycle_controls`),

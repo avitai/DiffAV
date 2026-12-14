@@ -474,6 +474,28 @@ class TestCBFQPAndPiecewiseJerkAndMRM:
                 require_beats_random=True,
             )
 
+        # Conformal Risk Control (CRC) succeeds on n=50 where Hoeffding RCPS is underfilled.
+        small_confs = jnp.linspace(0.0, 1.0, 50, dtype=jnp.float32)
+        small_losses = (small_confs < 0.6).astype(jnp.float32)
+        crc_guard = calibrate_mrm_guard(
+            calibration_confidences=small_confs,
+            calibration_losses=small_losses,
+            alpha=0.1,
+            method="crc",
+        )
+        assert 0.4 <= float(crc_guard.confidence_threshold) <= 0.7
+        assert bool(crc_guard.should_abstain(jnp.asarray(4.0)))
+        assert not bool(crc_guard.should_abstain(jnp.asarray(0.05)))
+
+        # Infeasible CRC (constant conf=1.0, loss=1.0) fails closed.
+        with pytest.raises(ValueError, match="No CRC threshold"):
+            calibrate_mrm_guard(
+                calibration_confidences=jnp.ones((50,), dtype=jnp.float32),
+                calibration_losses=jnp.ones((50,), dtype=jnp.float32),
+                alpha=0.1,
+                method="crc",
+            )
+
     def test_multi_obstacle_exact_curvature_cbf_and_receding_horizon_tracking(self) -> None:
         """CBF-QP handles multiple obstacles simultaneously with exact curvature kappa=tan(d)/L."""
         # Two simultaneous close obstacles: one ahead (+x) and one ahead-left (+x, +y).
