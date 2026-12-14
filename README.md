@@ -65,7 +65,7 @@ An RL fine-tuning stage (DPO) optimizes the generator to produce scenarios that 
 ```
 src/diffav/
   core/         # Domain types, 3D FLU DrivingSceneBatch IR, Frenet math, masks, STL
-  data/         # Grain TFRecord loading and multi-modal scene tokenization
+  data/         # Datarax CRC32C TFRecord streaming and multi-modal scene tokenization
   models/       # Trajectory prediction model wrappers (diffusion)
   physics/      # Multi-class kinematics and constraint validation
   alignment/    # RL fine-tuning and STL rewards for scenario generation
@@ -83,7 +83,7 @@ DiffAV builds on six companion libraries in the Avitai JAX ecosystem:
 | Repository | Role | Key Components Used |
 |---|---|---|
 | [Substrax](https://github.com/avitai/substrax) | JAX runtime, numerics & checkpoints | Singularity-safe math (`substrax.math`), SPMD sharding, Orbax format-3 checkpoints, optimizers, managed environments, notebook tooling |
-| [Calibrax](https://github.com/avitai/calibrax) | Profiling, statistics & benchmarking | Roofline/FLOPs analysis, Pareto fronts, CI regression guards |
+| [Calibrax](https://github.com/avitai/calibrax) | Profiling, statistics & benchmarking | Roofline/FLOPs analysis, Pareto fronts, statistical verification |
 | [Datarax](https://github.com/avitai/datarax) | Data pipelines | Operators, cross-modal fusion operators, streaming sources |
 | [Artifex](https://github.com/avitai/artifex) | Generative models & RL | Diffusion schedules, DiT layers, EGNN, DPO/RL alignment trainers and constraint extensions |
 | [Opifex](https://github.com/avitai/opifex) | Scientific ML & physics | Adaptive physics-weight scheduling, multi-scale Fourier neural operators, neural primitives |

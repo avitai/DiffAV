@@ -143,10 +143,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Declare `flatbuffers>=25.12` in core runtime dependencies so `jax.export.Exported`
   serialization works without `diffav[wod]`, guard `nan_safe_gradients` and
   `build_optimizer` (`optax.apply_if_finite`) against both `NaN` and `±Inf` values,
-  preserve finite reverse-mode derivatives when guidance gradients are non-finite via
-  a custom VJP in `TrajectoryDiffusionModel._apply_guidance`, preserve input mask dtypes
-  in `MapCroppingOperator` without `int64` truncation warnings, and isolate cloned
-  device buffers via `nnx.clone(..., arrays=True)`.
+  preserve finite forward- and reverse-mode derivatives when guidance gradients are
+  non-finite via a custom JVP in `TrajectoryDiffusionModel._apply_guidance`, preserve
+  input mask dtypes in `MapCroppingOperator` without `int64` truncation warnings,
+  isolate cloned device buffers via `nnx.clone(..., arrays=True)`, and consolidate
+  trainer step benchmarks onto bare-metal CodSpeed (`codspeed.yml`) in place of the
+  variable-CPU `ubuntu-latest` wall-clock workflow.
 - Gate all-`False` `scene_token_valid` cross-attention outputs and gradients to exact
   zero in `FactorizedSceneBackbone`, exclude invalid polyline slots from `MapEncoder`
   EGNN adjacency graphs, mask padded tokens across all `SceneFusionOperator` fusion
