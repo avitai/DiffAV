@@ -267,8 +267,7 @@ class TrajectoryDiffusionModel(nnx.Module):
             return noise
         if pred_type == PredictionType.X0:
             return x_0
-        alpha_bar = self.noise_schedule.alphas_cumprod[t]
-        return jnp.sqrt(alpha_bar) * noise - jnp.sqrt(1.0 - alpha_bar) * x_0
+        return self.noise_schedule.predict_v(x_0, jnp.atleast_1d(t), noise)
 
     def _predict_x0_from_output(
         self, x_t: jax.Array, t: int | jax.Array, model_output: jax.Array
@@ -281,8 +280,7 @@ class TrajectoryDiffusionModel(nnx.Module):
             )
         if pred_type == PredictionType.X0:
             return model_output
-        alpha_bar = self.noise_schedule.alphas_cumprod[t]
-        return jnp.sqrt(alpha_bar) * x_t - jnp.sqrt(1.0 - alpha_bar) * model_output
+        return self.noise_schedule.predict_start_from_v(x_t, jnp.atleast_1d(t), model_output)
 
     def _apply_guidance(
         self,
@@ -515,19 +513,19 @@ class TrajectoryDiffusionModel(nnx.Module):
             loss = numerator / denominator
 
         alpha_bar_t = self.noise_schedule.alphas_cumprod[t]
-        loss = self._apply_snr_weighting(loss, alpha_bar_t)
+        loss = self._apply_snr_weighting(loss, t)
 
         return DiffusionLossOutputs(loss=loss, prediction=predicted, alpha_bar_t=alpha_bar_t)
 
-    def _apply_snr_weighting(self, loss: jax.Array, alpha_bar_t: jax.Array) -> jax.Array:
-        """Apply Min-SNR-gamma timestep weighting when configured."""
+    def _apply_snr_weighting(self, loss: jax.Array, t: int | jax.Array) -> jax.Array:
+        """Apply Min-SNR-gamma timestep weighting using float64-derived schedule SNR."""
         schedule = self.config.schedule
         if schedule.snr_gamma is None:
             return loss
-        snr = alpha_bar_t / jnp.maximum(1.0 - alpha_bar_t, 1e-12)
+        snr = self.noise_schedule.snr(jnp.asarray(t, dtype=jnp.int32))
         capped = jnp.minimum(snr, schedule.snr_gamma)
         if schedule.prediction_type == PredictionType.EPSILON:
-            weight = capped / snr
+            weight = safe_divide(capped, snr, fill_value=1.0)
         elif schedule.prediction_type == PredictionType.V:
             weight = capped / (snr + 1.0)
         else:

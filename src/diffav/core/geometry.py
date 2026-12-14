@@ -33,12 +33,6 @@ def _cross_2d(a: jax.Array, b: jax.Array) -> jax.Array:
     return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
 
 
-def _divide_no_nan(numerator: jax.Array, denominator: jax.Array) -> jax.Array:
-    """Elementwise division returning zero where the denominator is zero."""
-    safe = jnp.where(denominator == 0.0, 1.0, denominator)
-    return jnp.where(denominator == 0.0, 0.0, numerator / safe)
-
-
 def wrap_angle(angle: jax.Array) -> jax.Array:
     """Wrap angles into the principal range ``[-pi, pi]``.
 
@@ -155,7 +149,7 @@ def _signed_distance_chunk(
 
     # Relative coordinate of the point projection on each segment.
     # shape: (num_points, num_polylines, num_segments)
-    rel_t = _divide_no_nan(
+    rel_t = safe_divide(
         _dot_2d(start_to_point[..., :2], start_to_end[..., :2]),
         _dot_2d(start_to_end[..., :2], start_to_end[..., :2]),
     )

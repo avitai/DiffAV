@@ -1070,6 +1070,55 @@ class TestPredictionType:
         )
         assert jnp.array_equal(reconstructed, output)
 
+    def test_v_prediction_and_snr_weight_avoid_low_timestep_cancellation(self) -> None:
+        """v-prediction and Min-SNR-gamma avoid float32 (1 - alpha_bar) cancellation at t=0."""
+        beta_start = 1e-4
+        cfg = _small_config(
+            prediction_type="v",
+            beta_start=beta_start,
+            beta_end=0.02,
+            num_timesteps=1000,
+            snr_gamma=5.0,
+        )
+        model = _make_model(cfg)
+        x0 = jnp.ones((TEST_AGENTS, TEST_FUTURE, TEST_STATE_DIM), dtype=jnp.float32)
+        zeros = jnp.zeros_like(x0)
+        t0 = jnp.asarray(0, dtype=jnp.int32)
+
+        alpha_bar_64 = 1.0 - np.float64(beta_start)
+        sqrt_one_minus_64 = np.sqrt(1.0 - alpha_bar_64)
+        expected_target = np.full(x0.shape, -sqrt_one_minus_64, dtype=np.float64)
+
+        v_target = model._prediction_target(x0, zeros, t0)  # pyright: ignore[reportPrivateUsage]
+        x0_from_v = model._predict_x0_from_output(  # pyright: ignore[reportPrivateUsage]
+            zeros, t0, x0
+        )
+        assert_forward_error(
+            v_target,
+            expected_target,
+            condition=1.0,
+            what="v-prediction target at t=0 avoids 1 - alpha_bar cancellation",
+        )
+        assert_forward_error(
+            x0_from_v,
+            expected_target,
+            condition=1.0,
+            what="v-prediction x0 reconstruction at t=0 avoids 1 - alpha_bar cancellation",
+        )
+
+        snr_64 = alpha_bar_64 / (1.0 - alpha_bar_64)
+        expected_weight = np.float64(min(snr_64, 5.0) / (snr_64 + 1.0))
+        weighted = model._apply_snr_weighting(  # pyright: ignore[reportPrivateUsage]
+            jnp.asarray(1.0, dtype=jnp.float32),
+            t0,
+        )
+        assert_forward_error(
+            weighted,
+            expected_weight,
+            condition=2.0,
+            what="Min-SNR-gamma weight at t=0 avoids 1 - alpha_bar cancellation",
+        )
+
 
 class TestTemperatureSampling:
     """Low-temperature sampling: scale the reverse-step posterior noise by tau.
