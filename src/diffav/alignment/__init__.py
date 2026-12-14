@@ -39,7 +39,7 @@ from diffav.alignment.steering_spine import (
     CandidatePool,
     sample_and_score,
 )
-from diffav.alignment.weight_soup import make_weight_soup
+from diffav.alignment.weight_soup import make_rewarded_soup, make_weight_soup, simplex_grid
 
 
 __all__ = [
@@ -66,6 +66,8 @@ __all__ = [
     "candidate_offroad_fractions",
     "compute_scenario_reward",
     "create_reference_model",
+    "make_rewarded_soup",
     "make_weight_soup",
     "sample_and_score",
+    "simplex_grid",
 ]

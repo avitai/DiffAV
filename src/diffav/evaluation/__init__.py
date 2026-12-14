@@ -45,6 +45,15 @@ from diffav.evaluation.metrics import (
     SimAgentMetricsConfig,
     SimAgentMetricsResult,
 )
+from diffav.evaluation.promotion import (
+    BinaryGuardrailEvaluation,
+    BinaryGuardrailSpec,
+    CandidatePromotionReport,
+    ContinuousMetricEvaluation,
+    ContinuousMetricSpec,
+    evaluate_candidate_promotion,
+    pareto_nondominated_indices,
+)
 from diffav.evaluation.runner import EvaluationRunner, TrajectorySampler
 from diffav.evaluation.wosac_metametric import (
     compute_metametric_features,
@@ -111,5 +120,12 @@ __all__ = [
     "ValidationEvalConfig",
     "ValidationMetrics",
     "ValidationScene",
+    "BinaryGuardrailEvaluation",
+    "BinaryGuardrailSpec",
+    "CandidatePromotionReport",
+    "ContinuousMetricEvaluation",
+    "ContinuousMetricSpec",
+    "evaluate_candidate_promotion",
+    "pareto_nondominated_indices",
     "select_representative_modes",
 ]

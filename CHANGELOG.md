@@ -108,6 +108,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add N-model Rewarded Weight-Soups (`make_rewarded_soup`, `simplex_grid`) in
+  `diffav.alignment.weight_soup` supporting arbitrary Flax NNX module hierarchies with
+  isolated non-parameter buffer copies, and add `diffav.evaluation.promotion`
+  (`evaluate_candidate_promotion`, `BinaryGuardrailSpec`, `ContinuousMetricSpec`,
+  `pareto_nondominated_indices`) composing `calibrax.statistics.noninferiority`
+  (Tango paired non-inferiority, Berger IUT promotion, Holm FWER rollback) and
+  `calibrax.statistics.bootstrap.bootstrap_interval` (i.i.d. and block bootstrap).
 - Add dataset-agnostic 3D `DrivingSceneBatch` PyTree intermediate representation
   (`diffav.core.scene`: right-handed FLU ego/world, OpenCV RDF camera, scalar-first
   `wxyz` unit quaternions, `AgentTrajectoryBatch`, `VectorMapBatch`,

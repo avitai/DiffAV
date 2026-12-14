@@ -9,7 +9,7 @@ import pytest
 from flax import nnx
 from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
-from diffav.alignment.weight_soup import make_weight_soup
+from diffav.alignment.weight_soup import make_rewarded_soup, make_weight_soup, simplex_grid
 from diffav.models.trajectory_diffusion import (
     TrajectoryDiffusionModel,
 )
@@ -84,3 +84,118 @@ class TestMakeWeightSoup:
         prediction = soup.sample(jnp.ones((NUM_AGENTS, CONTEXT_DIM)), key=jax.random.key(0))
         assert prediction.trajectories.shape == (NUM_AGENTS, FUTURE_STEPS, 4)
         assert bool(jnp.all(jnp.isfinite(prediction.trajectories)))
+
+    def test_non_param_buffers_are_isolated_from_base(self) -> None:
+        """Returned soup copies non-Param buffers so mutations never alias base_model."""
+        base, target = _make_model(0), _make_model(1)
+        soup = make_weight_soup(base, target, 0.5)
+        assert soup.noise_schedule.alphas_cumprod is not base.noise_schedule.alphas_cumprod
+
+
+class TestMakeRewardedSoup:
+    """Multi-expert Rewarded Soups (Rame et al., NeurIPS 2023) over arbitrary nnx.Module."""
+
+    def test_three_model_barycentric_soup_matches_float64_reference(self) -> None:
+        """3-model convex combination agrees with float64 arithmetic within LAPACK bounds."""
+        models = (_make_model(0), _make_model(1), _make_model(2))
+        weights = (0.2, 0.5, 0.3)
+        soup = make_rewarded_soup(models, weights)
+        for s, p0, p1, p2 in zip(
+            _param_leaves(soup),
+            _param_leaves(models[0]),
+            _param_leaves(models[1]),
+            _param_leaves(models[2]),
+            strict=True,
+        ):
+            with jax.enable_x64(True):
+                ref = (
+                    0.2 * jnp.asarray(np.asarray(p0, dtype=np.float64))
+                    + 0.5 * jnp.asarray(np.asarray(p1, dtype=np.float64))
+                    + 0.3 * jnp.asarray(np.asarray(p2, dtype=np.float64))
+                )
+            if float(np.max(np.abs(np.asarray(ref)))) == 0.0:
+                np.testing.assert_array_equal(np.asarray(s), np.zeros_like(np.asarray(s)))
+            else:
+                cond = mixed_condition_number(
+                    lambda a, b, c: 0.2 * a + 0.5 * b + 0.3 * c,
+                    p0,
+                    p1,
+                    p2,
+                )
+                assert_forward_error(s, ref, condition=cond, what="3-model barycentric soup")
+
+    def test_supports_arbitrary_nnx_module_hierarchy(self) -> None:
+        """Works generically on composite NNX modules (e.g., tokenizer + backbone)."""
+
+        class _CompositeModule(nnx.Module):
+            def __init__(self, *, rngs: nnx.Rngs) -> None:
+                self.encoder = nnx.Linear(4, 4, rngs=rngs)
+                self.head = nnx.Linear(4, 2, rngs=rngs)
+
+            def __call__(self, x: jax.Array) -> jax.Array:
+                return self.head(self.encoder(x))
+
+        m0 = _CompositeModule(rngs=nnx.Rngs(params=jax.random.key(0)))
+        m1 = _CompositeModule(rngs=nnx.Rngs(params=jax.random.key(1)))
+        m2 = _CompositeModule(rngs=nnx.Rngs(params=jax.random.key(2)))
+        soup = make_rewarded_soup((m0, m1, m2), (0.25, 0.25, 0.5))
+        out = soup(jnp.ones((3, 4)))
+        assert out.shape == (3, 2)
+        assert bool(jnp.all(jnp.isfinite(out)))
+
+    def test_validation_rejects_bad_inputs(self) -> None:
+        """Empty models, length mismatch, non-simplex, and structural mismatch all raise."""
+        m0, m1 = _make_model(0), _make_model(1)
+        with pytest.raises(ValueError, match="at least one"):
+            make_rewarded_soup((), ())
+        with pytest.raises(ValueError, match="same length"):
+            make_rewarded_soup((m0, m1), (1.0,))
+        with pytest.raises(ValueError, match="non-negative"):
+            make_rewarded_soup((m0, m1), (-0.2, 1.2))
+        with pytest.raises(ValueError, match="sum to 1"):
+            make_rewarded_soup((m0, m1), (0.4, 0.4))
+        with pytest.raises(ValueError, match="finite"):
+            make_rewarded_soup((m0, m1), (float("nan"), 1.0))
+
+        other = nnx.Linear(4, 2, rngs=nnx.Rngs(params=jax.random.key(3)))
+        with pytest.raises(ValueError, match="identical"):
+            make_rewarded_soup((m0, other), (0.5, 0.5))  # type: ignore[arg-type]
+
+    def test_allow_unconstrained_weights_when_simplex_disabled(self) -> None:
+        """Setting validate_simplex=False permits affine extrapolation weights."""
+        m0, m1 = _make_model(0), _make_model(1)
+        extrap = make_rewarded_soup((m0, m1), (-0.5, 1.5), validate_simplex=False)
+        for s, p0, p1 in zip(
+            _param_leaves(extrap), _param_leaves(m0), _param_leaves(m1), strict=True
+        ):
+            expected = -0.5 * p0 + 1.5 * p1
+            assert jnp.allclose(s, expected, rtol=1e-5, atol=1e-6)
+
+
+class TestSimplexGrid:
+    """Simplex lattice generation for Pareto-front sweeps."""
+
+    def test_two_model_grid(self) -> None:
+        grid = simplex_grid(num_models=2, steps=4)
+        assert grid == (
+            (1.0, 0.0),
+            (0.75, 0.25),
+            (0.5, 0.5),
+            (0.25, 0.75),
+            (0.0, 1.0),
+        )
+
+    def test_three_model_grid_cardinality_and_simplex(self) -> None:
+        # C(steps + K - 1, K - 1) = C(4 + 2, 2) = 15 points on 2-simplex.
+        grid = simplex_grid(num_models=3, steps=4)
+        assert len(grid) == 15
+        for point in grid:
+            assert len(point) == 3
+            assert all(0.0 <= w <= 1.0 for w in point)
+            assert sum(point) == pytest.approx(1.0, abs=1e-12)
+
+    def test_invalid_grid_args_raise(self) -> None:
+        with pytest.raises(ValueError, match="num_models"):
+            simplex_grid(num_models=0, steps=2)
+        with pytest.raises(ValueError, match="steps"):
+            simplex_grid(num_models=2, steps=0)
