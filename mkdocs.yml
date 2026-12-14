@@ -231,6 +231,7 @@ nav:
           - idm: api/planners/idm.md
           - pdm_closed: api/planners/pdm_closed.md
           - mpc_shield: api/planners/mpc_shield.md
+          - se2_smoother: api/planners/se2_smoother.md
       - Physics:
           - kinematics: api/physics/kinematics.md
           - losses: api/physics/losses.md

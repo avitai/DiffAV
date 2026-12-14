@@ -11,15 +11,16 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from typing import Literal
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from opifex.solvers.qp import PrimalDualQP, QuadraticProgram, solve_qp
 from opifex.uncertainty.conformal import (
-    hoeffding_upper_bound,
     minimum_calibration_size,
     RiskControlConfig,
+    select_threshold_crc,
     select_threshold_rcps,
 )
 from opifex.uncertainty.selective import (
@@ -500,8 +501,9 @@ def _validate_mrm_calibration_inputs(
     *,
     alpha: float,
     delta: float,
+    method: Literal["rcps", "crc"],
 ) -> None:
-    """Enforce shape, finiteness, ``[0, 1]`` range, and Hoeffding RCPS sample floor."""
+    """Enforce shape, finiteness, ``[0, 1]`` range, and method-specific sample floor."""
     if confs_np.ndim != 1 or losses_np.ndim != 1 or confs_np.shape != losses_np.shape:
         msg = (
             f"calibration_confidences and calibration_losses must be 1-D with matching shape, "
@@ -515,13 +517,17 @@ def _validate_mrm_calibration_inputs(
         msg = "calibration_confidences and calibration_losses must lie in [0, 1]"
         raise ValueError(msg)
     conformal_min = minimum_calibration_size(alpha=alpha)
-    hoeffding_min = math.ceil(math.log(1.0 / delta) / (2.0 * alpha * alpha))
-    required_n = max(conformal_min, hoeffding_min)
+    if method == "rcps":
+        hoeffding_min = math.ceil(math.log(1.0 / delta) / (2.0 * alpha * alpha))
+        required_n = max(conformal_min, hoeffding_min)
+        floor_label = "minimum_calibration_size / Hoeffding RCPS floor"
+    else:
+        required_n = conformal_min
+        floor_label = "minimum_calibration_size CRC floor"
     if confs_np.shape[0] < required_n:
         msg = (
             f"Calibration set has {confs_np.shape[0]} samples, below required "
-            f"minimum_calibration_size / Hoeffding RCPS floor = {required_n} "
-            f"(alpha={alpha}, delta={delta})"
+            f"{floor_label} = {required_n} (alpha={alpha}, delta={delta})"
         )
         raise ValueError(msg)
 
@@ -535,30 +541,34 @@ def calibrate_mrm_guard(
     num_grid_points: int = 51,
     mrm_deceleration: float = 4.0,
     require_beats_random: bool = False,
+    method: Literal["rcps", "crc"] = "rcps",
 ) -> SelectiveMRMGuard:
-    """Calibrate a :class:`SelectiveMRMGuard` via ``opifex`` RCPS with fail-closed guards.
+    """Calibrate a :class:`SelectiveMRMGuard` via ``opifex`` RCPS or Conformal Risk Control.
 
-    Enforces finite ``[0, 1]`` inputs, the Hoeffding RCPS sample-size floor
-    ``ceil(ln(1 / delta) / (2 * alpha^2))``, and non-empty feasible threshold
-    attainment so underfilled, ``NaN``, or unachievable calibration sets fail fast
-    instead of silently disabling abstention.
+    Enforces finite ``[0, 1]`` inputs, the method-appropriate finite-sample floor
+    (Hoeffding ``ceil(ln(1 / delta) / (2 * alpha^2))`` for ``"rcps"``; exact
+    ``ceil(1 / alpha - 1)`` for ``"crc"``), and fail-closed feasibility checking on
+    the returned ``opifex`` :class:`RiskControllerState`.
 
     Args:
         calibration_confidences: 1-D calibration confidence scores ``(n,)`` in ``[0, 1]``.
         calibration_losses: 1-D bounded calibration losses ``(n,)`` in ``[0, 1]``.
         alpha: Target selective risk bound in ``(0, 1)``.
-        delta: Confidence failure probability in ``(0, 1)``.
+        delta: Confidence failure probability in ``(0, 1)`` (used by ``"rcps"``).
         num_grid_points: Number of ascending candidate thresholds in ``[0, 1]``.
         mrm_deceleration: Braking deceleration magnitude (m/s^2) during MRM.
         require_beats_random: If ``True``, also require selective AURC to strictly
             beat the uncalibrated mean risk.
+        method: Risk-control calibrator: ``"rcps"`` (Bates et al. 2021 high-probability
+            Hoeffding bound) or ``"crc"`` (Angelopoulos et al. ICLR 2024 exact
+            finite-sample expectation bound).
 
     Returns:
         Calibrated :class:`SelectiveMRMGuard`.
 
     Raises:
         ValueError: If calibration inputs are invalid, underfilled, fail to achieve
-            the Hoeffding risk bound at any threshold, or fail the AURC check.
+            the target risk bound at any threshold, or fail the AURC check.
     """
     rcps_config = RiskControlConfig(
         alpha=alpha,
@@ -570,7 +580,7 @@ def calibrate_mrm_guard(
 
     confs_np = np.asarray(calibration_confidences, dtype=np.float64)
     losses_np = np.asarray(calibration_losses, dtype=np.float64)
-    _validate_mrm_calibration_inputs(confs_np, losses_np, alpha=alpha, delta=delta)
+    _validate_mrm_calibration_inputs(confs_np, losses_np, alpha=alpha, delta=delta, method=method)
 
     confs = jnp.asarray(confs_np, dtype=jnp.float32)
     losses = jnp.asarray(losses_np, dtype=jnp.float32)
@@ -587,19 +597,15 @@ def calibrate_mrm_guard(
     thresholds = jnp.linspace(0.0, 1.0, num_grid_points, dtype=jnp.float32)
     accepted = confs[:, None] >= thresholds[None, :]
     loss_matrix = losses[:, None] * accepted.astype(jnp.float32)
-    ucbs = hoeffding_upper_bound(
-        empirical_mean=jnp.mean(loss_matrix, axis=0),
-        n=losses.shape[0],
-        delta=delta,
-    )
-    if not bool(jnp.any(ucbs <= alpha)):
-        msg = (
-            f"No RCPS threshold satisfies the Hoeffding risk bound <= {alpha} "
-            f"(min UCB = {float(jnp.min(ucbs)):.4f})"
-        )
+
+    if method == "crc":
+        state = select_threshold_crc(thresholds=thresholds, losses=loss_matrix, config=rcps_config)
+    else:
+        state = select_threshold_rcps(thresholds=thresholds, losses=loss_matrix, config=rcps_config)
+    if not bool(state.feasible):
+        msg = f"No {method.upper()} threshold satisfies the target risk bound <= {alpha}"
         raise ValueError(msg)
 
-    state = select_threshold_rcps(thresholds=thresholds, losses=loss_matrix, config=rcps_config)
     return SelectiveMRMGuard(
         confidence_threshold=state.threshold,
         mrm_deceleration=mrm_deceleration,

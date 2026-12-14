@@ -31,6 +31,11 @@ from diffav.planners.protocol import (
     pure_pursuit_steering,
     rollout_bicycle_controls,
 )
+from diffav.planners.se2_smoother import (
+    SE2SmootherConfig,
+    SE2SmootherResult,
+    smooth_se2_trajectory,
+)
 
 
 __all__ = [
@@ -47,6 +52,8 @@ __all__ = [
     "PiecewiseJerkSpeedSolution",
     "PlannerAction",
     "PlannerObservation",
+    "SE2SmootherConfig",
+    "SE2SmootherResult",
     "SelectiveMRMGuard",
     "bicycle_rollout_step",
     "calibrate_mrm_guard",
@@ -54,5 +61,6 @@ __all__ = [
     "idm_acceleration",
     "pure_pursuit_steering",
     "rollout_bicycle_controls",
+    "smooth_se2_trajectory",
     "solve_piecewise_jerk_speed_qp",
 ]

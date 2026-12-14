@@ -82,7 +82,8 @@ Pure-JAX closed-loop ego planners, safety filters, and risk-controlled minimum-r
 | [protocol](planners/protocol.md) | `ClosedLoopPlanner`, `PlannerObservation`, `PlannerAction`, kinematic bicycle rollout, and Pure-Pursuit tracking |
 | [idm](planners/idm.md) | `IDMRoutePlanner` — Intelligent Driver Model longitudinal control with Pure-Pursuit path tracking |
 | [pdm_closed](planners/pdm_closed.md) | `PDMClosedPlanner` — multi-proposal lateral/longitudinal planner with differentiable rollout scoring |
-| [mpc_shield](planners/mpc_shield.md) | `DifferentiableMPCShieldPlanner`, multi-obstacle slack-lifted `cbf_qp_safety_filter`, `solve_piecewise_jerk_speed_qp`, and `SelectiveMRMGuard` |
+| [mpc_shield](planners/mpc_shield.md) | `DifferentiableMPCShieldPlanner`, multi-obstacle slack-lifted `cbf_qp_safety_filter`, `solve_piecewise_jerk_speed_qp`, and `SelectiveMRMGuard` (RCPS and CRC) |
+| [se2_smoother](planners/se2_smoother.md) | `smooth_se2_trajectory`, `SE2SmootherConfig`, `SE2SmootherResult` — on-manifold `SE(2)` trajectory smoothing via `opifex` Lie groups and Levenberg-Marquardt |
 
 ## Physics
 
