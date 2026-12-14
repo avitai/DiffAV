@@ -214,12 +214,23 @@ layers = [
   "api",
   "adapters",
   "alignment | evaluation",
-  "models",
+  "models | planners",
   "data | occupancy | physics | sensor",
   "core"
 ]
 name = "diffav is layered from applications down to the core"
 type = "layers"
+
+[[tool.importlinter.contracts]]
+forbidden_modules = [
+  "diffav.data",
+  "diffav.models",
+  "diffav.occupancy",
+  "diffav.sensor"
+]
+name = "Planners layer depends only on core and physics"
+source_modules = ["diffav.planners"]
+type = "forbidden"
 
 [[tool.importlinter.contracts]]
 forbidden_modules = ["diffav.data"]

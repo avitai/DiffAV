@@ -108,6 +108,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add pure-JAX closed-loop ego planners package (`diffav.planners`) with
+  `ClosedLoopPlanner` protocol, `PlannerObservation`/`PlannerAction` PyTrees,
+  kinematic bicycle rollout with actuator lag (`rollout_bicycle_controls`),
+  `IDMRoutePlanner`, `PDMClosedPlanner`, and `DifferentiableMPCShieldPlanner`
+  composing `opifex.solvers.qp.solve_qp` (higher-order CBF-QP safety filter and
+  piecewise-jerk longitudinal speed QP) and `opifex.uncertainty.{selective,conformal}`
+  (RCPS-calibrated `SelectiveMRMGuard` with pre-flight sample-size validation).
 - Add N-model Rewarded Weight-Soups (`make_rewarded_soup`, `simplex_grid`) in
   `diffav.alignment.weight_soup` supporting arbitrary Flax NNX module hierarchies with
   isolated non-parameter buffer copies, and add `diffav.evaluation.promotion`
