@@ -33,6 +33,7 @@ from datarax.core.index_words import low_words, to_words
 from datarax.core.spec import array_to_spec, device_spec
 from datarax.sources import iter_tfrecord_records, resolve_wrapped_indices
 from flax import nnx
+from jax.core import Tracer
 
 from diffav.core.config import VALID_SPLITS, validate_positive
 from diffav.core.constants import (
@@ -790,10 +791,13 @@ class WODSource(DataSourceModule):
             key=None,
         )
         rows = low_words(indices, len(self._scenarios))
-        return {
-            key_name: jnp.take(jnp.asarray(value), rows, axis=0)
-            for key_name, value in stacked.items()
-        }
+        if isinstance(rows, Tracer):
+            return {
+                key_name: jnp.take(jnp.asarray(value), rows, axis=0)
+                for key_name, value in stacked.items()
+            }
+        host_rows = np.asarray(rows)
+        return {key_name: jnp.asarray(value[host_rows]) for key_name, value in stacked.items()}
 
     def element_spec(self) -> dict[str, jax.ShapeDtypeStruct]:
         """Return a per-element shape/dtype contract for downstream consumers."""

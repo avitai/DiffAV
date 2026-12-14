@@ -18,6 +18,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from calibrax.statistics.ranks import decimal_fraction, screening_cutoff_count
 from flax import nnx
 from substrax.math import safe_norm
@@ -507,10 +508,17 @@ def _select_candidate_pools(
     return pools
 
 
+def _host_pool_scores(pool: CandidatePool) -> tuple[list[bool], list[float]]:
+    """Transfer pool feasibility and rewards to host Python lists in two batched copies."""
+    feasible_mask: list[bool] = np.asarray(pool.feasible, dtype=bool).tolist()
+    rewards: list[float] = np.asarray(pool.rewards, dtype=float).tolist()
+    return feasible_mask, rewards
+
+
 def _random_pools(pool: CandidatePool, key: jax.Array) -> tuple[list[int], list[int]]:
     """Random half/half split — the α = 0 no-steering baseline."""
     num_candidates = int(pool.trajectories.shape[0])
-    order = [int(i) for i in jax.random.permutation(key, num_candidates)]
+    order: list[int] = np.asarray(jax.random.permutation(key, num_candidates)).tolist()
     half = num_candidates // 2
     return order[:half], order[half : 2 * half]
 
@@ -521,8 +529,7 @@ def _ranked_pools(
 ) -> tuple[list[int], list[int]] | None:
     """Top/bottom reward-ranked pools with the feasibility gate applied."""
     num_candidates = int(pool.trajectories.shape[0])
-    feasible_mask = [bool(f) for f in pool.feasible]
-    rewards = [float(r) for r in pool.rewards]
+    feasible_mask, rewards = _host_pool_scores(pool)
     feasible_ranked = sorted(
         (i for i in range(num_candidates) if feasible_mask[i]),
         key=lambda i: -rewards[i],
@@ -605,8 +612,7 @@ def _cycle_strict_ranked_pairs(
     num_pairs: int,
 ) -> tuple[list[int], list[int]] | None:
     """Emit pairs where ``chosen`` strictly dominates ``rejected`` (ties dropped)."""
-    feasible_mask = [bool(f) for f in pool.feasible]
-    rewards = [float(r) for r in pool.rewards]
+    feasible_mask, rewards = _host_pool_scores(pool)
     max_len = max(len(chosen_pool), len(rejected_pool))
     valid_pairs: list[tuple[int, int]] = []
     for step in range(max_len):
