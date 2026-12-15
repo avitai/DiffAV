@@ -428,7 +428,7 @@ def compute_scenario_reward(
     trajectories: jax.Array,
     target_scenario: str,
     *,
-    reference_speed: float,
+    reference_speed: float | jax.Array,
     approx_method: ApproxMethod = "true",
     temperature: float = _STL_SMOOTH_TEMP,
     box_dimensions: jax.Array | None = None,

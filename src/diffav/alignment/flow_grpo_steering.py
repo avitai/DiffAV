@@ -12,7 +12,7 @@ Liu et al., arXiv:2503.20783).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -114,6 +114,147 @@ class FlowGRPOSteeringMetrics:
     step: int
 
 
+def _deterministic_flow_view(flow_model: nnx.Module) -> nnx.Module:
+    """Return a non-mutating deterministic view of ``flow_model``.
+
+    Ensures rollout sampling and GRPO log-probability re-evaluation run with
+    identical dropout/running-stat behavior even when ``flow_model`` is in
+    train mode with ``dropout_rate > 0``, preserving on-policy ratio
+    consistency without mutating module state.
+    """
+    return nnx.view(
+        flow_model,
+        only=nnx.Module,
+        raise_if_not_found=False,
+        deterministic=True,
+        use_running_average=True,
+    )
+
+
+def _make_flow_grpo_runners(
+    config: FlowGRPOSteeringConfig,
+    safety_reward: SafetyReward,
+    grpo_trainer: GRPOTrainer,
+) -> tuple[Any, Any]:
+    """Build cached ``nnx.jit`` rollout+scoring and fused steer-step runners.
+
+    Module-level factory keeps static configuration and reward evaluators in
+    closure while passing ``model``, ``reference_model``, and ``optimizer`` as
+    explicit NNX-traced arguments (avoiding ``self`` reference cycles and
+    preventing per-step recompilation).
+    """
+
+    def rollout_and_score_impl(
+        model: TrajectoryFlowModel,
+        scene_contexts: jax.Array,
+        key: jax.Array,
+        reference_speed: jax.Array,
+        road_edges: RoadEdges | None,
+        box_dimensions: jax.Array | None,
+    ) -> tuple[GroupRolloutBatch[IterativeGenerationBatch], jax.Array]:
+        init_key, sde_key = jax.random.split(key)
+        num_scenes, num_agents, _ = scene_contexts.shape
+        total_rollouts = num_scenes * config.group_size
+        repeated_ctx = jnp.repeat(scene_contexts, config.group_size, axis=0)
+        x_init = jax.random.normal(
+            init_key,
+            (
+                total_rollouts,
+                num_agents,
+                model.config.future_steps,
+                model.config.state_dim,
+            ),
+            dtype=scene_contexts.dtype,
+        )
+        time_grid = jnp.linspace(0.0, 1.0, config.num_flow_steps + 1, dtype=scene_contexts.dtype)
+        eval_flow = _deterministic_flow_view(model.flow_model)
+        rollout = rollout_flow_grpo_window(
+            eval_flow,
+            x_init,
+            time_grid,
+            rngs=nnx.Rngs(sample=sde_key),
+            config=FlowSDERolloutConfig(
+                window_bounds=config.window_bounds,
+                noise_level=config.noise_level,
+                conditioning=repeated_ctx,
+            ),
+        )
+        trajectories = model.denormalize_states(rollout.generation.outputs)
+        scenario_rewards = jax.vmap(
+            lambda traj: compute_scenario_reward(
+                traj,
+                config.target_scenario,
+                reference_speed=reference_speed,
+                box_dimensions=box_dimensions,
+            )
+        )(trajectories)
+        if config.safety_weight > 0.0:
+            safety_scores = safety_reward(
+                trajectories,
+                road_edges=road_edges,
+                box_dimensions=box_dimensions,
+            )
+            rewards = scenario_rewards + config.safety_weight * safety_scores
+        else:
+            rewards = scenario_rewards
+
+        scored_generation = GeneratedBatch(
+            outputs=rollout.generation.outputs,
+            conditioning=rollout.generation.conditioning,
+            output_mask=rollout.generation.output_mask,
+            generation_metadata=rollout.generation.generation_metadata,
+            old_log_probs=rollout.generation.old_log_probs,
+            reference_log_probs=rollout.generation.reference_log_probs,
+            rewards=rewards,
+        )
+        scored_rollout = IterativeGenerationBatch(
+            generation=scored_generation,
+            step_indices=rollout.step_indices,
+            transition_log_probs=rollout.transition_log_probs,
+            reference_transition_log_probs=rollout.reference_transition_log_probs,
+            trajectory_mask=rollout.trajectory_mask,
+        )
+        return GroupRolloutBatch(rollout=scored_rollout, group_size=config.group_size), rewards
+
+    grpo_loss_fn = grpo_trainer.create_loss_fn()
+
+    def det_loss_fn(
+        flow_model: nnx.Module,
+        batch: GroupRolloutBatch[IterativeGenerationBatch],
+        ref_flow: nnx.Module,
+    ) -> tuple[jax.Array, dict[str, jax.Array]]:
+        return grpo_loss_fn(_deterministic_flow_view(flow_model), batch, ref_flow)
+
+    def steer_step_impl(
+        model: TrajectoryFlowModel,
+        reference_model: TrajectoryFlowModel,
+        optimizer: nnx.Optimizer[Any],
+        scene_contexts: jax.Array,
+        key: jax.Array,
+        reference_speed: jax.Array,
+        road_edges: RoadEdges | None,
+        box_dimensions: jax.Array | None,
+    ) -> tuple[jax.Array, dict[str, jax.Array]]:
+        group_batch, rewards = rollout_and_score_impl(
+            model,
+            scene_contexts,
+            key,
+            reference_speed,
+            road_edges,
+            box_dimensions,
+        )
+        detached_batch = jax.lax.stop_gradient(group_batch)
+        (loss, raw_metrics), grads = nnx.value_and_grad(det_loss_fn, argnums=0, has_aux=True)(
+            model.flow_model,
+            detached_batch,
+            reference_model.flow_model,
+        )
+        optimizer.update(model.flow_model, grads)
+        return loss, {**raw_metrics, "mean_reward": jnp.mean(rewards)}
+
+    return nnx.jit(rollout_and_score_impl), nnx.jit(steer_step_impl)
+
+
 class FlowGRPOSteeringTrainer:
     """Online Flow-GRPO steering trainer composing ``artifex`` ``GRPOTrainer``."""
 
@@ -166,6 +307,11 @@ class FlowGRPOSteeringTrainer:
             policy_adapter=self.policy_adapter,
         )
         self._step = 0
+        self._jitted_rollout_and_score, self._jitted_steer_step = _make_flow_grpo_runners(
+            self.config,
+            self.safety_reward,
+            self.grpo_trainer,
+        )
 
     def rollout_and_score(
         self,
@@ -177,70 +323,39 @@ class FlowGRPOSteeringTrainer:
         box_dimensions: jax.Array | None = None,
     ) -> tuple[GroupRolloutBatch[IterativeGenerationBatch], jax.Array]:
         """Generate grouped Flow-GRPO SDE window rollouts and score them."""
-        init_key, sde_key = jax.random.split(key)
-        num_scenes, num_agents, _ = scene_contexts.shape
-        total_rollouts = num_scenes * self.config.group_size
-        repeated_ctx = jnp.repeat(scene_contexts, self.config.group_size, axis=0)
-        x_init = jax.random.normal(
-            init_key,
-            (
-                total_rollouts,
-                num_agents,
-                self.model.config.future_steps,
-                self.model.config.state_dim,
-            ),
-            dtype=scene_contexts.dtype,
+        speed_arr = jnp.asarray(reference_speed, dtype=scene_contexts.dtype)
+        return self._jitted_rollout_and_score(
+            self.model,
+            scene_contexts,
+            key,
+            speed_arr,
+            road_edges,
+            box_dimensions,
         )
-        time_grid = jnp.linspace(
-            0.0, 1.0, self.config.num_flow_steps + 1, dtype=scene_contexts.dtype
-        )
-        rollout = rollout_flow_grpo_window(
-            self.model.flow_model,
-            x_init,
-            time_grid,
-            rngs=nnx.Rngs(sample=sde_key),
-            config=FlowSDERolloutConfig(
-                window_bounds=self.config.window_bounds,
-                noise_level=self.config.noise_level,
-                conditioning=repeated_ctx,
-            ),
-        )
-        trajectories = self.model.denormalize_states(rollout.generation.outputs)
-        scenario_rewards = jax.vmap(
-            lambda traj: compute_scenario_reward(
-                traj,
-                self.config.target_scenario,
-                reference_speed=reference_speed,
-                box_dimensions=box_dimensions,
-            )
-        )(trajectories)
-        if self.config.safety_weight > 0.0:
-            safety_scores = self.safety_reward(
-                trajectories,
-                road_edges=road_edges,
-                box_dimensions=box_dimensions,
-            )
-            rewards = scenario_rewards + self.config.safety_weight * safety_scores
-        else:
-            rewards = scenario_rewards
 
-        scored_generation = GeneratedBatch(
-            outputs=rollout.generation.outputs,
-            conditioning=rollout.generation.conditioning,
-            output_mask=rollout.generation.output_mask,
-            generation_metadata=rollout.generation.generation_metadata,
-            old_log_probs=rollout.generation.old_log_probs,
-            reference_log_probs=rollout.generation.reference_log_probs,
-            rewards=rewards,
+    def steer_step_device(
+        self,
+        scene_contexts: jax.Array,
+        key: jax.Array,
+        *,
+        reference_speed: float = 10.0,
+        road_edges: RoadEdges | None = None,
+        box_dimensions: jax.Array | None = None,
+    ) -> tuple[jax.Array, dict[str, jax.Array]]:
+        """Execute one compiled Flow-GRPO update keeping all outputs on device."""
+        speed_arr = jnp.asarray(reference_speed, dtype=scene_contexts.dtype)
+        loss, raw_metrics = self._jitted_steer_step(
+            self.model,
+            self.reference_model,
+            self.optimizer,
+            scene_contexts,
+            key,
+            speed_arr,
+            road_edges,
+            box_dimensions,
         )
-        scored_rollout = IterativeGenerationBatch(
-            generation=scored_generation,
-            step_indices=rollout.step_indices,
-            transition_log_probs=rollout.transition_log_probs,
-            reference_transition_log_probs=rollout.reference_transition_log_probs,
-            trajectory_mask=rollout.trajectory_mask,
-        )
-        return GroupRolloutBatch(rollout=scored_rollout, group_size=self.config.group_size), rewards
+        self._step += 1
+        return loss, raw_metrics
 
     def steer_step(
         self,
@@ -252,20 +367,18 @@ class FlowGRPOSteeringTrainer:
         box_dimensions: jax.Array | None = None,
     ) -> FlowGRPOSteeringMetrics:
         """Execute one Flow-GRPO rollout and Dr.GRPO policy update step."""
-        group_batch, rewards = self.rollout_and_score(
+        loss, raw_metrics = self.steer_step_device(
             scene_contexts,
             key,
             reference_speed=reference_speed,
             road_edges=road_edges,
             box_dimensions=box_dimensions,
         )
-        loss, raw_metrics = self.grpo_trainer.train_step(group_batch)
-        self._step += 1
         return FlowGRPOSteeringMetrics(
             total_loss=float(loss),
             policy_loss=float(raw_metrics["policy_loss"]),
             kl_penalty=float(raw_metrics["kl_penalty"]),
-            mean_reward=float(jnp.mean(rewards)),
+            mean_reward=float(raw_metrics["mean_reward"]),
             active_groups_fraction=float(raw_metrics["active_groups_fraction"]),
             step=self._step,
         )

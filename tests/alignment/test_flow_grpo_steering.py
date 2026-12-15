@@ -10,6 +10,7 @@ from artifex.generative_models.training.rl.adapters import FlowGRPOPolicyAdapter
 from artifex.generative_models.training.rl.grpo import GRPOTrainer
 from artifex.generative_models.training.rl.types import GroupRolloutBatch, IterativeGenerationBatch
 from flax import nnx
+from substrax.testing.compiles import expect_compiles
 
 from diffav.alignment.flow_grpo_steering import (
     FlowGRPOSteeringConfig,
@@ -33,13 +34,14 @@ _STATE_DIM = 4
 _CONTEXT_DIM = 16
 
 
-def _small_flow_model(seed: int = 0) -> TrajectoryFlowModel:
+def _small_flow_model(seed: int = 0, *, dropout_rate: float = 0.0) -> TrajectoryFlowModel:
     cfg = TrajectoryFlowConfig(
         hidden_dim=32,
         num_heads=4,
         num_blocks=1,
         num_temporal_layers=1,
         num_social_layers=1,
+        dropout_rate=dropout_rate,
         state_dim=_STATE_DIM,
         num_agents_max=_NUM_AGENTS,
         future_steps=_FUTURE_STEPS,
@@ -186,3 +188,55 @@ class TestFlowGRPOSteeringTrainer:
         assert len(scenarios) == 2
         for scenario in scenarios:
             assert bool(jnp.all(jnp.isfinite(scenario.predictions.trajectories)))
+
+    def test_steer_step_device_compiles_once_and_handles_train_mode_dropout(self) -> None:
+        model = _small_flow_model(seed=7, dropout_rate=0.2)
+        model.train()
+        cfg = FlowGRPOSteeringConfig(
+            target_scenario="forward",
+            group_size=2,
+            num_flow_steps=4,
+            window_bounds=(1, 2),
+            noise_level=0.35,
+            learning_rate=1e-3,
+        )
+        trainer = FlowGRPOSteeringTrainer(model=model, config=cfg)
+        contexts = _probe_contexts(num_scenes=2)
+        policy_before = [
+            np.array(leaf, copy=True)
+            for leaf in jax.tree.leaves(nnx.state(trainer.model.flow_model, nnx.Param))
+        ]
+        ref_before = [
+            np.array(leaf, copy=True)
+            for leaf in jax.tree.leaves(nnx.state(trainer.reference_model.flow_model, nnx.Param))
+        ]
+
+        loss_1, metrics_1 = trainer.steer_step_device(
+            contexts, jax.random.key(10), reference_speed=8.0
+        )
+        assert isinstance(loss_1, jax.Array)
+        assert bool(jnp.isfinite(loss_1))
+        assert bool(jnp.isfinite(metrics_1["mean_reward"]))
+
+        # Second call with a fresh key and different reference_speed must reuse the
+        # cached XLA executable (zero new backend compiles).
+        with expect_compiles(0):
+            loss_2, metrics_2 = trainer.steer_step_device(
+                contexts, jax.random.key(11), reference_speed=12.0
+            )
+        assert isinstance(loss_2, jax.Array)
+        assert bool(jnp.isfinite(loss_2))
+        assert bool(jnp.isfinite(metrics_2["policy_loss"]))
+        assert bool(jnp.isfinite(metrics_2["kl_penalty"]))
+
+        policy_after = [
+            np.array(leaf)
+            for leaf in jax.tree.leaves(nnx.state(trainer.model.flow_model, nnx.Param))
+        ]
+        ref_after = [
+            np.array(leaf)
+            for leaf in jax.tree.leaves(nnx.state(trainer.reference_model.flow_model, nnx.Param))
+        ]
+        assert any(not np.allclose(a, b) for a, b in zip(policy_before, policy_after, strict=True))
+        for a, b in zip(ref_before, ref_after, strict=True):
+            np.testing.assert_array_equal(a, b)

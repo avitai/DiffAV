@@ -29,6 +29,7 @@ from artifex.generative_models.training.rl import (
     DPOConfig,
     DPOTrainer,
     GeneratedSequenceBatch,
+    PreferenceBatch,
 )
 from flax import nnx
 from jax.sharding import NamedSharding, PartitionSpec
@@ -93,16 +94,18 @@ class DPOAlignmentMetrics:
 
     Attributes:
         dpo_loss: Total DPO loss (including physics regularisation).
-        policy_chosen_log_prob: Mean log-prob of chosen trajectories.
-        policy_rejected_log_prob: Mean log-prob of rejected trajectories.
-        reward_accuracy: Fraction where chosen_logp > rejected_logp.
-        reward_margin: Mean(chosen_logp - rejected_logp).
+        chosen_log_ratio: Mean chosen log-ratio (policy minus reference, or
+            policy log-prob in reference-free mode).
+        rejected_log_ratio: Mean rejected log-ratio (policy minus reference, or
+            policy log-prob in reference-free mode).
+        reward_accuracy: Fraction where chosen implicit reward exceeds rejected.
+        reward_margin: Mean beta-scaled implicit-reward margin.
         grad_norm: Global gradient norm before optimizer update.
     """
 
     dpo_loss: float
-    policy_chosen_log_prob: float
-    policy_rejected_log_prob: float
+    chosen_log_ratio: float
+    rejected_log_ratio: float
     reward_accuracy: float
     reward_margin: float
     grad_norm: float
@@ -117,7 +120,7 @@ def build_alignment_metrics(
 
     Args:
         loss: Scalar DPO loss array.
-        aux: Auxiliary outputs containing log-prob and reward keys.
+        aux: Auxiliary outputs containing log-ratio and reward keys.
         grad_norm: Gradient norm before optimizer update.
 
     Returns:
@@ -125,8 +128,8 @@ def build_alignment_metrics(
     """
     return DPOAlignmentMetrics(
         dpo_loss=float(loss),
-        policy_chosen_log_prob=float(aux["policy_chosen_log_prob"]),
-        policy_rejected_log_prob=float(aux["policy_rejected_log_prob"]),
+        chosen_log_ratio=float(aux["chosen_log_ratios"]),
+        rejected_log_ratio=float(aux["rejected_log_ratios"]),
         reward_accuracy=float(aux["reward_accuracy"]),
         reward_margin=float(aux["reward_margin"]),
         grad_norm=grad_norm,
@@ -143,11 +146,11 @@ def dpo_loss_from_log_probs(
     """DPO preference loss and reward metrics from four log-prob arrays.
 
     The parameterization-agnostic core of the DPO objective, shared by the
-    bare-context and map-conditioned trainers: it forms the (reference-anchored
-    or reference-free) log-ratios, the ``beta``-scaled logits with optional
-    SimPO margin and label smoothing, and the implicit-reward metrics. The
-    log-prob *estimation* (which differs by conditioning and parameterization)
-    is the caller's responsibility.
+    bare-context SimPO margin path and the map-conditioned trainer: it forms
+    the (reference-anchored or reference-free) log-ratios, the ``beta``-scaled
+    logits with optional SimPO margin and label smoothing, and the
+    implicit-reward metrics. The log-prob *estimation* (which differs by
+    conditioning and parameterization) is the caller's responsibility.
 
     Args:
         policy_chosen_log_prob: Policy log-prob proxies for chosen ``(batch,)``.
@@ -160,7 +163,7 @@ def dpo_loss_from_log_probs(
 
     Returns:
         Tuple of ``(scalar_loss, aux)`` where aux carries
-        ``policy_chosen_log_prob``, ``policy_rejected_log_prob``,
+        ``chosen_log_ratios``, ``rejected_log_ratios``,
         ``reward_accuracy``, and ``reward_margin``.
 
     Raises:
@@ -190,8 +193,8 @@ def dpo_loss_from_log_probs(
     chosen_reward = config.beta * log_ratio_chosen
     rejected_reward = config.beta * log_ratio_rejected
     aux = {
-        "policy_chosen_log_prob": jnp.mean(policy_chosen_log_prob),
-        "policy_rejected_log_prob": jnp.mean(policy_rejected_log_prob),
+        "chosen_log_ratios": jnp.mean(log_ratio_chosen),
+        "rejected_log_ratios": jnp.mean(log_ratio_rejected),
         "reward_accuracy": jnp.mean((chosen_reward > rejected_reward).astype(jnp.float32)),
         "reward_margin": jnp.mean(chosen_reward - rejected_reward),
     }
@@ -391,6 +394,22 @@ class DPOAlignmentTrainer:
         self._jitted_dpo_step = nnx.jit(self.compute_dpo_step)
         self._sharded_mesh: jax.sharding.Mesh | None = None
 
+    @staticmethod
+    def _build_conditioning(
+        scene_contexts: jax.Array,
+        key: jax.Array,
+        batch_size: int,
+        valid_mask: jax.Array | None,
+    ) -> dict[str, jax.Array]:
+        """Build shared per-scene conditioning payload for ``DiffusionELBOScorer``."""
+        conditioning: dict[str, jax.Array] = {
+            "scene_contexts": scene_contexts,
+            "eval_key": jax.random.split(key, batch_size),
+        }
+        if valid_mask is not None:
+            conditioning["valid_mask"] = valid_mask
+        return conditioning
+
     def compute_trajectory_log_prob(
         self,
         model: TrajectoryDiffusionModel,
@@ -419,16 +438,57 @@ class DPOAlignmentTrainer:
         Returns:
             Log-probability proxies ``(batch,)``, non-positive.
         """
-        batch_size = trajectories.shape[0]
-        conditioning: dict[str, jax.Array] = {
-            "scene_contexts": scene_contexts,
-            "eval_key": jax.random.split(key, batch_size),
-        }
-        if valid_mask is not None:
-            conditioning["valid_mask"] = valid_mask
+        conditioning = self._build_conditioning(
+            scene_contexts, key, trajectories.shape[0], valid_mask
+        )
         seq_batch = GeneratedSequenceBatch.from_sequences(trajectories, conditioning=conditioning)
         scorer = self._policy_scorer if model is self.model else self._policy_scorer.bind(model)
         return scorer.sequence_log_probs(seq_batch)
+
+    def _compute_physics_loss(
+        self,
+        chosen: jax.Array,
+        valid_mask: jax.Array | None,
+    ) -> jax.Array:
+        """Evaluate optional mean per-scene physics regularisation on ``chosen``."""
+        if self.physics is None or self.config.physics_weight <= 0:
+            return jnp.array(0.0)
+        physics = self.physics
+
+        def single_physics(traj: jax.Array, mask: jax.Array | None) -> jax.Array:
+            loss, _ = physics.compute_loss(traj, epoch=0, valid_mask=mask)
+            return loss
+
+        if valid_mask is None:
+            per_scene = jax.vmap(lambda traj: single_physics(traj, None))(chosen)
+        else:
+            per_scene = jax.vmap(single_physics)(chosen, valid_mask)
+        return jnp.mean(per_scene)
+
+    def _compute_preference_objective(
+        self,
+        model: TrajectoryDiffusionModel,
+        chosen_seq: GeneratedSequenceBatch,
+        rejected_seq: GeneratedSequenceBatch,
+    ) -> tuple[jax.Array, dict[str, jax.Array]]:
+        """Evaluate the preference loss via ``artifex_trainer`` or SimPO margin."""
+        if self.config.reference_free and self.config.simpo_gamma > 0:
+            scorer = self._policy_scorer if model is self.model else self._policy_scorer.bind(model)
+            return dpo_loss_from_log_probs(
+                scorer.sequence_log_probs(chosen_seq),
+                scorer.sequence_log_probs(rejected_seq),
+                None,
+                None,
+                self.config,
+            )
+        pref_batch = PreferenceBatch(chosen=chosen_seq, rejected=rejected_seq)
+        total_loss, artifex_aux = self.artifex_trainer.create_loss_fn()(model, pref_batch)
+        return total_loss, {
+            "chosen_log_ratios": jnp.asarray(artifex_aux["chosen_log_ratios"]),
+            "rejected_log_ratios": jnp.asarray(artifex_aux["rejected_log_ratios"]),
+            "reward_accuracy": jnp.asarray(artifex_aux["reward_accuracy"]),
+            "reward_margin": self.config.beta * jnp.asarray(artifex_aux["margin"]),
+        }
 
     def compute_dpo_loss(
         self,
@@ -437,6 +497,14 @@ class DPOAlignmentTrainer:
         policy_model: TrajectoryDiffusionModel | None = None,
     ) -> tuple[jax.Array, dict[str, jax.Array]]:
         """Compute the DPO loss with optional physics regularisation.
+
+        Delegates standard and plain reference-free DPO directly to
+        :meth:`artifex.generative_models.training.rl.DPOTrainer.create_loss_fn`
+        on a typed :class:`PreferenceBatch` sharing the same ``eval_key`` across
+        chosen/rejected and policy/reference evaluations so per-sample Monte
+        Carlo noise cancels in both log-ratios and pair differences. Uses
+        :func:`dpo_loss_from_log_probs` only when a non-zero SimPO target
+        margin ``simpo_gamma > 0`` is active.
 
         Args:
             batch: Dict with ``"chosen"``, ``"rejected"``, ``"scene_contexts"``,
@@ -457,70 +525,22 @@ class DPOAlignmentTrainer:
         if scene_contexts is None:
             msg = "batch must contain 'scene_contexts' for DPO log-prob estimation"
             raise ValueError(msg)
+        if not self.config.reference_free and self.reference_model is None:
+            msg = "reference_model is required when reference_free=False"
+            raise ValueError(msg)
         valid_mask = batch.get("valid_mask")
 
         # ONE key everywhere: Diffusion-DPO evaluates policy/reference AND
         # chosen/rejected on the SAME (timestep, noise) draws so per-sample
         # Monte Carlo noise cancels in both the log-ratio and the pair
         # difference instead of dominating them.
-        policy_chosen_lp = self.compute_trajectory_log_prob(
-            model,
-            chosen,
-            scene_contexts,
-            key,
-            valid_mask=valid_mask,
-        )
-        policy_rejected_lp = self.compute_trajectory_log_prob(
-            model,
-            rejected,
-            scene_contexts,
-            key,
-            valid_mask=valid_mask,
-        )
+        conditioning = self._build_conditioning(scene_contexts, key, chosen.shape[0], valid_mask)
+        chosen_seq = GeneratedSequenceBatch.from_sequences(chosen, conditioning=conditioning)
+        rejected_seq = GeneratedSequenceBatch.from_sequences(rejected, conditioning=conditioning)
 
-        # Reference log-ratios (skipped in reference-free mode).
-        ref_chosen_lp: jax.Array | None = None
-        ref_rejected_lp: jax.Array | None = None
-        if not self.config.reference_free:
-            if self.reference_model is None:
-                msg = "reference_model is required when reference_free=False"
-                raise ValueError(msg)
-            ref_chosen_lp = self.compute_trajectory_log_prob(
-                self.reference_model,
-                chosen,
-                scene_contexts,
-                key,
-                valid_mask=valid_mask,
-            )
-            ref_rejected_lp = self.compute_trajectory_log_prob(
-                self.reference_model,
-                rejected,
-                scene_contexts,
-                key,
-                valid_mask=valid_mask,
-            )
-
-        total_loss, dpo_aux = dpo_loss_from_log_probs(
-            policy_chosen_lp,
-            policy_rejected_lp,
-            ref_chosen_lp,
-            ref_rejected_lp,
-            self.config,
-        )
-
-        # Physics regularisation
-        physics_loss = jnp.array(0.0)
+        total_loss, dpo_aux = self._compute_preference_objective(model, chosen_seq, rejected_seq)
+        physics_loss = self._compute_physics_loss(chosen, valid_mask)
         if self.physics is not None and self.config.physics_weight > 0:
-            # vmap over batch: compute_loss expects (A, T, 4) not batched
-            def single_physics(traj: jax.Array, mask: jax.Array | None) -> jax.Array:
-                loss, _ = self.physics.compute_loss(traj, epoch=0, valid_mask=mask)  # type: ignore[union-attr]
-                return loss
-
-            if valid_mask is None:
-                per_scene_physics = jax.vmap(lambda traj: single_physics(traj, None))(chosen)
-            else:
-                per_scene_physics = jax.vmap(single_physics)(chosen, valid_mask)
-            physics_loss = jnp.mean(per_scene_physics)
             total_loss = total_loss + self.config.physics_weight * physics_loss
 
         # dpo_aux carries the implicit-reward metrics (reference-anchored when a
@@ -562,7 +582,7 @@ class DPOAlignmentTrainer:
 
         Returns:
             Tuple of ``(loss, aux_dict)`` where ``aux_dict`` contains
-            ``policy_chosen_log_prob``, ``policy_rejected_log_prob``,
+            ``chosen_log_ratios``, ``rejected_log_ratios``,
             ``reward_accuracy``, ``reward_margin``, ``grad_norm``, and
             ``has_nan``.
         """

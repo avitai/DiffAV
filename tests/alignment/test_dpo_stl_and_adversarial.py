@@ -4,7 +4,9 @@ physical adversarial search, flax.nnx.EMA, BEV continuity sign, and checkpoint S
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import jax
 import jax.export
@@ -18,6 +20,7 @@ from substrax.testing.accuracy import assert_forward_error
 from diffav.alignment.dpo_trainer import (
     create_reference_model,
     DiffusionELBOScorer,
+    dpo_loss_from_log_probs,
     DPOAlignmentConfig,
     DPOAlignmentTrainer,
 )
@@ -93,6 +96,79 @@ class TestAlignmentRewardsAndExport:
             reference_model=ref,
         )
         assert isinstance(trainer.artifex_trainer, DPOTrainer)
+
+        # Shift policy weights away from ref so reference-based log-ratios are non-zero,
+        # and verify compute_dpo_loss delegates through artifex_trainer with exact parity
+        # against dpo_loss_from_log_probs in both reference-based and reference-free modes.
+        assert policy.backbone.output_proj.bias is not None
+        policy.backbone.output_proj.bias[...] = jnp.array([0.4, -0.3, 0.2, -0.1], dtype=jnp.float32)
+        batch = {
+            "chosen": jnp.zeros((2, 2, 4, 4), dtype=jnp.float32),
+            "rejected": jnp.ones((2, 2, 4, 4), dtype=jnp.float32) * 0.5,
+            "scene_contexts": jnp.zeros((2, 2, 8), dtype=jnp.float32),
+        }
+        key = jax.random.key(13)
+        for reference_free in (False, True):
+            dpo_cfg = DPOAlignmentConfig(
+                beta=2.5,
+                label_smoothing=0.05,
+                reference_free=reference_free,
+                num_log_prob_samples=2,
+            )
+            check_trainer = DPOAlignmentTrainer(
+                policy,
+                nnx.Optimizer(policy, __import__("optax").adam(1e-3), wrt=nnx.Param),
+                config=dpo_cfg,
+                reference_model=None if reference_free else ref,
+            )
+            called: list[bool] = []
+            orig_create = check_trainer.artifex_trainer.create_loss_fn
+
+            def spy_create(
+                orig: Callable[[], Any] = orig_create,
+                calls: list[bool] = called,
+            ) -> Any:
+                calls.append(True)
+                return orig()
+
+            check_trainer.artifex_trainer.create_loss_fn = spy_create  # type: ignore[method-assign]
+            loss_art, aux_art = check_trainer.compute_dpo_loss(batch, key)
+            assert called, "compute_dpo_loss bypassed artifex_trainer.create_loss_fn()"
+
+            p_c = check_trainer.compute_trajectory_log_prob(
+                policy, batch["chosen"], batch["scene_contexts"], key
+            )
+            p_r = check_trainer.compute_trajectory_log_prob(
+                policy, batch["rejected"], batch["scene_contexts"], key
+            )
+            r_c = (
+                None
+                if reference_free
+                else check_trainer.compute_trajectory_log_prob(
+                    ref, batch["chosen"], batch["scene_contexts"], key
+                )
+            )
+            r_r = (
+                None
+                if reference_free
+                else check_trainer.compute_trajectory_log_prob(
+                    ref, batch["rejected"], batch["scene_contexts"], key
+                )
+            )
+            loss_ref, aux_ref = dpo_loss_from_log_probs(p_c, p_r, r_c, r_r, dpo_cfg)
+            assert_forward_error(loss_art, loss_ref, condition=1.0, what="DPO loss parity")
+            assert_forward_error(
+                aux_art["reward_margin"],
+                aux_ref["reward_margin"],
+                condition=1.0,
+                what="DPO reward_margin parity",
+            )
+            assert_forward_error(
+                aux_art["chosen_log_ratios"],
+                aux_ref["chosen_log_ratios"],
+                condition=1.0,
+                what="DPO chosen_log_ratios parity",
+            )
 
     def test_build_steering_pairs_enforces_strict_positive_margins_and_drops_ties(self) -> None:
         # Tied pool under selection_pressure > 0 must return None rather than zero-margin pairs.

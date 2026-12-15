@@ -113,8 +113,8 @@ class TestDPOAlignmentMetrics:
         """DPOAlignmentMetrics is immutable."""
         metrics = DPOAlignmentMetrics(
             dpo_loss=0.5,
-            policy_chosen_log_prob=-1.0,
-            policy_rejected_log_prob=-2.0,
+            chosen_log_ratio=-1.0,
+            rejected_log_ratio=-2.0,
             reward_accuracy=0.75,
             reward_margin=1.0,
             grad_norm=0.01,
@@ -309,8 +309,8 @@ class TestDPOLoss:
         trainer = _make_trainer(small_diffusion_model)
         _, aux = trainer.compute_dpo_loss(dpo_batch, jax.random.key(0))
         expected_keys = {
-            "policy_chosen_log_prob",
-            "policy_rejected_log_prob",
+            "chosen_log_ratios",
+            "rejected_log_ratios",
             "reward_accuracy",
             "reward_margin",
         }
