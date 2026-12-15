@@ -771,9 +771,20 @@ class TrajectoryTrainer:
         flops: float,
     ) -> TrainingMetrics:
         """Shared Python-level tail of a training step."""
-        has_nan = bool(aux["has_nan"])
-        loss_value = float(total_loss)
-        grad_norm = float(aux["grad_norm"])
+        scalar_bundle: dict[str, jax.Array] = {
+            "total_loss": total_loss,
+            "has_nan": aux["has_nan"],
+            "grad_norm": aux["grad_norm"],
+            "diffusion_loss": aux["diffusion_loss"],
+            "physics_loss": aux["physics_loss"],
+            "physics_weight": aux["physics_weight"],
+        }
+        if "learning_rate" in aux:
+            scalar_bundle["learning_rate"] = aux["learning_rate"]
+        host_scalars = jax.device_get(scalar_bundle)
+        has_nan = bool(host_scalars["has_nan"])
+        loss_value = float(host_scalars["total_loss"])
+        grad_norm = float(host_scalars["grad_norm"])
 
         if has_nan:
             logger.warning(
@@ -801,11 +812,15 @@ class TrajectoryTrainer:
             step=step,
             epoch=self._counters.epoch,
             total_loss=loss_value,
-            diffusion_loss=float(aux["diffusion_loss"]),
-            physics_loss=float(aux["physics_loss"]),
-            physics_weight=float(aux["physics_weight"]),
+            diffusion_loss=float(host_scalars["diffusion_loss"]),
+            physics_loss=float(host_scalars["physics_loss"]),
+            physics_weight=float(host_scalars["physics_weight"]),
             grad_norm=grad_norm,
-            learning_rate=float(aux["learning_rate"]) if "learning_rate" in aux else math.nan,
+            learning_rate=(
+                float(host_scalars["learning_rate"])
+                if "learning_rate" in host_scalars
+                else math.nan
+            ),
             has_nan=has_nan,
             profile=StepProfile(wall_clock_sec=wall_clock, flops_per_step=flops),
         )
