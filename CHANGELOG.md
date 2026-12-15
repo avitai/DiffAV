@@ -12,6 +12,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The lock moves anyio from 4.12.1 to 4.14.2 for CVE-2026-63374 and CVE-2026-64847; nothing else moves. 4.14.2 is the first fixed release; 4.15.1 needs typing-extensions 4.16.0, which a single-package upgrade does not allow to move.
 - Upgrade locked `filelock` from `4.2.4` to `4.3.3` for the 30 PyPI advisories against `4.2.4` (`CVE-2026-144333` through `CVE-2026-144405`, fixed in `4.3.0`).
 
+### Fixed
+
+- Apply full double-where masking before arithmetic in `pairwise_collision_penalty`,
+  `BicycleModelConstraint.compute_residuals`, `DiffAVPhysicsLoss` boundary/momentum
+  terms, `idm_acceleration`, `cbf_qp_safety_filter`, and `pure_pursuit_steering` so
+  masked `NaN` entries never leak `NaN` gradients into valid agents or ego states.
+- Evaluate `DPOAlignmentTrainer` physics regularization on the policy model's
+  `ᾱ_t`-annealed `x̂₀` reconstruction (so `physics_weight > 0` drives non-zero
+  parameter gradients) and pass `reference_model` explicitly to a module-level
+  buffer-donating `@nnx.jit` step so reference updates/resharding stay live and no
+  bound-method `nnx.jit` reference cycles exist.
+- Refactor `TrajectoryTrainer` to use module-level `@nnx.jit(donate_argnames=...)`
+  step and scan runners with owned array copies in `_snapshot` for GPU-safe rollback,
+  and enable buffer donation on `FlowGRPOSteeringTrainer`, `MapConditionedTrainer`,
+  and `_apply_accumulated_dpo_update`.
+- Exclude vacuous all-`False` validity features in `WosacMetametric.compute` (reporting
+  `NaN` instead of fabricating `exp(0.0) == 1.0`, while batching host scalar syncs),
+  replace `_rank01`'s index-biased `jnp.argsort` with tie-invariant average ranks via
+  `jax.scipy.stats.rankdata(..., method="average")`, wrap `TrajectoryFlowModel.velocity`
+  with deterministic `nnx.view` when `rngs=None`, fold per-scene/per-pair PRNG keys
+  in `map_conditioned_dpo` while preserving exact microbatch invariance, and copy
+  `nnx.state` snapshots in `tests/models/test_checkpointing.py`.
+
 ### Changed
 
 - Cache the compiled `nnx.jit` scan runner in `TrajectoryTrainer.train_epoch_scanned`
