@@ -402,7 +402,8 @@ class TestBatchedGeneration:
     def test_sample_invocations_scale_with_chunks(
         self, miner: ScenarioMiner, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """count=8 at batch_size=4 traces sample twice, not eight times."""
+        """count=8 at batch_size=4 traces sample once and reuses the compiled chunk."""
+        jax.clear_caches()
         calls = {"n": 0}
         original = TrajectoryDiffusionModel.sample
 
@@ -411,8 +412,12 @@ class TestBatchedGeneration:
             return original(self, *args, **kwargs)
 
         monkeypatch.setattr(TrajectoryDiffusionModel, "sample", spy)
-        self._with_batch_size(miner, 4).generate("forward", "low", count=8, key=jax.random.key(0))
-        assert calls["n"] == 2
+        batched_miner = self._with_batch_size(miner, 4)
+        batched_miner.generate("forward", "low", count=8, key=jax.random.key(0))
+        assert calls["n"] == 1
+        # A second call with the same chunk shape reuses the compiled XLA executable.
+        batched_miner.generate("forward", "low", count=8, key=jax.random.key(1))
+        assert calls["n"] == 1
 
     def test_results_independent_of_chunk_layout(self, miner: ScenarioMiner) -> None:
         """Per-scenario keys make predictions invariant to batch_size.

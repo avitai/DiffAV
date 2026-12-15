@@ -35,8 +35,8 @@ from diffav.physics.kinematics import BicycleModelConfig
 from diffav.planners.idm import (
     closest_lead_gap_and_speed,
     DEFAULT_VEHICLE_LENGTH_M,
+    idm_acceleration,
     IDMConfig,
-    IDMRoutePlanner,
 )
 from diffav.planners.protocol import (
     bicycle_rollout_step,
@@ -650,19 +650,17 @@ class DifferentiableMPCShieldPlanner:
     def __init__(self, config: MPCShieldPlannerConfig | None = None) -> None:
         """Initialize the shielded planner with static configuration."""
         self.config = config or MPCShieldPlannerConfig()
-        self._nominal = IDMRoutePlanner(
-            IDMConfig(
-                target_speed=self.config.idm.target_speed,
-                min_spacing=self.config.idm.min_spacing,
-                time_headway=self.config.idm.time_headway,
-                max_acceleration=self.config.idm.max_acceleration,
-                comfortable_deceleration=self.config.idm.comfortable_deceleration,
-                delta_exponent=self.config.idm.delta_exponent,
-                lookahead_distance=self.config.idm.lookahead_distance,
-                lateral_corridor_m=self.config.idm.lateral_corridor_m,
-                horizon_steps=self.config.horizon_steps,
-                bicycle=self.config.bicycle,
-            )
+        self._nominal_idm_config = IDMConfig(
+            target_speed=self.config.idm.target_speed,
+            min_spacing=self.config.idm.min_spacing,
+            time_headway=self.config.idm.time_headway,
+            max_acceleration=self.config.idm.max_acceleration,
+            comfortable_deceleration=self.config.idm.comfortable_deceleration,
+            delta_exponent=self.config.idm.delta_exponent,
+            lookahead_distance=self.config.idm.lookahead_distance,
+            lateral_corridor_m=self.config.idm.lateral_corridor_m,
+            horizon_steps=self.config.horizon_steps,
+            bicycle=self.config.bicycle,
         )
         self._speed_qp_config = PiecewiseJerkSpeedConfig(
             horizon_steps=self.config.horizon_steps,
@@ -713,11 +711,24 @@ class DifferentiableMPCShieldPlanner:
         """
         cfg = self.config
         dtype = obs.ego_state.dtype
-        nominal_action = self._nominal.plan(obs)
-        planned_accels = self._plan_longitudinal_profile(obs, nominal_action.acceleration)
+        nominal_accel = idm_acceleration(
+            obs.ego_state,
+            obs.agent_states,
+            obs.agent_valid,
+            config=self._nominal_idm_config,
+        )
+        nominal_steer = pure_pursuit_steering(
+            obs.ego_state,
+            obs.route_waypoints,
+            obs.route_valid,
+            wheelbase=cfg.bicycle.wheelbase,
+            lookahead_distance=cfg.idm.lookahead_distance,
+            max_steering_angle=cfg.bicycle.max_steering_angle,
+        )
+        planned_accels = self._plan_longitudinal_profile(obs, nominal_accel)
         safe_a, safe_steer, cbf_ok = cbf_qp_safety_filter(
             planned_accels[0],
-            nominal_action.steering_angle,
+            nominal_steer,
             obs.ego_state,
             obs.agent_states,
             obs.agent_valid,
@@ -730,14 +741,7 @@ class DifferentiableMPCShieldPlanner:
             else cfg.bicycle.max_acceleration
         )
         mrm_a = jnp.asarray(-mrm_decel, dtype=dtype)
-        mrm_steer = pure_pursuit_steering(
-            obs.ego_state,
-            obs.route_waypoints,
-            obs.route_valid,
-            wheelbase=cfg.bicycle.wheelbase,
-            lookahead_distance=cfg.idm.lookahead_distance,
-            max_steering_angle=cfg.bicycle.max_steering_angle,
-        )
+        mrm_steer = nominal_steer
 
         # Fail closed on an unconverged CBF-QP by entering controlled MRM braking.
         guarded_a = jnp.where(cbf_ok, safe_a, mrm_a)

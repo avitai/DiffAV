@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+from flax import nnx
 
 from diffav.alignment.steering_spine import (
     adversarial_victim_reward,
@@ -24,11 +25,37 @@ from diffav.alignment.steering_spine import (
     build_steering_pairs,
     candidate_offroad_fractions,
     CandidatePool,
-    draw_candidates,
 )
 from diffav.api.map_conditioned import MapConditionedTrajectoryModel
 from diffav.evaluation.map_conditioned_evaluator import ValidationScene
 from diffav.models.trajectory_diffusion import GuidanceSpec
+
+
+@nnx.jit
+def _jit_sample_candidates_unguided(
+    model: MapConditionedTrajectoryModel,
+    scene: dict[str, jax.Array],
+    agent_rows: jax.Array,
+    reference_pose: jax.Array,
+    keys: jax.Array,
+) -> jax.Array:
+    """Encode a scene once and draw K unguided candidates under one compiled graph."""
+    anchor, scene_tokens, scene_token_valid = model.encode_conditioning(
+        scene, agent_rows, freeze_tokenizer=True
+    )
+    return jax.lax.stop_gradient(
+        jax.vmap(
+            lambda sample_key: (
+                model.sample_given_conditioning(
+                    anchor,
+                    scene_tokens,
+                    scene_token_valid,
+                    reference_pose=reference_pose,
+                    key=sample_key,
+                ).trajectories
+            )
+        )(keys)
+    )
 
 
 def sample_scene_candidates(
@@ -41,10 +68,10 @@ def sample_scene_candidates(
 ) -> jax.Array:
     """Draw a pool of full-scene rollouts from the map-conditioned diffuser.
 
-    Every candidate rolls out all of the scene's agents in the shared frame with
-    a distinct ``split`` key. Candidates are selection material only
-    (``stop_gradient``): the steering gradient flows through the downstream DPO
-    loss on the selected pairs, never through the (non-differentiable) sampler.
+    Tokenizes the scene once and shares that conditioning across all ``K``
+    rollouts under ``nnx.jit`` (eliminating ``K``-fold redundant tokenizer work).
+    Candidates are selection material only (``stop_gradient``): the steering
+    gradient flows through the downstream DPO loss on the selected pairs.
 
     Args:
         model: The map-conditioned model to sample from.
@@ -61,18 +88,43 @@ def sample_scene_candidates(
     Raises:
         ValueError: If ``num_candidates`` < 2.
     """
-
-    def sample_one(merged: MapConditionedTrajectoryModel, sample_key: jax.Array) -> jax.Array:
-        return merged.sample(
-            scene.scene,
-            scene.agent_rows,
-            reference_pose=scene.reference_pose,
-            key=sample_key,
-            guidance=guidance,
-        ).trajectories
-
+    if num_candidates < 2:
+        msg = f"num_candidates must be at least 2, got {num_candidates}"
+        raise ValueError(msg)
     keys = jax.random.split(key, num_candidates)
-    return draw_candidates(model, sample_one, num_candidates=num_candidates, keys=keys)
+    if guidance is None:
+        return _jit_sample_candidates_unguided(
+            model, dict(scene.scene), scene.agent_rows, scene.reference_pose, keys
+        )
+
+    @nnx.jit
+    def _sample_guided(
+        traced_model: MapConditionedTrajectoryModel,
+        raw_scene: dict[str, jax.Array],
+        rows: jax.Array,
+        pose: jax.Array,
+        sample_keys: jax.Array,
+    ) -> jax.Array:
+        """Encode one scene once and draw K guided candidates under JIT."""
+        anchor, scene_tokens, scene_token_valid = traced_model.encode_conditioning(
+            raw_scene, rows, freeze_tokenizer=True
+        )
+        return jax.lax.stop_gradient(
+            jax.vmap(
+                lambda sample_key: (
+                    traced_model.sample_given_conditioning(
+                        anchor,
+                        scene_tokens,
+                        scene_token_valid,
+                        reference_pose=pose,
+                        key=sample_key,
+                        guidance=guidance,
+                    ).trajectories
+                )
+            )(sample_keys)
+        )
+
+    return _sample_guided(model, dict(scene.scene), scene.agent_rows, scene.reference_pose, keys)
 
 
 def score_scene_candidates(

@@ -255,3 +255,37 @@ class TestRealModelIntegration:
         assert jnp.isfinite(result.min_ade) and result.min_ade >= 0.0
         assert 0.0 <= result.offroad_rate <= 1.0
         assert jnp.isfinite(result.kinematic_residual) and result.kinematic_residual >= 0.0
+
+    def test_evaluate_scene_encodes_conditioning_once_across_rollouts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Multi-rollout evaluation tokenizes the scene once instead of K times."""
+        from diffav.api.map_conditioned import MapConditionedTrajectoryModel
+
+        jax.clear_caches()
+        encode_calls = {"n": 0}
+        original_encode = MapConditionedTrajectoryModel.encode_conditioning
+
+        def spy_encode(
+            self: MapConditionedTrajectoryModel, *args: Any, **kwargs: Any
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            encode_calls["n"] += 1
+            return original_encode(self, *args, **kwargs)
+
+        monkeypatch.setattr(MapConditionedTrajectoryModel, "encode_conditioning", spy_encode)
+        model = self._model()
+        scene = ValidationScene(
+            scene=self._raw_scene(),
+            trajectories=jax.random.normal(jax.random.key(1), (_AGENTS, _STEPS, 4)),
+            agent_rows=jnp.array([0, 2]),
+            valid=jnp.ones((_AGENTS, _STEPS), dtype=bool),
+            tracks_to_predict=jnp.ones((_AGENTS,), dtype=bool),
+            reference_pose=jax.random.normal(jax.random.key(2), (_AGENTS, 3)),
+            road_edges=_square_edges(),
+        )
+        evaluator = MapConditionedEvaluator(ValidationEvalConfig(num_rollouts=4))
+        evaluator.evaluate_scene(model, scene, key=jax.random.key(7))
+        assert encode_calls["n"] == 1
+        # Second call reuses the compiled XLA graph without retracing encode_conditioning.
+        evaluator.evaluate_scene(model, scene, key=jax.random.key(8))
+        assert encode_calls["n"] == 1

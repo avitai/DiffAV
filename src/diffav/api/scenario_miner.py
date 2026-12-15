@@ -260,6 +260,50 @@ def _classify_failure_mode(loss_components: dict[str, jax.Array]) -> str:
     return "kinematics_violation" if kin >= col else "collision_risk"
 
 
+@nnx.jit
+def _jit_batched_sample_unguided(
+    model: TrajectoryDiffusionModel | TrajectoryFlowModel,
+    context_stack: jax.Array,
+    key_stack: jax.Array,
+) -> jax.Array:
+    """Compiled vmapped sampling across a chunk of scenarios."""
+    return jax.vmap(lambda ctx, k: model.sample(ctx, key=k).trajectories)(context_stack, key_stack)
+
+
+@nnx.jit
+def _jit_single_sample_unguided(
+    model: TrajectoryDiffusionModel,
+    context_arr: jax.Array,
+    sample_key: jax.Array,
+) -> jax.Array:
+    """Compiled single-scene unguided sampling for adversarial failure generation."""
+    return model.sample(context_arr, key=sample_key).trajectories
+
+
+def _make_guided_batched_sampler(
+    guidance: GuidanceSpec,
+) -> Callable[[TrajectoryDiffusionModel | TrajectoryFlowModel, jax.Array, jax.Array], jax.Array]:
+    """Build a compiled vmapped sampler applying ``guidance`` to diffusion models."""
+
+    @nnx.jit
+    def _sample(
+        traced_model: TrajectoryDiffusionModel | TrajectoryFlowModel,
+        context_stack: jax.Array,
+        key_stack: jax.Array,
+    ) -> jax.Array:
+        """Sample one guided chunk under JIT."""
+
+        def _sample_one(context_arr: jax.Array, sample_key: jax.Array) -> jax.Array:
+            """Sample one scenario with optional guidance."""
+            if isinstance(traced_model, TrajectoryFlowModel):
+                return traced_model.sample(context_arr, key=sample_key).trajectories
+            return traced_model.sample(context_arr, key=sample_key, guidance=guidance).trajectories
+
+        return jax.vmap(_sample_one)(context_stack, key_stack)
+
+    return _sample
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ScenarioMiner:
     """High-level SDK for generating and evaluating autonomous driving scenarios.
@@ -343,24 +387,21 @@ class ScenarioMiner:
             rng, subkey = jax.random.split(rng)
             subkeys.append(subkey)
 
-        # Sampling is vmapped over batch_size-sized chunks; each scenario keeps
-        # its own subkey, so results are invariant to the chunk layout.
-        graphdef, state = nnx.split(model)
+        # Sampling is vmapped over batch_size-sized chunks under nnx.jit; each
+        # scenario keeps its own subkey so results are invariant to chunk layout.
         guidance = (
             GuidanceSpec(reward_fn=guidance_fn, scale=guidance_scale)
             if guidance_fn is not None
             else None
         )
+        batched_sample: Callable[
+            [TrajectoryDiffusionModel | TrajectoryFlowModel, jax.Array, jax.Array], jax.Array
+        ] = (
+            _jit_batched_sample_unguided
+            if guidance is None
+            else _make_guided_batched_sampler(guidance)
+        )
 
-        def _sample_trajectories(context_arr: jax.Array, sample_key: jax.Array) -> jax.Array:
-            merged = nnx.merge(graphdef, state)
-            if isinstance(merged, TrajectoryFlowModel):
-                prediction = merged.sample(context_arr, key=sample_key)
-            else:
-                prediction = merged.sample(context_arr, key=sample_key, guidance=guidance)
-            return prediction.trajectories
-
-        batched_sample = jax.vmap(_sample_trajectories)
         agent_ids = tuple(f"agent_{i}" for i in range(n_agents))
 
         scenarios: list[Scenario] = []
@@ -370,7 +411,7 @@ class ScenarioMiner:
                 [_scene_to_context_array(contexts[i], self.config.context_dim) for i in chunk]
             )
             key_stack = jnp.stack([subkeys[i] for i in chunk])
-            chunk_trajectories = batched_sample(context_stack, key_stack)
+            chunk_trajectories = batched_sample(model, context_stack, key_stack)
             for offset, i in enumerate(chunk):
                 scenarios.append(
                     Scenario(
@@ -605,7 +646,7 @@ class ScenarioMiner:
         )
         trainer = FlowGRPOSteeringTrainer(model=flow_model, config=grpo_cfg)
         for step in range(steering_config.num_steering_steps):
-            trainer.steer_step(probe_contexts, jax.random.fold_in(train_key, step))
+            trainer.steer_step_device(probe_contexts, jax.random.fold_in(train_key, step))
         return flow_model
 
     def adversarial_search(
@@ -658,7 +699,7 @@ class ScenarioMiner:
             base_ctx = _scene_to_context_array(candidate.context, context_dim)
             base_phys = base_ctx[:, :4]
             if perturbation_steps > 0:
-                delta_phys, _ = _run_adversarial_perturbation(
+                delta_phys, halted = _run_adversarial_perturbation(
                     self.model,
                     base_phys,
                     sample_key,
@@ -666,15 +707,27 @@ class ScenarioMiner:
                     perturbation_steps=perturbation_steps,
                     context_dim=context_dim,
                 )
+                if bool(halted):
+                    logger.warning(
+                        "Adversarial perturbation halted early due to non-finite gradients "
+                        "for candidate %d",
+                        index,
+                    )
             else:
                 delta_phys = jnp.zeros_like(base_phys)
 
             adv_phys = base_phys + delta_phys
+            headings_arr, speeds_arr = jax.device_get(
+                (
+                    safe_atan2(adv_phys[:, 3], adv_phys[:, 2]),
+                    safe_hypot(adv_phys[:, 2], adv_phys[:, 3]),
+                )
+            )
             adv_states = tuple(
                 AgentState(
                     position=adv_phys[i, :2],
-                    heading=float(safe_atan2(adv_phys[i, 3], adv_phys[i, 2])),
-                    velocity=float(safe_hypot(adv_phys[i, 2], adv_phys[i, 3])),
+                    heading=float(headings_arr[i]),
+                    velocity=float(speeds_arr[i]),
                     acceleration=s.acceleration,
                     agent_type=s.agent_type,
                 )
@@ -696,7 +749,11 @@ class ScenarioMiner:
                 continue
 
             adv_ctx_encoded = _scene_to_context_array(adv_context, context_dim)
-            adv_predictions = self.model.sample(adv_ctx_encoded, key=sample_key)
+            adv_trajs = _jit_single_sample_unguided(self.model, adv_ctx_encoded, sample_key)
+            adv_predictions = TrajectoryPrediction(
+                trajectories=adv_trajs,
+                agent_ids=tuple(f"agent_{i}" for i in range(adv_ctx_encoded.shape[0])),
+            )
             adv_scenario = Scenario(
                 context=adv_context,
                 predictions=adv_predictions,
