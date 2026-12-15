@@ -22,6 +22,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
+from substrax.math import safe_hypot
 
 
 # Sentinel written into trajectory/current channels at padded (invalid)
@@ -211,3 +212,109 @@ def prepare_padded_scene(
         jnp.asarray(reference_pose),
         jnp.asarray(agent_rows),
     )
+
+
+def prepare_padded_scene_jax(
+    raw: Mapping[str, Any],
+    *,
+    num_agents: int,
+    history_steps: int,
+    future_steps: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Pure-JAX static-shape counterpart to :func:`prepare_padded_scene`.
+
+    Executes inside ``jax.jit`` / ``jax.vmap`` / ``datarax.Pipeline`` compiled
+    stages with zero Device-to-Host transfers. Scenarios with zero eligible
+    agents return all-zero ``validity`` and ``has_usable = False`` rather than
+    ``None`` so batch shapes stay static for XLA compilation.
+
+    Args:
+        raw: WOD-style state dict with ``state/all/{x, y, bbox_yaw,
+            velocity_x, velocity_y, valid}`` arrays of shape
+            ``(num_raw_agents, total_steps)``.
+        num_agents: Number of agent slots in the fixed-shape output.
+        history_steps: Number of history steps preceding the future slice.
+        future_steps: Length of the future horizon to extract.
+
+    Returns:
+        Tuple ``(trajectories, validity, reference_pose, agent_rows, has_usable)``
+        matching :func:`prepare_padded_scene` shapes and dtypes, plus a scalar
+        boolean ``has_usable`` indicating whether at least one agent was selected.
+
+    Raises:
+        ValueError: If ``num_agents`` is not positive.
+    """
+    if num_agents <= 0:
+        msg = f"num_agents must be positive, got {num_agents}"
+        raise ValueError(msg)
+
+    current_step = history_steps - 1
+    end_step = history_steps + future_steps
+    valid_all = jnp.asarray(raw["state/all/valid"]) > 0
+    num_raw = valid_all.shape[0]
+    valid_future = valid_all[:, history_steps:end_step]
+    valid_counts = jnp.sum(valid_future.astype(jnp.int32), axis=1)
+    eligible = (valid_counts > 0) & valid_all[:, current_step]
+    score = jnp.where(eligible, valid_counts, jnp.zeros_like(valid_counts))
+
+    order = jnp.argsort(-score, stable=True)
+    if num_raw >= num_agents:
+        rows_raw = order[:num_agents]
+        in_bounds = jnp.ones((num_agents,), dtype=bool)
+    else:
+        pad = num_agents - num_raw
+        rows_raw = jnp.concatenate([order, jnp.zeros((pad,), dtype=order.dtype)], axis=0)
+        in_bounds = jnp.arange(num_agents) < num_raw
+
+    slot_selected = in_bounds & (score[rows_raw] > 0)
+    has_usable = jnp.any(slot_selected)
+    row_valid = valid_future[rows_raw] & slot_selected[:, jnp.newaxis]
+
+    x_all = jnp.asarray(raw["state/all/x"], dtype=jnp.float32)
+    y_all = jnp.asarray(raw["state/all/y"], dtype=jnp.float32)
+    yaw_all = jnp.asarray(raw["state/all/bbox_yaw"], dtype=jnp.float32)
+    vx_fut = jnp.asarray(raw["state/all/velocity_x"], dtype=jnp.float32)[
+        rows_raw, history_steps:end_step
+    ]
+    vy_fut = jnp.asarray(raw["state/all/velocity_y"], dtype=jnp.float32)[
+        rows_raw, history_steps:end_step
+    ]
+    safe_vx = jnp.where(row_valid, vx_fut, 0.0)
+    safe_vy = jnp.where(row_valid, vy_fut, 0.0)
+    speed = safe_hypot(safe_vx, safe_vy)
+
+    stacked = jnp.stack(
+        [
+            jnp.where(row_valid, x_all[rows_raw, history_steps:end_step], 0.0),
+            jnp.where(row_valid, y_all[rows_raw, history_steps:end_step], 0.0),
+            jnp.where(row_valid, yaw_all[rows_raw, history_steps:end_step], 0.0),
+            speed,
+        ],
+        axis=-1,
+    )
+    trajectories = jnp.where(
+        row_valid[:, :, jnp.newaxis],
+        stacked,
+        jnp.asarray(PAD_SENTINEL, dtype=jnp.float32),
+    )
+    validity = row_valid.astype(jnp.float32)
+
+    raw_pose = jnp.stack(
+        [
+            x_all[rows_raw, current_step],
+            y_all[rows_raw, current_step],
+            yaw_all[rows_raw, current_step],
+        ],
+        axis=-1,
+    )
+    reference_pose = jnp.where(
+        slot_selected[:, jnp.newaxis],
+        raw_pose,
+        jnp.asarray(0.0, dtype=jnp.float32),
+    )
+    agent_rows = jnp.where(
+        slot_selected,
+        rows_raw.astype(jnp.int32),
+        jnp.asarray(0, dtype=jnp.int32),
+    )
+    return trajectories, validity, reference_pose, agent_rows, has_usable

@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from diffav.data import PAD_SENTINEL, prepare_full_horizon_scene, prepare_padded_scene
+from diffav.data import (
+    PAD_SENTINEL,
+    prepare_full_horizon_scene,
+    prepare_padded_scene,
+    prepare_padded_scene_jax,
+)
 
 
 def _raw_scenario(
@@ -231,3 +237,40 @@ class TestPreparePaddedScene:
         # The least-tracked agent (3) is dropped; the four full-horizon agents
         # fill the slots, so the rows index exactly those source agents.
         assert set(np.asarray(rows).tolist()) == {0, 1, 2, 4}
+
+
+class TestPreparePaddedSceneJax:
+    """Pure-JAX static-shape scene preparation matches host extraction and is JIT-compatible."""
+
+    def test_matches_host_prepare_padded_scene_under_jit(self) -> None:
+        """Compiled prepare_padded_scene_jax matches prepare_padded_scene across all outputs."""
+        raw = _raw_scenario(num_agents=6, valid_agents=5)
+        raw["state/all/valid"][3, 13:21] = 0
+        host_res = prepare_padded_scene(raw, num_agents=4, history_steps=11, future_steps=10)
+        assert host_res is not None
+        h_traj, h_valid, h_pose, h_rows = host_res
+
+        jnp_raw = {k: jnp.asarray(v) for k, v in raw.items()}
+        j_traj, j_valid, j_pose, j_rows, usable = jax.jit(
+            lambda d: prepare_padded_scene_jax(d, num_agents=4, history_steps=11, future_steps=10)
+        )(jnp_raw)
+
+        assert bool(usable)
+        np.testing.assert_allclose(np.asarray(j_traj), np.asarray(h_traj), rtol=1e-6, atol=1e-6)
+        np.testing.assert_array_equal(np.asarray(j_valid), np.asarray(h_valid))
+        np.testing.assert_allclose(np.asarray(j_pose), np.asarray(h_pose), rtol=1e-6, atol=1e-6)
+        np.testing.assert_array_equal(np.asarray(j_rows), np.asarray(h_rows))
+
+    def test_zero_eligible_agents_returns_zero_validity_and_handles_fewer_raw_agents(self) -> None:
+        """Zero-eligible scenes stay static-shape with all-zero validity; NaNs stay isolated."""
+        raw_empty = _raw_scenario(num_agents=2, valid_agents=0)
+        raw_empty["state/all/x"][0, 11] = np.nan
+        traj, valid, pose, rows, usable = jax.jit(
+            lambda d: prepare_padded_scene_jax(d, num_agents=4, history_steps=11, future_steps=10)
+        )({k: jnp.asarray(v) for k, v in raw_empty.items()})
+        assert not bool(usable)
+        assert traj.shape == (4, 10, 4)
+        assert bool(jnp.all(valid == 0.0))
+        assert bool(jnp.all(jnp.isfinite(traj)))
+        assert bool(jnp.all(pose == 0.0))
+        assert bool(jnp.all(rows == 0))
