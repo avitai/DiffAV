@@ -25,6 +25,12 @@ from diffav.models.trajectory_diffusion import (
     TrajectoryDiffusionConfig,
     TrajectoryDiffusionModel,
 )
+from diffav.models.trajectory_flow import (
+    create_trajectory_flow_model,
+    FlowScheduleConfig,
+    TrajectoryFlowConfig,
+    TrajectoryFlowModel,
+)
 
 
 __all__ = [
@@ -34,6 +40,7 @@ __all__ = [
     "DiffusionScheduleConfig",
     "FactorizedSceneBackbone",
     "FactorizedSceneBackboneConfig",
+    "FlowScheduleConfig",
     "DiffAVCheckpointManager",
     "StabilityConfig",
     "StateNormalizationConfig",
@@ -43,6 +50,9 @@ __all__ = [
     "TrainingState",
     "TrajectoryDiffusionConfig",
     "TrajectoryDiffusionModel",
+    "TrajectoryFlowConfig",
+    "TrajectoryFlowModel",
     "TrajectoryTrainer",
+    "create_trajectory_flow_model",
     "create_trajectory_model",
 ]
