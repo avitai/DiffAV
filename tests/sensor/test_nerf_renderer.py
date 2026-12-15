@@ -59,6 +59,14 @@ def test_config_validates_far_gt_near() -> None:
         NeRFRendererConfig(context_dim=16, near_plane=10.0, far_plane=5.0)
 
 
+def test_config_validates_positive_image_dimensions() -> None:
+    """NeRFRendererConfig raises ValueError for non-positive height or width."""
+    with pytest.raises(ValueError, match="height"):
+        NeRFRendererConfig(context_dim=16, height=0)
+    with pytest.raises(ValueError, match="width"):
+        NeRFRendererConfig(context_dim=16, width=-2)
+
+
 class TestNeRFRenderer:
     """Tests for NeRFRenderer forward pass."""
 

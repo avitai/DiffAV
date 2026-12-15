@@ -238,6 +238,16 @@ class TestPaddingMask:
         out = backbone(traj, t, ctx, agent_valid_mask=valid)
         assert bool(jnp.all(jnp.isfinite(out)))
 
+    def test_masked_nan_time_or_agent_input_does_not_poison_valid_outputs(self) -> None:
+        """NaNs at masked time steps or padded agents stay isolated from valid outputs."""
+        backbone = _conditioned_backbone(use_social_interaction=True)
+        traj, t, ctx = _inputs()
+        bad_traj = traj.at[0, 0, :].set(jnp.nan)
+        t_mask = jnp.ones((traj.shape[0], traj.shape[1]), dtype=bool).at[0, 0].set(False)
+        out = backbone(bad_traj, t, ctx, time_valid_mask=t_mask)
+        assert bool(jnp.all(jnp.isfinite(out[0, 1:])))
+        assert bool(jnp.all(jnp.isfinite(out[1:])))
+
 
 class TestPermutationEquivariance:
     """Agent ordering is carried by row alignment, not a positional embedding."""

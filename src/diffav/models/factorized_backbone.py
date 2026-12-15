@@ -381,6 +381,20 @@ class _FactorizedBlock(nnx.Module):
         )
 
 
+def _sanitize_trajectories(
+    trajectories: jax.Array,
+    agent_valid_mask: jax.Array | None,
+    time_valid_mask: jax.Array | None,
+) -> jax.Array:
+    """Zero out masked agents and timesteps before projection to isolate NaNs."""
+    safe = trajectories
+    if agent_valid_mask is not None:
+        safe = jnp.where(agent_valid_mask[:, jnp.newaxis, jnp.newaxis], safe, 0.0)
+    if time_valid_mask is not None:
+        safe = jnp.where(time_valid_mask[:, :, jnp.newaxis], safe, 0.0)
+    return safe
+
+
 class FactorizedSceneBackbone(nnx.Module):
     """Factorized temporal + social denoiser for multi-agent trajectories."""
 
@@ -491,7 +505,10 @@ class FactorizedSceneBackbone(nnx.Module):
                 raise ValueError(msg)
             base_dropout_key = rngs.dropout()
 
-        x = self.input_proj(noisy_trajectories)
+        safe_trajectories = _sanitize_trajectories(
+            noisy_trajectories, agent_valid_mask, time_valid_mask
+        )
+        x = self.input_proj(safe_trajectories)
         x = x + get_1d_sincos_pos_embed(self.config.hidden_dim, future_steps)[None, :, :]
 
         time_embedding = self.timestep_embedder(jnp.atleast_1d(timestep))[0]

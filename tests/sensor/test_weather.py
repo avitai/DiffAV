@@ -44,6 +44,12 @@ class TestRainAugmentation:
         out = op.apply(Element(data={"image": _IMAGE})).data
         assert not jnp.allclose(out["image"], _IMAGE)
 
+    def test_invalid_streak_length_raises(self) -> None:
+        with pytest.raises(ValueError, match="streak_length"):
+            RainConfig(field_key="image", streak_length=0.0)
+        with pytest.raises(ValueError, match="streak_length"):
+            RainConfig(field_key="image", streak_length=1.5)
+
 
 class TestFogAugmentation:
     def test_output_shape_unchanged(self) -> None:

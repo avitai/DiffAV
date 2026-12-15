@@ -90,6 +90,8 @@ class NeRFRendererConfig:
 
     def __post_init__(self) -> None:
         """Validate configuration parameters."""
+        validate_positive("height", self.height)
+        validate_positive("width", self.width)
         validate_positive("num_samples", self.num_samples)
         validate_positive("context_dim", self.context_dim)
         validate_positive("hidden_dim", self.hidden_dim)

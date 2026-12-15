@@ -18,6 +18,7 @@ from diffav.core.constants import (
     AGENT_TOKEN_VALID,
     STACKED_HISTORY,
     STATE_VALID,
+    WOD_HISTORY_STEPS,
 )
 from diffav.data.encoders._dropout import (
     enable_dropout_stream_if_needed,
@@ -89,7 +90,25 @@ class AgentEncoder(OperatorModule):
         valid = jnp.asarray(data[STATE_VALID])
 
         agent_valid = jnp.any(valid > 0, axis=-1)
-        safe_history = jnp.where(agent_valid[:, jnp.newaxis], history, 0.0)
+        num_agents = history.shape[0]
+        valid_steps = valid.shape[-1] if valid.ndim >= 2 else 0
+        if valid_steps > 0 and history.shape[-1] % valid_steps == 0:
+            hist_steps = valid_steps
+        elif valid_steps >= WOD_HISTORY_STEPS and history.shape[-1] % WOD_HISTORY_STEPS == 0:
+            hist_steps = WOD_HISTORY_STEPS
+        else:
+            hist_steps = 0
+        if hist_steps > 0:
+            step_valid = valid[:, :hist_steps] > 0
+            num_fields = history.shape[-1] // hist_steps
+            safe_history = jnp.where(
+                step_valid[:, jnp.newaxis, :],
+                history.reshape(num_agents, num_fields, hist_steps),
+                0.0,
+            ).reshape(num_agents, -1)
+        else:
+            safe_history = history
+        safe_history = jnp.where(agent_valid[:, jnp.newaxis], safe_history, 0.0)
 
         projected = self.input_proj(safe_history)
         projected = self.input_norm(projected)

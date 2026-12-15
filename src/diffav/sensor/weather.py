@@ -62,6 +62,8 @@ class RainConfig(ModalityOperatorConfig):
             raise ValueError(f"intensity must be in [0, 1], got {self.intensity}")
         if self.streak_density <= 0.0:
             raise ValueError(f"streak_density must be > 0, got {self.streak_density}")
+        if not 0.0 < self.streak_length <= 1.0:
+            raise ValueError(f"streak_length must be in (0, 1], got {self.streak_length}")
 
 
 class RainAugmentation(ModalityOperator):

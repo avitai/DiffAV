@@ -158,6 +158,17 @@ class TestAgentEncoder:
             np.asarray(det_a["agent_emb"]), np.asarray(det_b["agent_emb"])
         )
 
+    def test_partial_valid_step_nan_does_not_poison_agent_embeddings(self) -> None:
+        """An invalid history step containing NaN never poisons valid agents' embeddings."""
+        enc = AgentEncoder(
+            AgentEncoderConfig(embed_dim=16, num_heads=2, mlp_hidden=28, dropout_rate=0.0),
+            rngs=nnx.Rngs(0),
+        )
+        history = jnp.zeros((2, 28), dtype=jnp.float32).at[0, 0].set(jnp.nan)
+        valid = jnp.array([[0.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]], dtype=jnp.float32)
+        out = enc.apply(Element(data={"stacked_history": history, "state/all/valid": valid})).data
+        assert bool(jnp.all(jnp.isfinite(out["agent_emb"])))
+
     def test_dropout_train_mode_differentiable_under_jit(self, sample_data: dict[str, Any]) -> None:
         """Gradients flow through the encoder in train mode under ``nnx.jit`` with explicit key."""
         enc = AgentEncoder(

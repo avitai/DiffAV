@@ -221,9 +221,10 @@ class IDMRoutePlanner:
             next_agents = _advance_agents_constant_velocity(agents, cfg.bicycle.dt)
             return (next_ego, next_agents), (accel, steer, next_ego)
 
+        safe_agents = jnp.where(obs.agent_valid[:, jnp.newaxis], obs.agent_states, 0.0)
         _, (accels, steers, traj) = jax.lax.scan(
             _step,
-            (obs.ego_state, obs.agent_states),
+            (obs.ego_state, safe_agents),
             None,
             length=cfg.horizon_steps,
         )

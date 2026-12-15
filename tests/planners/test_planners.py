@@ -737,3 +737,64 @@ class TestCBFQPAndPiecewiseJerkAndMRM:
             lambda t: _proposal_collision_penalty(t, agent_fc, obs_obb, config=pdm_cfg)
         )(ego_traj)
         assert bool(jnp.all(jnp.isfinite(g_pdm_obb)))
+
+        # PDMClosed.score_candidates and IDMRoutePlanner.plan keep agent_states gradients finite
+        # when invalid agent slots carry NaNs.
+        pdm = PDMClosedPlanner(
+            PDMClosedConfig(horizon_steps=4, lateral_offsets=(0.0,), target_speeds=(10.0,))
+        )
+        g_pdm_agents = jax.grad(
+            lambda ag: jnp.sum(
+                pdm.score_candidates(
+                    PlannerObservation(
+                        ego_state=ego,
+                        agent_states=ag,
+                        agent_valid=jnp.array([True, False]),
+                        route_waypoints=jnp.array([[0.0, 0.0], [50.0, 0.0]], dtype=jnp.float32),
+                        route_valid=jnp.array([True, True]),
+                    )
+                )[0]
+            )
+        )(nan_agent_states)
+        assert bool(jnp.all(jnp.isfinite(g_pdm_agents)))
+
+        idm_planner = IDMRoutePlanner(IDMConfig(horizon_steps=4))
+        g_idm_agents = jax.grad(
+            lambda ag: jnp.sum(
+                idm_planner.plan(
+                    PlannerObservation(
+                        ego_state=ego,
+                        agent_states=ag,
+                        agent_valid=jnp.array([True, False]),
+                        route_waypoints=jnp.array([[0.0, 0.0], [50.0, 0.0]], dtype=jnp.float32),
+                        route_valid=jnp.array([True, True]),
+                    )
+                ).planned_trajectory
+            )
+        )(nan_agent_states)
+        assert bool(jnp.all(jnp.isfinite(g_idm_agents)))
+
+    def test_mpc_shield_unconverged_qp_emits_exact_fallback_gradients(self) -> None:
+        """Unconverged internal speed/CBF QPs yield finite fallback-branch gradients under AD."""
+        from diffav.planners.mpc_shield import (
+            _speed_qp_or_fallback,  # pyright: ignore[reportPrivateUsage]
+            PiecewiseJerkSpeedConfig,
+        )
+
+        unconv_cfg = PiecewiseJerkSpeedConfig(horizon_steps=5, qp_max_iterations=1)
+
+        def _fallback_loss(v0: jax.Array) -> jax.Array:
+            fb = jnp.full((5,), -0.5 * v0)
+            out = _speed_qp_or_fallback(
+                v0,
+                jnp.asarray(10.0, dtype=jnp.float32),
+                jnp.full((5,), -100.0, dtype=jnp.float32),
+                fb,
+                unconv_cfg,
+            )
+            return jnp.sum(out)
+
+        grad_rev = jax.grad(_fallback_loss)(jnp.asarray(10.0, dtype=jnp.float32))
+        grad_fwd = jax.jacfwd(_fallback_loss)(jnp.asarray(10.0, dtype=jnp.float32))
+        assert float(grad_rev) == pytest.approx(-2.5, abs=1e-5)
+        assert float(grad_fwd) == pytest.approx(-2.5, abs=1e-5)

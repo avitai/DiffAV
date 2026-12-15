@@ -287,7 +287,8 @@ class PDMClosedPlanner:
             [lat for _ in cfg.target_speeds for lat in cfg.lateral_offsets],
             dtype=dtype,
         )
-        agent_forecast = _forecast_agents(obs.agent_states, cfg.horizon_steps, cfg.bicycle.dt)
+        safe_agents = jnp.where(obs.agent_valid[:, jnp.newaxis], obs.agent_states, 0.0)
+        agent_forecast = _forecast_agents(safe_agents, cfg.horizon_steps, cfg.bicycle.dt)
 
         def _eval_one(
             v_target: jax.Array, lat_off: jax.Array
