@@ -409,6 +409,7 @@ def _compute_dpo_loss_impl(
     *,
     config: DPOAlignmentConfig,
     physics: DiffAVPhysicsLoss | None,
+    artifex_trainer: DPOTrainer | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """Unbound transform-safe DPO + physics loss using traced policy and reference models."""
     chosen = batch["chosen"]
@@ -438,21 +439,23 @@ def _compute_dpo_loss_impl(
             config,
         )
     else:
-        ref_scorer = None if reference_model is None else base_scorer.bind(reference_model)
-        artifex_trainer = DPOTrainer(
-            model=model,
-            reference_model=reference_model,
-            optimizer=None,  # type: ignore[arg-type]
-            config=DPOConfig(
-                beta=config.beta,
-                label_smoothing=config.label_smoothing,
-                reference_free=config.reference_free,
-            ),
-            policy_adapter=policy_scorer,
-            reference_adapter=ref_scorer,
-        )
+        active_trainer = artifex_trainer
+        if active_trainer is None:
+            ref_scorer = None if reference_model is None else base_scorer.bind(reference_model)
+            active_trainer = DPOTrainer(
+                model=model,
+                reference_model=reference_model,
+                optimizer=None,  # type: ignore[arg-type]
+                config=DPOConfig(
+                    beta=config.beta,
+                    label_smoothing=config.label_smoothing,
+                    reference_free=config.reference_free,
+                ),
+                policy_adapter=policy_scorer,
+                reference_adapter=ref_scorer,
+            )
         pref_batch = PreferenceBatch(chosen=chosen_seq, rejected=rejected_seq)
-        total_loss, artifex_aux = artifex_trainer.create_loss_fn()(model, pref_batch)
+        total_loss, artifex_aux = active_trainer.create_loss_fn()(model, pref_batch)
         dpo_aux = {
             "chosen_log_ratios": jnp.asarray(artifex_aux["chosen_log_ratios"]),
             "rejected_log_ratios": jnp.asarray(artifex_aux["rejected_log_ratios"]),
@@ -668,6 +671,11 @@ class DPOAlignmentTrainer:
             per-metric values for logging.
         """
         model = policy_model if policy_model is not None else self.model
+        active_trainer = (
+            self.artifex_trainer
+            if self.artifex_trainer.reference_model is self.reference_model
+            else None
+        )
         return _compute_dpo_loss_impl(
             model,
             self.reference_model,
@@ -675,6 +683,7 @@ class DPOAlignmentTrainer:
             key,
             config=self.config,
             physics=self.physics,
+            artifex_trainer=active_trainer,
         )
 
     def compute_dpo_step(
