@@ -431,3 +431,17 @@ class TestComputeKinematicFeatures:
             assert_forward_error(
                 b_np[finite], e_np[finite], condition=1.0, what="vmapped kinematic feature"
             )
+
+    def test_bicycle_residuals_double_where_blocks_masked_nan_gradients(self) -> None:
+        """Masked NaN trajectory slots must produce finite zero gradients."""
+        constraint = BicycleModelConstraint()
+        traj = jnp.zeros((2, 6, 4), dtype=jnp.float32)
+        traj = traj.at[0, :, 0].set(jnp.arange(6, dtype=jnp.float32) * 1.2)
+        traj = traj.at[0, :, 3].set(10.0)
+        traj = traj.at[1, :, :].set(jnp.nan)
+        valid_mask = jnp.array([[True] * 6, [False] * 6])
+
+        grad = jax.grad(lambda t: constraint.compute_residuals(t, valid_mask=valid_mask))(traj)
+        assert bool(jnp.all(jnp.isfinite(grad)))
+        np.testing.assert_array_equal(np.asarray(grad[1]), np.zeros((6, 4)))
+        assert float(jnp.linalg.norm(grad[0])) > 0.0

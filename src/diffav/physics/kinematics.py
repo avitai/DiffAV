@@ -205,12 +205,16 @@ class BicycleModelConstraint:
         Returns:
             Scalar residual (sum of position and heading residuals).
         """
-        position_sq, heading_sq = _compute_raw_residuals(
-            trajectories, self.config, agent_types=agent_types
-        )
         if valid_mask is None:
+            position_sq, heading_sq = _compute_raw_residuals(
+                trajectories, self.config, agent_types=agent_types
+            )
             return jnp.mean(position_sq) + jnp.mean(heading_sq)
         valid = valid_mask.astype(bool)
+        safe_trajectories = jnp.where(valid[:, :, jnp.newaxis], trajectories, 0.0)
+        position_sq, heading_sq = _compute_raw_residuals(
+            safe_trajectories, self.config, agent_types=agent_types
+        )
         transition_bool = valid[:, :-1] & valid[:, 1:]
         transition_valid = transition_bool.astype(position_sq.dtype)
         denom = jnp.maximum(jnp.sum(transition_valid), 1.0)

@@ -251,8 +251,12 @@ class DiffAVPhysicsLoss:
         if road_edges is None:
             return jnp.array(0.0)
 
+        positions = trajectories[:, :, :2]
+        if valid_mask is not None:
+            step_bool = valid_mask.astype(bool)
+            positions = jnp.where(step_bool[:, :, jnp.newaxis], positions, 0.0)
         signed = signed_distances_to_road_edges(
-            trajectories[:, :, :2], road_edges, chunk_size=self.config.offroad_chunk_size
+            positions, road_edges, chunk_size=self.config.offroad_chunk_size
         )
         penalty = jnp.maximum(signed, 0.0) ** 2
         if valid_mask is None:
@@ -283,15 +287,19 @@ class DiffAVPhysicsLoss:
         if self.config.momentum_variation_weight <= 0:
             return jnp.array(0.0)
 
-        velocity = trajectories[:, :, 3:4]
-        heading = trajectories[:, :, 2:3]
-        momentum = velocity * jnp.concatenate([jnp.cos(heading), jnp.sin(heading)], axis=-1)
-
         if valid_mask is None:
+            velocity = trajectories[:, :, 3:4]
+            heading = trajectories[:, :, 2:3]
+            momentum = velocity * jnp.concatenate([jnp.cos(heading), jnp.sin(heading)], axis=-1)
             total_momentum = jnp.sum(momentum, axis=0)
             return jnp.mean(jnp.var(total_momentum, axis=0))
 
         step_bool = valid_mask.astype(bool)
+        safe_velocity = jnp.where(step_bool[:, :, None], trajectories[:, :, 3:4], 0.0)
+        safe_heading = jnp.where(step_bool[:, :, None], trajectories[:, :, 2:3], 0.0)
+        momentum = safe_velocity * jnp.concatenate(
+            [jnp.cos(safe_heading), jnp.sin(safe_heading)], axis=-1
+        )
         safe_momentum = jnp.where(step_bool[:, :, None], momentum, 0.0)
         total_momentum = jnp.sum(safe_momentum, axis=0)
         any_valid_t = jnp.any(step_bool, axis=0)
