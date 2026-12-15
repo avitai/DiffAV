@@ -21,7 +21,10 @@ from artifex.generative_models.core.configuration.flow_config import (
     VALID_FLOW_MATCHING_SOLVERS,
     VALID_FLOW_PREDICTION_TYPES,
 )
-from artifex.generative_models.models.flow.flow_matching import FlowMatchingModel
+from artifex.generative_models.models.flow.flow_matching import (
+    FlowMatchingModel,
+    prediction_to_velocity,
+)
 from artifex.generative_models.training.trainers.flow_trainer import (
     FlowTrainer,
     FlowTrainingConfig,
@@ -141,9 +144,10 @@ def _pack_conditioning(
     scene_token_valid: jax.Array | None = None,
     agent_valid_mask: jax.Array | None = None,
     time_valid_mask: jax.Array | None = None,
+    dropout_keys: jax.Array | None = None,
 ) -> jax.Array | dict[str, jax.Array | None]:
     """Pack scene conditioning into a bare array or PyTree mapping for ``FlowMatchingModel``."""
-    extras = (scene_tokens, scene_token_valid, agent_valid_mask, time_valid_mask)
+    extras = (scene_tokens, scene_token_valid, agent_valid_mask, time_valid_mask, dropout_keys)
     if all(item is None for item in extras):
         return scene_context
     return {
@@ -152,6 +156,7 @@ def _pack_conditioning(
         "scene_token_valid": scene_token_valid,
         "agent_valid_mask": agent_valid_mask,
         "time_valid_mask": time_valid_mask,
+        "dropout_keys": dropout_keys,
     }
 
 
@@ -163,13 +168,14 @@ def _unpack_conditioning(
     jax.Array | None,
     jax.Array | None,
     jax.Array | None,
+    jax.Array | None,
 ]:
-    """Unpack scene context and optional map/validity masks from ``conditioning``."""
+    """Unpack scene context and optional map/validity/dropout tensors from ``conditioning``."""
     if conditioning is None:
         msg = "TrajectoryFlowModel requires scene_context conditioning"
         raise ValueError(msg)
     if not isinstance(conditioning, Mapping):
-        return conditioning, None, None, None, None
+        return conditioning, None, None, None, None, None
     scene_context = conditioning["scene_context"]
     if scene_context is None:
         msg = "conditioning['scene_context'] cannot be None"
@@ -180,7 +186,19 @@ def _unpack_conditioning(
         conditioning.get("scene_token_valid"),
         conditioning.get("agent_valid_mask"),
         conditioning.get("time_valid_mask"),
+        conditioning.get("dropout_keys"),
     )
+
+
+def _resolve_batch_dropout_keys(
+    rngs: nnx.Rngs | None,
+    cond_dropout_keys: jax.Array | None,
+    batch_size: int,
+) -> jax.Array | None:
+    """Resolve per-batch dropout keys outside ``jax.vmap`` to avoid cross-trace RNG mutation."""
+    if rngs is not None:
+        return jax.random.split(rngs.dropout(), batch_size)
+    return cond_dropout_keys
 
 
 class _BatchedSceneVelocityAdapter(nnx.Module):
@@ -205,9 +223,15 @@ class _BatchedSceneVelocityAdapter(nnx.Module):
         rngs: nnx.Rngs | None = None,
     ) -> jax.Array:
         """Evaluate ``FactorizedSceneBackbone`` across a leading batch dimension."""
-        scene_context, scene_tokens, scene_token_valid, agent_valid_mask, time_valid_mask = (
-            _unpack_conditioning(conditioning)
-        )
+        (
+            scene_context,
+            scene_tokens,
+            scene_token_valid,
+            agent_valid_mask,
+            time_valid_mask,
+            cond_dropout_keys,
+        ) = _unpack_conditioning(conditioning)
+        dropout_keys = _resolve_batch_dropout_keys(rngs, cond_dropout_keys, x.shape[0])
         t_scaled = jnp.asarray(t, dtype=x.dtype) * self.time_scale
         if time_valid_mask is not None:
             x = jnp.where(time_valid_mask[..., None], x, jnp.zeros_like(x))
@@ -220,8 +244,10 @@ class _BatchedSceneVelocityAdapter(nnx.Module):
             tok_v_i: jax.Array | None,
             ag_v_i: jax.Array | None,
             tm_v_i: jax.Array | None,
+            dkey_i: jax.Array | None,
         ) -> jax.Array:
             """Run factorized backbone on one scene element."""
+            elem_rngs = nnx.Rngs(dropout=dkey_i) if dkey_i is not None else None
             return self.backbone(
                 x_i,
                 t_i,
@@ -230,10 +256,16 @@ class _BatchedSceneVelocityAdapter(nnx.Module):
                 scene_token_valid=tok_v_i,
                 agent_valid_mask=ag_v_i,
                 time_valid_mask=tm_v_i,
-                rngs=rngs,
+                rngs=elem_rngs,
             )
 
-        optional_args = (scene_tokens, scene_token_valid, agent_valid_mask, time_valid_mask)
+        optional_args = (
+            scene_tokens,
+            scene_token_valid,
+            agent_valid_mask,
+            time_valid_mask,
+            dropout_keys,
+        )
         in_axes = (0, 0, 0, *(0 if arg is not None else None for arg in optional_args))
         return jax.vmap(_eval_one, in_axes=in_axes)(x, t_scaled, scene_context, *optional_args)
 
@@ -319,6 +351,7 @@ class TrajectoryFlowModel(nnx.Module):
         scene_token_valid: jax.Array | None = None,
         agent_valid_mask: jax.Array | None = None,
         time_valid_mask: jax.Array | None = None,
+        rngs: nnx.Rngs | None = None,
     ) -> jax.Array:
         """Evaluate instantaneous velocity field ``v_theta(x_t, t | scene_context)``."""
         unbatched = x_t.ndim == 3
@@ -332,7 +365,17 @@ class TrajectoryFlowModel(nnx.Module):
             agent_valid_mask=_maybe_add_batch(agent_valid_mask, unbatched),
             time_valid_mask=_maybe_add_batch(time_valid_mask, unbatched),
         )
-        vel = self.flow_model.velocity(x_in, t_in, conditioning=cond)
+        if rngs is None:
+            vel = self.flow_model.velocity(x_in, t_in, conditioning=cond)
+        else:
+            pred = self.flow_model(x_in, t_in, conditioning=cond, rngs=rngs)
+            vel = prediction_to_velocity(
+                pred,
+                x_in,
+                t_in,
+                prediction_type=self.config.schedule.prediction_type,
+                time_eps=self.flow_model.config.time_eps,
+            )
         return vel[0] if unbatched else vel
 
     def sample(
@@ -410,17 +453,24 @@ class TrajectoryFlowModel(nnx.Module):
         if mask_b is not None:
             traj_norm = jnp.where(mask_b[..., None] > 0, traj_norm, jnp.zeros_like(traj_norm))
 
+        flow_key, dropout_key = jax.random.split(key)
+        dropout_keys = (
+            jax.random.split(dropout_key, traj_b.shape[0])
+            if self.config.dropout_rate > 0.0
+            else None
+        )
         cond = _pack_conditioning(
             ctx_b,
             scene_tokens=_maybe_add_batch(scene_tokens, unbatched),
             scene_token_valid=_maybe_add_batch(scene_token_valid, unbatched),
             agent_valid_mask=resolved_ag,
             time_valid_mask=resolved_tm,
+            dropout_keys=dropout_keys,
         )
         batch: dict[str, Any] = {"x": traj_norm, "conditioning": cond}
         if mask_b is not None:
             batch["loss_mask"] = mask_b[..., None]
-        return self._flow_trainer.compute_loss(self.flow_model, batch, key)
+        return self._flow_trainer.compute_loss(self.flow_model, batch, flow_key)
 
 
 def create_trajectory_flow_model(
