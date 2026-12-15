@@ -327,9 +327,89 @@ class Eventually:
         )
 
 
+def _prefix_minish_matrix(
+    lhs: jax.Array,
+    *,
+    approx_method: ApproxMethod,
+    temperature: float,
+) -> jax.Array:
+    """Compute ``prefix[t, tau] = minish(lhs[t : tau+1])`` in ``O(T^2)`` memory.
+
+    Uses ``jax.lax.associative_scan`` over ``tau`` (Blelloch parallel prefix scan
+    with the online-softmax monoid for smooth approximations) so ``Until`` avoids
+    allocating an ``O(T^3)`` broadcast tensor.
+    """
+    if temperature <= 0.0:
+        msg = f"temperature must be positive, got {temperature}"
+        raise ValueError(msg)
+    if approx_method not in ("true", "logsumexp", "softmax"):
+        msg = f"Unsupported approx_method: {approx_method!r}"
+        raise ValueError(msg)
+
+    vals = jnp.asarray(lhs)
+    work_dtype = vals.dtype if jnp.issubdtype(vals.dtype, jnp.floating) else jnp.float32
+    u = -vals.astype(work_dtype)
+    num_steps = u.shape[-1]
+    idx = jnp.arange(num_steps)
+    tri = idx[None, :] >= idx[:, None]
+    u_grid = jnp.broadcast_to(u[..., None, :], (*u.shape[:-1], num_steps, num_steps))
+    active = jnp.broadcast_to(tri, u_grid.shape)
+
+    is_nan = active & jnp.isnan(u_grid)
+    is_pos_inf = active & jnp.isposinf(u_grid)
+    is_finite = active & jnp.isfinite(u_grid)
+
+    has_nan = jax.lax.associative_scan(jnp.logical_or, is_nan, axis=-1)
+    has_pos_inf = jax.lax.associative_scan(jnp.logical_or, is_pos_inf, axis=-1)
+    has_finite = jax.lax.associative_scan(jnp.logical_or, is_finite, axis=-1)
+
+    zero = jnp.zeros((), dtype=work_dtype)
+    one = jnp.ones((), dtype=work_dtype)
+    pos_inf = jnp.asarray(jnp.inf, dtype=work_dtype)
+    neg_inf = jnp.asarray(-jnp.inf, dtype=work_dtype)
+    safe_u = jnp.where(is_finite, u_grid, zero)
+
+    if approx_method == "true":
+        raw = jax.lax.associative_scan(jnp.maximum, jnp.where(is_finite, safe_u, neg_inf), axis=-1)
+        out = jnp.where(has_pos_inf, pos_inf, jnp.where(has_finite, raw, neg_inf))
+        return -jnp.where(has_nan, jnp.asarray(jnp.nan, dtype=work_dtype), out)
+
+    scaled = temperature * safe_u
+    m0 = jax.lax.stop_gradient(jnp.where(is_finite, scaled, neg_inf))
+    m0_safe = jnp.where(is_finite, m0, zero)
+    w0 = jnp.where(is_finite, jnp.exp(scaled - m0_safe), zero)
+    wu0 = w0 * safe_u
+
+    def _combine(
+        left: tuple[jax.Array, jax.Array, jax.Array],
+        right: tuple[jax.Array, jax.Array, jax.Array],
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Associative online-softmax monoid over shifted ``(max, sum_w, sum_wu)``."""
+        m1, w1, wu1 = left
+        m2, w2, wu2 = right
+        m = jnp.maximum(m1, m2)
+        m_safe = jnp.where(jnp.isfinite(m), m, zero)
+        e1 = jnp.where(
+            jnp.isfinite(m1), jnp.exp(jnp.where(jnp.isfinite(m1), m1 - m_safe, zero)), zero
+        )
+        e2 = jnp.where(
+            jnp.isfinite(m2), jnp.exp(jnp.where(jnp.isfinite(m2), m2 - m_safe, zero)), zero
+        )
+        return m, w1 * e1 + w2 * e2, wu1 * e1 + wu2 * e2
+
+    m_scan, w_scan, wu_scan = jax.lax.associative_scan(_combine, (m0, w0, wu0), axis=-1)
+    safe_w = jnp.where(has_finite, w_scan, one)
+    if approx_method == "logsumexp":
+        reduced = (jnp.where(has_finite, m_scan, zero) + jnp.log(safe_w)) / temperature
+    else:
+        reduced = wu_scan / safe_w
+    out = jnp.where(has_pos_inf, pos_inf, jnp.where(has_finite, reduced, neg_inf))
+    return -jnp.where(has_nan, jnp.asarray(jnp.nan, dtype=work_dtype), out)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Until:
-    """Temporal ``left U_[a, b] right`` evaluated via masked 3D triangular tensor reduction."""
+    """Temporal ``left U_[a, b] right`` evaluated via ``O(T^2)`` associative prefix scan."""
 
     left: STLFormula
     right: STLFormula
@@ -350,20 +430,8 @@ class Until:
         lhs = self.left.robustness(signal, approx_method=approx_method, temperature=temperature)
         rhs = self.right.robustness(signal, approx_method=approx_method, temperature=temperature)
         num_steps = lhs.shape[-1]
-        idx = jnp.arange(num_steps)
-        # (t, tau, k): k in [t, tau]
-        between_mask = (idx[None, None, :] >= idx[:, None, None]) & (
-            idx[None, None, :] <= idx[None, :, None]
-        )
-        lhs_grid = jnp.broadcast_to(
-            lhs[..., None, None, :], (*lhs.shape[:-1], num_steps, num_steps, num_steps)
-        )
-        prefix_lhs = minish(
-            lhs_grid,
-            axis=-1,
-            approx_method=approx_method,
-            temperature=temperature,
-            mask=between_mask,
+        prefix_lhs = _prefix_minish_matrix(
+            lhs, approx_method=approx_method, temperature=temperature
         )
         rhs_grid = jnp.broadcast_to(rhs[..., None, :], (*rhs.shape[:-1], num_steps, num_steps))
         witness = minish(

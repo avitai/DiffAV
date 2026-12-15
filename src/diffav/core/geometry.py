@@ -816,6 +816,54 @@ def pairwise_rounded_box_distances(
     return signed_core - shrinking[:, jnp.newaxis] - shrinking[jnp.newaxis, :]
 
 
+def one_to_many_rounded_box_distances(
+    ego_center: jax.Array,
+    ego_heading: jax.Array,
+    ego_dimensions: jax.Array,
+    other_centers: jax.Array,
+    other_headings: jax.Array,
+    other_dimensions: jax.Array,
+    *,
+    corner_rounding_factor: float = CORNER_ROUNDING_FACTOR,
+) -> jax.Array:
+    """Signed clearance from one ego rounded OBB to ``N`` other OBBs in ``O(N)`` work.
+
+    Matches row ``0, 1:`` of :func:`pairwise_rounded_box_distances` without
+    forming the ``(N + 1, N + 1)`` all-pairs Minkowski matrix.
+
+    Args:
+        ego_center: Ego centre ``(2,)``.
+        ego_heading: Ego heading scalar (rad).
+        ego_dimensions: Ego ``[length, width]`` ``(2,)``.
+        other_centers: Neighbour centres ``(N, 2)``.
+        other_headings: Neighbour headings ``(N,)`` (rad).
+        other_dimensions: Neighbour ``[length, width]`` ``(N, 2)``.
+        corner_rounding_factor: Corner-rounding ratio in ``[0, 1]``.
+
+    Returns:
+        Signed clearances ``(N,)`` (negative when overlapping).
+    """
+    num_others = other_centers.shape[0]
+    if num_others == 0:
+        return jnp.zeros((0,), dtype=ego_center.dtype)
+    ego_shrink = jnp.minimum(ego_dimensions[0], ego_dimensions[1]) * (0.5 * corner_rounding_factor)
+    ego_core = jnp.maximum(ego_dimensions - 2.0 * ego_shrink, 0.0)
+    ego_corners = _ccw_box_corners(
+        ego_center[jnp.newaxis, :],
+        jnp.asarray(ego_heading)[jnp.newaxis],
+        ego_core[jnp.newaxis, :],
+    )  # (1, 4, 2)
+    other_shrink = jnp.minimum(other_dimensions[:, 0], other_dimensions[:, 1]) * (
+        0.5 * corner_rounding_factor
+    )
+    other_core = jnp.maximum(other_dimensions - 2.0 * other_shrink[:, jnp.newaxis], 0.0)
+    neg_other_corners = -_ccw_box_corners(other_centers, other_headings, other_core)  # (N, 4, 2)
+    ego_box = jnp.broadcast_to(ego_corners, (num_others, 4, 2))
+    minkowski = _minkowski_sum_ccw_boxes(ego_box, neg_other_corners)
+    signed_core = _origin_signed_distance_to_ccw_polygon(minkowski)
+    return signed_core - ego_shrink - other_shrink
+
+
 def compute_rounded_box_distances(
     centers: jax.Array,
     headings: jax.Array,

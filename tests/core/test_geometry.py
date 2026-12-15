@@ -623,3 +623,39 @@ class TestRoundedBoxDistancesCore:
         assert bool(jnp.all(jnp.isfinite(grad_obb)))
         np.testing.assert_array_equal(np.asarray(grad_obb[2]), np.zeros((4, 4)))
         assert float(jnp.linalg.norm(grad_obb[0])) > 0.0
+
+    def test_one_to_many_rounded_box_distances_matches_pairwise_row(self) -> None:
+        """O(N) ego-to-neighbour OBB clearances match pairwise_rounded_box_distances[0, 1:]."""
+        from diffav.core.geometry import (
+            one_to_many_rounded_box_distances,
+            pairwise_rounded_box_distances,
+        )
+
+        centers = jnp.array([[0.0, 0.0], [6.0, 0.5], [-4.0, 3.0], [1.5, 0.2]], dtype=jnp.float32)
+        headings = jnp.array([0.1, -0.2, 1.1, 0.0], dtype=jnp.float32)
+        dims = jnp.array([[4.5, 2.0], [5.0, 2.1], [4.0, 1.8], [4.5, 2.0]], dtype=jnp.float32)
+
+        expected = pairwise_rounded_box_distances(centers, headings, dims)[0, 1:]
+        actual = one_to_many_rounded_box_distances(
+            centers[0], headings[0], dims[0], centers[1:], headings[1:], dims[1:]
+        )
+        np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), rtol=1e-5, atol=1e-5)
+
+        grad = jax.grad(
+            lambda c: jnp.sum(
+                one_to_many_rounded_box_distances(
+                    c, headings[0], dims[0], centers[1:], headings[1:], dims[1:]
+                )
+            )
+        )(centers[0])
+        assert bool(jnp.all(jnp.isfinite(grad)))
+
+        empty = one_to_many_rounded_box_distances(
+            centers[0],
+            headings[0],
+            dims[0],
+            jnp.zeros((0, 2), dtype=jnp.float32),
+            jnp.zeros((0,), dtype=jnp.float32),
+            jnp.zeros((0, 2), dtype=jnp.float32),
+        )
+        assert empty.shape == (0,)

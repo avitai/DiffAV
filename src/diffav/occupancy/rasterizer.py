@@ -430,6 +430,37 @@ class SceneRasterizer:
             row, col = _ego_to_pixel(pos_ego, self.config)
             return _gaussian_blob(self._grid_rows, self._grid_cols, row, col, sigma_pix)
 
-        blobs = jax.vmap(render_point)(points)  # (M, H, H)
-        map_one_hot = jax.nn.one_hot(point_channels, 3)  # (M, 3)
-        return jnp.einsum("mhw,mc->hwc", blobs, map_one_hot)  # (H, H, 3)
+        num_points = points.shape[0]
+        chunk_size = min(256, max(1, num_points))
+        pad = (-num_points) % chunk_size
+        if pad > 0:
+            points_padded = jnp.pad(points, ((0, pad), (0, 0)))
+            channels_padded = jnp.pad(point_channels, ((0, pad),))
+            weights_padded = jnp.concatenate(
+                [jnp.ones((num_points,), dtype=points.dtype), jnp.zeros((pad,), dtype=points.dtype)]
+            )
+        else:
+            points_padded = points
+            channels_padded = point_channels
+            weights_padded = jnp.ones((num_points,), dtype=points.dtype)
+
+        num_chunks = points_padded.shape[0] // chunk_size
+        pt_chunks = points_padded.reshape(num_chunks, chunk_size, 2)
+        oh_chunks = (
+            jax.nn.one_hot(channels_padded, 3, dtype=points.dtype) * weights_padded[:, jnp.newaxis]
+        ).reshape(num_chunks, chunk_size, 3)
+
+        def _accumulate_chunk(
+            acc: jax.Array, chunk_inputs: tuple[jax.Array, jax.Array]
+        ) -> tuple[jax.Array, None]:
+            """Rasterize one bounded chunk of map points and accumulate into ``(H, H, 3)``."""
+            chunk_pts, chunk_oh = chunk_inputs
+            blobs = jax.vmap(render_point)(chunk_pts)  # (chunk_size, H, H)
+            return acc + jnp.einsum("mhw,mc->hwc", blobs, chunk_oh), None
+
+        grid, _ = jax.lax.scan(
+            _accumulate_chunk,
+            jnp.zeros((H, H, 3), dtype=points.dtype),
+            (pt_chunks, oh_chunks),
+        )
+        return grid
