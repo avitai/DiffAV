@@ -17,7 +17,7 @@ from artifex.generative_models.extensions.base.constraints import flat_bottom_ex
 from substrax.math import safe_norm
 
 from diffav.core.config import validate_positive
-from diffav.core.geometry import pairwise_rounded_box_distances, signed_distance_to_polylines
+from diffav.core.geometry import one_to_many_rounded_box_distances, signed_distance_to_polylines
 from diffav.physics.kinematics import BicycleModelConfig
 from diffav.planners.idm import idm_acceleration, IDMConfig
 from diffav.planners.protocol import (
@@ -174,15 +174,19 @@ def _proposal_collision_penalty(
     dtype = traj.dtype
     valid = obs.agent_valid.astype(bool)[None, :]
     if obs.ego_box_dimensions is not None and obs.agent_box_dimensions is not None:
-        all_dims = jnp.concatenate(
-            [obs.ego_box_dimensions[None, :], obs.agent_box_dimensions], axis=0
-        )
+        ego_dims = obs.ego_box_dimensions
+        agent_dims = obs.agent_box_dimensions
 
         def _frame_clearances(ego_t: jax.Array, agents_t: jax.Array) -> jax.Array:
-            """Compute ego-to-neighbour rounded-OBB signed clearances at one step."""
-            centers = jnp.concatenate([ego_t[None, :2], agents_t[:, :2]], axis=0)
-            headings = jnp.concatenate([ego_t[None, 2], agents_t[:, 2]], axis=0)
-            return pairwise_rounded_box_distances(centers, headings, all_dims)[0, 1:]
+            """Compute ego-to-neighbour rounded-OBB signed clearances in O(N)."""
+            return one_to_many_rounded_box_distances(
+                ego_t[:2],
+                ego_t[2],
+                ego_dims,
+                agents_t[:, :2],
+                agents_t[:, 2],
+                agent_dims,
+            )
 
         dists = jax.vmap(_frame_clearances)(traj, agent_forecast)
         lower_bound = 0.0

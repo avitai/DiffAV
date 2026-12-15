@@ -5,13 +5,16 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from diffav.core.stl import (
     Always,
     And,
+    ApproxMethod,
     Eventually,
     Implies,
     maxish,
+    minish,
     Negation,
     Or,
     Predicate,
@@ -125,3 +128,53 @@ class TestSTLQuantitativeSemantics:
         # Direct maxish([-inf, 2.0], approx_method="softmax") == 2.0 with zero grad on -inf slot.
         v_sm = maxish(jnp.array([-jnp.inf, 2.0]), approx_method="softmax", temperature=5.0)
         np.testing.assert_array_equal(np.asarray(v_sm), np.float32(2.0))
+
+    @pytest.mark.parametrize("method", ["true", "logsumexp", "softmax"])
+    def test_until_prefix_scan_matches_3d_reference_and_grad(self, method: ApproxMethod) -> None:
+        """O(T^2) associative-scan Until matches the O(T^3) reference in value and gradient."""
+        rng = jax.random.key(42)
+        k1, k2 = jax.random.split(rng)
+        sig = jnp.stack(
+            [jax.random.normal(k1, (2, 12)), jax.random.normal(k2, (2, 12))], axis=-1
+        )  # (2, 12, 2)
+        formula = Until(
+            left=Predicate(fn=lambda x: x[..., 0]),
+            right=Predicate(fn=lambda x: x[..., 1]),
+            interval=(0, 5),
+        )
+
+        def ref_until(s: jax.Array) -> jax.Array:
+            lhs = s[..., 0]
+            rhs = s[..., 1]
+            t_len = lhs.shape[-1]
+            idx = jnp.arange(t_len)
+            between = (idx[None, None, :] >= idx[:, None, None]) & (
+                idx[None, None, :] <= idx[None, :, None]
+            )
+            lhs_3d = jnp.broadcast_to(
+                lhs[..., None, None, :], (*lhs.shape[:-1], t_len, t_len, t_len)
+            )
+            prefix = minish(lhs_3d, axis=-1, approx_method=method, temperature=5.0, mask=between)
+            rhs_2d = jnp.broadcast_to(rhs[..., None, :], (*rhs.shape[:-1], t_len, t_len))
+            witness = minish(
+                jnp.stack([prefix, rhs_2d], axis=-1),
+                axis=-1,
+                approx_method=method,
+                temperature=5.0,
+            )
+            offset = idx[None, :] - idx[:, None]
+            tau_mask = (offset >= 0) & (offset <= 5)
+            return maxish(witness, axis=-1, approx_method=method, temperature=5.0, mask=tau_mask)
+
+        actual = formula.robustness(sig, approx_method=method, temperature=5.0)
+        expected = ref_until(sig)
+        np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), rtol=1e-5, atol=1e-5)
+
+        grad_actual = jax.grad(
+            lambda s: jnp.sum(formula.robustness(s, approx_method=method, temperature=5.0))
+        )(sig)
+        grad_expected = jax.grad(lambda s: jnp.sum(ref_until(s)))(sig)
+        assert bool(jnp.all(jnp.isfinite(grad_actual)))
+        np.testing.assert_allclose(
+            np.asarray(grad_actual), np.asarray(grad_expected), rtol=1e-4, atol=1e-4
+        )

@@ -384,20 +384,28 @@ def _nearest_lane_for_points(
         seg_valid = lv[:, :-1] & lv[:, 1:]
 
     flat_pts = points.reshape(-1, 2)  # (M, 2)
-    rel = flat_pts[:, jnp.newaxis, jnp.newaxis, :] - p0[jnp.newaxis, :, :, :]  # (M, L, P-1, 2)
     safe_len_sq = jnp.where(seg_len_sq > 0.0, seg_len_sq, 1.0)
-    proj = jnp.sum(rel * seg_vec[jnp.newaxis, :, :, :], axis=-1) / safe_len_sq[jnp.newaxis, :, :]
-    t_clamped = jnp.clip(proj, 0.0, 1.0)
-    closest = p0[jnp.newaxis, :, :, :] + t_clamped[..., jnp.newaxis] * seg_vec[jnp.newaxis, :, :, :]
-    dist_sq = jnp.sum((flat_pts[:, jnp.newaxis, jnp.newaxis, :] - closest) ** 2, axis=-1)
-    dist_sq = jnp.where(seg_valid[jnp.newaxis, :, :], dist_sq, jnp.inf)
 
-    per_lane_sq = jnp.min(dist_sq, axis=-1)  # (M, L)
-    nearest_lane = jnp.argmin(per_lane_sq, axis=-1).reshape(points.shape[:-1])
-    nearest_dist = safe_sqrt(jnp.maximum(jnp.min(per_lane_sq, axis=-1), 0.0)).reshape(
+    def _nearest_for_point(pt: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """Find nearest valid lane index and distance for a single 2D point."""
+        rel = pt[jnp.newaxis, jnp.newaxis, :] - p0  # (L, P-1, 2)
+        proj = jnp.sum(rel * seg_vec, axis=-1) / safe_len_sq
+        t_clamped = jnp.clip(proj, 0.0, 1.0)
+        closest = p0 + t_clamped[..., jnp.newaxis] * seg_vec
+        dist_sq = jnp.sum((pt[jnp.newaxis, jnp.newaxis, :] - closest) ** 2, axis=-1)
+        dist_sq = jnp.where(seg_valid, dist_sq, jnp.inf)
+        per_lane_sq = jnp.min(dist_sq, axis=-1)  # (L,)
+        lane_idx = jnp.argmin(per_lane_sq, axis=-1)
+        min_dist = safe_sqrt(jnp.maximum(jnp.min(per_lane_sq, axis=-1), 0.0))
+        return lane_idx, min_dist
+
+    batch_size = min(512, max(1, flat_pts.shape[0]))
+    nearest_lane_flat, nearest_dist_flat = jax.lax.map(
+        _nearest_for_point, flat_pts, batch_size=batch_size
+    )
+    return nearest_lane_flat.reshape(points.shape[:-1]), nearest_dist_flat.reshape(
         points.shape[:-1]
     )
-    return nearest_lane, nearest_dist
 
 
 def compute_red_light_violation(

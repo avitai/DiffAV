@@ -129,17 +129,18 @@ class MapEncoder(OperatorModule):
             [xyz, dirs, types.astype(jnp.float32)],
             axis=-1,
         )
-        valid_f = valid.astype(jnp.float32)
-        point_feats = point_feats * valid_f
+        valid_bool = valid.astype(bool)
+        point_feats = jnp.where(valid_bool, point_feats, jnp.asarray(0.0, dtype=point_feats.dtype))
 
         encoded = nnx.relu(self.polyline_proj(point_feats))
         encoded = self.polyline_out(encoded)
-        encoded = encoded * valid_f
+        encoded = jnp.where(valid_bool, encoded, jnp.asarray(0.0, dtype=encoded.dtype))
 
         flat_ids = ids.flatten().astype(jnp.int32)
-        valid_flat = valid_f.flatten()
+        valid_flat = valid_bool.reshape(-1)
+        valid_flat_f = valid_flat.astype(jnp.float32)
         sentinel = jnp.iinfo(jnp.int32).max
-        masked_ids = jnp.where(valid_flat > 0.0, flat_ids, sentinel)
+        masked_ids = jnp.where(valid_flat, flat_ids, sentinel)
         _, dense_ids = jnp.unique(
             masked_ids,
             size=max_poly,
@@ -147,14 +148,21 @@ class MapEncoder(OperatorModule):
             return_inverse=True,
         )
 
-        one_hot = (dense_ids[:, jnp.newaxis] == jnp.arange(max_poly)[jnp.newaxis, :]).astype(
-            jnp.float32
-        ) * valid_flat[:, jnp.newaxis]
-        poly_count = jnp.sum(one_hot, axis=0)[:, jnp.newaxis]
-        poly_sum = one_hot.T @ encoded
+        # Route invalid points to a discard bucket at index max_poly so
+        # segment_sum aggregates in O(num_points + max_poly * D) memory instead
+        # of materializing a dense (num_points, max_poly) one-hot matrix.
+        seg_ids = jnp.where(valid_flat, dense_ids, max_poly)
+        num_buckets = max_poly + 1
+        poly_count = jax.ops.segment_sum(valid_flat_f, seg_ids, num_segments=num_buckets)[
+            :max_poly, jnp.newaxis
+        ]
+        poly_sum = jax.ops.segment_sum(encoded, seg_ids, num_segments=num_buckets)[:max_poly]
         poly_embs = poly_sum / jnp.maximum(poly_count, 1.0)
 
-        centroid_sum = one_hot.T @ xyz[:, :2]
+        safe_xy = jnp.where(
+            valid_flat[:, jnp.newaxis], xyz[:, :2], jnp.asarray(0.0, dtype=xyz.dtype)
+        )
+        centroid_sum = jax.ops.segment_sum(safe_xy, seg_ids, num_segments=num_buckets)[:max_poly]
         centroids = centroid_sum / jnp.maximum(poly_count, 1.0)
 
         coords_3d = jnp.concatenate(
