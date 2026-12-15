@@ -1188,3 +1188,86 @@ class TestTemperatureSampling:
         _, ctx = _sample_data()
         with pytest.raises(ValueError, match="temperature"):
             model.sample(ctx, key=jax.random.key(0), temperature=-0.1)
+
+
+class TestDDIMSampling:
+    """Tests for strided DDIM sampling on TrajectoryDiffusionModel."""
+
+    def test_ddim_strided_sampling_schedules_and_validation(self) -> None:
+        """Uniform and quadratic DDIM schedules produce valid shapes and reject invalid args."""
+        model = _make_model()
+        _, ctx = _sample_data()
+        key = jax.random.key(11)
+
+        pred_uniform = model.sample(
+            ctx, key=key, num_sampling_steps=4, ddim_eta=0.0, ddim_skip_type="uniform"
+        )
+        pred_quad = model.sample(
+            ctx, key=key, num_sampling_steps=4, ddim_eta=0.25, ddim_skip_type="quadratic"
+        )
+        expected_shape = (ctx.shape[0], model.config.future_steps, model.config.state_dim)
+        assert pred_uniform.trajectories.shape == expected_shape
+        assert pred_quad.trajectories.shape == expected_shape
+        assert bool(jnp.all(jnp.isfinite(pred_uniform.trajectories)))
+        assert bool(jnp.all(jnp.isfinite(pred_quad.trajectories)))
+
+        with pytest.raises(ValueError, match="num_sampling_steps"):
+            model.sample(ctx, key=key, num_sampling_steps=0)
+        with pytest.raises(ValueError, match="num_sampling_steps"):
+            model.sample(ctx, key=key, num_sampling_steps=model.config.schedule.num_timesteps + 1)
+        with pytest.raises(ValueError, match="ddim_eta"):
+            model.sample(ctx, key=key, num_sampling_steps=4, ddim_eta=-0.1)
+        with pytest.raises(ValueError, match="ddim_skip_type"):
+            model.sample(ctx, key=key, num_sampling_steps=4, ddim_skip_type="cubic")  # type: ignore[arg-type]
+
+    def test_ddim_eta_zero_is_key_independent_and_transform_compatible(self) -> None:
+        """DDIM with eta=0 ignores step keys, supports jit/vmap/grad, and applies guidance."""
+        model = _make_model()
+        traj, ctx = _sample_data()
+
+        step_a = model.ddim_step(traj, 6, 3, ctx, key=jax.random.key(1), eta=0.0)
+        step_b = model.ddim_step(traj, 6, 3, ctx, key=jax.random.key(99), eta=0.0)
+        np.testing.assert_array_equal(np.asarray(step_a), np.asarray(step_b))
+
+        # Terminal step t_prev = -1 equals predicted clean x_0 regardless of key.
+        term_a = model.ddim_step(traj, 2, -1, ctx, key=jax.random.key(1), eta=1.0)
+        term_b = model.ddim_step(traj, 2, -1, ctx, key=jax.random.key(2), eta=1.0)
+        np.testing.assert_array_equal(np.asarray(term_a), np.asarray(term_b))
+
+        # Full sample compiles under jit + grad + vmap and responds to guidance.
+        guidance = GuidanceSpec(reward_fn=lambda x: jnp.sum(x[..., 0]), scale=0.2, grad_clip=1.0)
+        jitted_sample = jax.jit(
+            lambda c, k: (
+                model.sample(
+                    c, key=k, num_sampling_steps=3, ddim_eta=0.0, guidance=guidance
+                ).trajectories
+            )
+        )
+        base = model.sample(ctx, key=jax.random.key(5), num_sampling_steps=3, ddim_eta=0.0)
+        guided = jitted_sample(ctx, jax.random.key(5))
+        assert bool(jnp.all(jnp.isfinite(guided)))
+        assert not bool(jnp.allclose(guided, base.trajectories))
+
+        grad_ctx = jax.grad(lambda c: jnp.sum(jitted_sample(c, jax.random.key(5))))(ctx)
+        assert bool(jnp.all(jnp.isfinite(grad_ctx)))
+
+        batch_ctx = jnp.stack([ctx, ctx + 0.1], axis=0)
+        batched = jax.vmap(lambda c, k: jitted_sample(c, k))(
+            batch_ctx, jax.random.split(jax.random.key(6), 2)
+        )
+        assert batched.shape == (2, ctx.shape[0], model.config.future_steps, model.config.state_dim)
+
+    def test_ddim_eta_one_single_step_matches_ddpm_posterior_mean_and_std(self) -> None:
+        """At eta=1 and t_prev=t-1, DDIM posterior mean matches DDPM q_posterior_mean."""
+        model = _make_model()
+        traj, ctx = _sample_data()
+        ddpm_mean = model.p_sample_step(traj, 5, ctx, key=jax.random.key(0), temperature=0.0)
+        ddim_mean = model.ddim_step(
+            traj, 5, 4, ctx, key=jax.random.key(0), eta=1.0, temperature=0.0
+        )
+        assert_forward_error(
+            ddim_mean,
+            ddpm_mean,
+            condition=1e2,
+            what="DDIM(eta=1, temp=0, t_prev=t-1) vs DDPM(temp=0) posterior mean",
+        )
