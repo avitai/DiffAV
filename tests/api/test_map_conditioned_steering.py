@@ -116,6 +116,57 @@ class TestSampleSceneCandidates:
         assert second.shape == (3, _SELECTED, _FUTURE, 4)
         assert trace_count == 1
 
+    def test_adversarial_guidance_reuses_compiled_graph_across_scenes_and_scales(self) -> None:
+        """Distinct scenes, agent pairs, and scales share one compiled graph via PyTree guidance."""
+        from diffav.alignment.steering_spine import make_adversarial_guidance
+        from diffav.models.trajectory_diffusion import GuidanceSpec
+
+        model = _model()
+        scene_a = _validation_scene(road_half=5.0)
+        scene_b = _validation_scene(road_half=9.0)
+        trace_count = 0
+        orig_encode = model.encode_conditioning
+
+        def counting_encode(*args: object, **kwargs: object) -> object:
+            nonlocal trace_count
+            trace_count += 1
+            return orig_encode(*args, **kwargs)  # type: ignore[arg-type]
+
+        guidance_a = GuidanceSpec(
+            reward_fn=make_adversarial_guidance(
+                adversary_index=0,
+                victim_index=1,
+                reference_pose=scene_a.reference_pose,
+                road_edges=scene_a.road_edges,
+            ),
+            scale=1.0,
+            grad_clip=1.0,
+        )
+        guidance_b = GuidanceSpec(
+            reward_fn=make_adversarial_guidance(
+                adversary_index=1,
+                victim_index=0,
+                reference_pose=scene_b.reference_pose + 1.0,
+                road_edges=scene_b.road_edges,
+            ),
+            scale=5.0,
+            grad_clip=1.0,
+        )
+        model.encode_conditioning = counting_encode  # type: ignore[method-assign]
+        try:
+            first = sample_scene_candidates(
+                model, scene_a, num_candidates=3, guidance=guidance_a, key=jax.random.key(1)
+            )
+            second = sample_scene_candidates(
+                model, scene_b, num_candidates=3, guidance=guidance_b, key=jax.random.key(2)
+            )
+        finally:
+            model.encode_conditioning = orig_encode  # type: ignore[method-assign]
+        assert first.shape == (3, _SELECTED, _FUTURE, 4)
+        assert second.shape == (3, _SELECTED, _FUTURE, 4)
+        assert bool(jnp.all(jnp.isfinite(first))) and bool(jnp.all(jnp.isfinite(second)))
+        assert trace_count == 1
+
 
 class TestScoreSceneCandidates:
     def test_gate_reads_real_road_edges(self) -> None:

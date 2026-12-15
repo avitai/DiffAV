@@ -12,14 +12,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import partial
 from typing import Any
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from calibrax.statistics.ranks import decimal_fraction, screening_cutoff_count
 from flax import nnx
 from jax import lax
@@ -319,6 +318,36 @@ def sample_and_score(
     )
 
 
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SteeringGuidance:
+    """PyTree-registered differentiable scenario + safety reward for x̂₀ guidance.
+
+    Carries dynamic scalar weights and ``reference_speed`` as traced PyTree
+    leaves while keeping discrete ``target_scenario`` and ``safety_reward``
+    static, so repeated calls under ``nnx.jit``/``jax.jit`` reuse a single
+    compiled graph without per-call closure recompilation.
+    """
+
+    reference_speed: jax.Array
+    scenario_weight: jax.Array
+    safety_weight: jax.Array
+    target_scenario: str = field(metadata={"static": True})
+    safety_reward: SafetyReward = field(metadata={"static": True})
+
+    def __call__(self, x_0: jax.Array) -> jax.Array:
+        """Evaluate scalar scenario + safety reward on clean estimate ``x_0``."""
+        scenario = compute_scenario_reward(
+            x_0,
+            self.target_scenario,
+            reference_speed=self.reference_speed,
+            approx_method="softmax",
+        )
+        return (
+            self.scenario_weight * scenario + self.safety_weight * self.safety_reward(x_0[None])[0]
+        )
+
+
 def make_steering_guidance(
     target_scenario: str,
     *,
@@ -326,15 +355,15 @@ def make_steering_guidance(
     scenario_weight: float = 1.0,
     safety_weight: float = 1.0,
     safety_reward: SafetyReward | None = None,
-) -> Callable[[jax.Array], jax.Array]:
-    """Build a differentiable reward of x̂₀ for test-time guidance.
+) -> SteeringGuidance:
+    """Build a PyTree-registered differentiable reward of x̂₀ for test-time guidance.
 
     The returned callable maps clean trajectory estimates
     ``(num_agents, future_steps, 4)`` to a scalar reward — the weighted sum
     of the scenario reward and the composite safety reward — suitable for
-    ``TrajectoryDiffusionModel.sample(guidance_fn=...)``. Raw (unranked)
+    ``TrajectoryDiffusionModel.sample(guidance=...)``. Raw (unranked)
     rewards are used here because guidance needs a continuous gradient of a
-    single sample, not a pool ordering; ``guidance_scale`` calibrates
+    single sample, not a pool ordering; ``guidance.scale`` calibrates
     against the resulting gradient magnitude.
 
     Args:
@@ -345,20 +374,16 @@ def make_steering_guidance(
         safety_reward: Optional pre-built safety reward.
 
     Returns:
-        Differentiable scalar reward function of x̂₀.
+        PyTree-registered differentiable scalar reward callable of x̂₀.
     """
-    safety = safety_reward if safety_reward is not None else SafetyReward()
-
-    def guidance(x_0: jax.Array) -> jax.Array:
-        scenario = compute_scenario_reward(
-            x_0,
-            target_scenario,
-            reference_speed=reference_speed,
-            approx_method="softmax",
-        )
-        return scenario_weight * scenario + safety_weight * safety(x_0[None])[0]
-
-    return guidance
+    safety = safety_reward if safety_reward is not None else _DEFAULT_SAFETY_REWARD
+    return SteeringGuidance(
+        reference_speed=jnp.asarray(reference_speed, dtype=jnp.float32),
+        scenario_weight=jnp.asarray(scenario_weight, dtype=jnp.float32),
+        safety_weight=jnp.asarray(safety_weight, dtype=jnp.float32),
+        target_scenario=target_scenario,
+        safety_reward=safety,
+    )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -391,8 +416,8 @@ def _safe_distance(offsets: jax.Array) -> jax.Array:
 def adversarial_victim_reward(
     world_positions: jax.Array,
     *,
-    adversary_index: int,
-    victim_index: int,
+    adversary_index: int | jax.Array,
+    victim_index: int | jax.Array,
     road_edges: RoadEdges | None = None,
     valid_agents: jax.Array | None = None,
     config: AdversarialRewardConfig,
@@ -452,10 +477,42 @@ def adversarial_victim_reward(
     return reward
 
 
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AdversarialGuidance:
+    """PyTree-registered differentiable adversarial victim-approach guidance.
+
+    Stores per-scene arrays (``reference_pose``, ``road_edges``,
+    ``valid_agents``) and agent indices as traced PyTree leaves so guided
+    sampling under ``nnx.jit``/``jax.jit`` compiles once across arbitrary
+    scenes, agent pairs, and guidance scales without retaining scene arrays in
+    compilation caches.
+    """
+
+    adversary_index: jax.Array
+    victim_index: jax.Array
+    reference_pose: jax.Array
+    road_edges: RoadEdges | None
+    valid_agents: jax.Array | None
+    config: AdversarialRewardConfig = field(metadata={"static": True})
+
+    def __call__(self, x_0: jax.Array) -> jax.Array:
+        """Evaluate scalar adversarial victim-approach reward on local-frame ``x_0``."""
+        world = from_agent_frame(x_0, self.reference_pose)
+        return adversarial_victim_reward(
+            world[..., :2],
+            adversary_index=self.adversary_index,
+            victim_index=self.victim_index,
+            road_edges=self.road_edges,
+            valid_agents=self.valid_agents,
+            config=self.config,
+        )
+
+
 def make_adversarial_guidance(
     *,
-    adversary_index: int,
-    victim_index: int,
+    adversary_index: int | jax.Array,
+    victim_index: int | jax.Array,
     reference_pose: jax.Array,
     road_edges: RoadEdges | None = None,
     valid_agents: jax.Array | None = None,
@@ -463,8 +520,8 @@ def make_adversarial_guidance(
     other_collision_weight: float = 1.0,
     other_collision_margin: float = 2.0,
     softmin_temperature: float = 1.0,
-) -> Callable[[jax.Array], jax.Array]:
-    """Build a differentiable adversarial reward of x̂₀ for test-time guidance.
+) -> AdversarialGuidance:
+    """Build a PyTree-registered differentiable adversarial reward of x̂₀.
 
     Grounded in the safety-critical traffic-generation literature (STRIVE,
     Safe-Sim, CTG++): steer one *adversary* agent toward one *victim* while
@@ -472,7 +529,7 @@ def make_adversarial_guidance(
     clean estimate ``(num_agents, future_steps, 4)`` in each agent's **local**
     frame to a scalar reward suitable for
     :meth:`~diffav.api.map_conditioned.MapConditionedTrajectoryModel.sample`
-    ``(guidance_fn=...)``. It maps to the shared frame itself via
+    ``(guidance=...)``. It maps to the shared frame itself via
     ``reference_pose`` so the inter-agent distance is meaningful, and reads only
     the adversary's rows with gradient — every other agent is a fixed obstacle
     (``stop_gradient``) — so guidance perturbs the adversary alone (the Safe-Sim
@@ -510,7 +567,7 @@ def make_adversarial_guidance(
             closer to a hard minimum).
 
     Returns:
-        Differentiable scalar reward of the local-frame x̂₀.
+        PyTree-registered differentiable scalar reward callable of local-frame x̂₀.
     """
     config = AdversarialRewardConfig(
         offroad_weight=offroad_weight,
@@ -518,21 +575,14 @@ def make_adversarial_guidance(
         other_collision_margin=other_collision_margin,
         softmin_temperature=softmin_temperature,
     )
-
-    def guidance(x_0: jax.Array) -> jax.Array:
-        # The inner estimate is per-agent local; map to the shared frame so the
-        # inter-agent distances are meaningful before scoring.
-        world = from_agent_frame(x_0, reference_pose)
-        return adversarial_victim_reward(
-            world[..., :2],
-            adversary_index=adversary_index,
-            victim_index=victim_index,
-            road_edges=road_edges,
-            valid_agents=valid_agents,
-            config=config,
-        )
-
-    return guidance
+    return AdversarialGuidance(
+        adversary_index=jnp.asarray(adversary_index, dtype=jnp.int32),
+        victim_index=jnp.asarray(victim_index, dtype=jnp.int32),
+        reference_pose=jnp.asarray(reference_pose),
+        road_edges=road_edges,
+        valid_agents=None if valid_agents is None else jnp.asarray(valid_agents, dtype=bool),
+        config=config,
+    )
 
 
 def build_steering_pairs(
@@ -608,16 +658,17 @@ def _select_candidate_pools(
 
 
 def _host_pool_scores(pool: CandidatePool) -> tuple[list[bool], list[float]]:
-    """Transfer pool feasibility and rewards to host Python lists in two batched copies."""
-    feasible_mask: list[bool] = np.asarray(pool.feasible, dtype=bool).tolist()
-    rewards: list[float] = np.asarray(pool.rewards, dtype=float).tolist()
+    """Transfer pool feasibility and rewards to host Python lists in one batched copy."""
+    feasible_host, rewards_host = jax.device_get((pool.feasible, pool.rewards))
+    feasible_mask: list[bool] = [bool(v) for v in feasible_host.tolist()]
+    rewards: list[float] = [float(v) for v in rewards_host.tolist()]
     return feasible_mask, rewards
 
 
 def _random_pools(pool: CandidatePool, key: jax.Array) -> tuple[list[int], list[int]]:
     """Random half/half split — the α = 0 no-steering baseline."""
     num_candidates = int(pool.trajectories.shape[0])
-    order: list[int] = np.asarray(jax.random.permutation(key, num_candidates)).tolist()
+    order: list[int] = [int(v) for v in jax.device_get(jax.random.permutation(key, num_candidates))]
     half = num_candidates // 2
     return order[:half], order[half : 2 * half]
 

@@ -34,7 +34,7 @@ from diffav.evaluation.map_conditioned_evaluator import ValidationScene
 from diffav.models.trajectory_diffusion import GuidanceSpec
 
 
-@partial(nnx.jit, static_argnames=("guidance",))
+@nnx.jit
 def _jit_sample_candidates(
     model: MapConditionedTrajectoryModel,
     scene: dict[str, jax.Array],
