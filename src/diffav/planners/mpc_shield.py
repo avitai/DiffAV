@@ -708,7 +708,7 @@ class DifferentiableMPCShieldPlanner:
         dtype = obs.ego_state.dtype
         nominal_action = self._nominal.plan(obs)
         planned_accels = self._plan_longitudinal_profile(obs, nominal_action.acceleration)
-        safe_a, safe_steer, _ = cbf_qp_safety_filter(
+        safe_a, safe_steer, cbf_ok = cbf_qp_safety_filter(
             planned_accels[0],
             nominal_action.steering_angle,
             obs.ego_state,
@@ -717,29 +717,41 @@ class DifferentiableMPCShieldPlanner:
             config=cfg.cbf,
         )
 
+        mrm_decel = (
+            cfg.mrm_guard.mrm_deceleration
+            if cfg.mrm_guard is not None
+            else cfg.bicycle.max_acceleration
+        )
+        mrm_a = jnp.asarray(-mrm_decel, dtype=dtype)
+        mrm_steer = pure_pursuit_steering(
+            obs.ego_state,
+            obs.route_waypoints,
+            obs.route_valid,
+            wheelbase=cfg.bicycle.wheelbase,
+            lookahead_distance=cfg.idm.lookahead_distance,
+            max_steering_angle=cfg.bicycle.max_steering_angle,
+        )
+
+        # Fail closed on an unconverged CBF-QP by entering controlled MRM braking.
+        guarded_a = jnp.where(cbf_ok, safe_a, mrm_a)
+        guarded_steer = jnp.where(cbf_ok, safe_steer, mrm_steer)
         if cfg.mrm_guard is not None and obs.ego_uncertainty is not None:
-            is_mrm = cfg.mrm_guard.should_abstain(obs.ego_uncertainty)
-            mrm_a = jnp.asarray(-cfg.mrm_guard.mrm_deceleration, dtype=dtype)
-            mrm_steer = pure_pursuit_steering(
-                obs.ego_state,
-                obs.route_waypoints,
-                obs.route_valid,
-                wheelbase=cfg.bicycle.wheelbase,
-                lookahead_distance=cfg.idm.lookahead_distance,
-                max_steering_angle=cfg.bicycle.max_steering_angle,
-            )
-            final_a = jnp.where(is_mrm, jnp.minimum(safe_a, mrm_a), safe_a)
-            final_steer = jnp.where(is_mrm, mrm_steer, safe_steer)
-            horizon_accels = jnp.where(
-                is_mrm,
-                jnp.full((cfg.horizon_steps,), mrm_a, dtype=dtype),
-                planned_accels.at[0].set(final_a),
-            )
+            abstain_mrm = cfg.mrm_guard.should_abstain(obs.ego_uncertainty)
         else:
-            is_mrm = jnp.asarray(False)
-            final_a = safe_a
-            final_steer = safe_steer
-            horizon_accels = planned_accels.at[0].set(final_a)
+            abstain_mrm = jnp.asarray(False)
+
+        is_mrm = abstain_mrm | (~cbf_ok)
+        final_a = jnp.where(
+            abstain_mrm,
+            jnp.minimum(guarded_a, mrm_a),
+            guarded_a,
+        )
+        final_steer = jnp.where(is_mrm, mrm_steer, guarded_steer)
+        horizon_accels = jnp.where(
+            is_mrm,
+            jnp.full((cfg.horizon_steps,), mrm_a, dtype=dtype),
+            planned_accels.at[0].set(final_a),
+        )
 
         # Roll out closed-loop Pure-Pursuit steering across the planned speed-QP profile.
         def _closed_loop_step(

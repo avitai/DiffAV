@@ -17,7 +17,7 @@ from artifex.generative_models.extensions.base.constraints import flat_bottom_ex
 from substrax.math import safe_norm
 
 from diffav.core.config import validate_positive
-from diffav.core.geometry import signed_distance_to_polylines
+from diffav.core.geometry import pairwise_rounded_box_distances, signed_distance_to_polylines
 from diffav.physics.kinematics import BicycleModelConfig
 from diffav.planners.idm import idm_acceleration, IDMConfig
 from diffav.planners.protocol import (
@@ -124,28 +124,27 @@ def _rollout_single_proposal(
         jnp.asarray(0.0, dtype=dtype),
     )
 
+    effective_valid = jnp.where(
+        jnp.abs(lateral_offset) < 1e-3,
+        obs.agent_valid,
+        jnp.zeros_like(obs.agent_valid),
+    )
+
     def _step(
         carry: tuple[jax.Array, jax.Array, jax.Array],
         agents_t: jax.Array,
     ) -> tuple[tuple[jax.Array, jax.Array, jax.Array], tuple[jax.Array, jax.Array, jax.Array]]:
+        """Advance one closed-loop IDM + Pure-Pursuit bicycle step."""
         ego, prev_a, prev_steer = carry
         # Only use IDM longitudinal braking on the zero-offset proposal so lateral
         # overtaking proposals remain free to evaluate steering around a stopped obstacle.
-        accel_idm = idm_acceleration(
+        cmd_a = idm_acceleration(
             ego,
             agents_t,
-            obs.agent_valid,
+            effective_valid,
             config=idm_cfg,
             target_speed_override=target_speed,
         )
-        accel_free = idm_acceleration(
-            ego,
-            agents_t,
-            jnp.zeros_like(obs.agent_valid),
-            config=idm_cfg,
-            target_speed_override=target_speed,
-        )
-        cmd_a = jnp.where(jnp.abs(lateral_offset) < 1e-3, accel_idm, accel_free)
         cmd_steer = pure_pursuit_steering(
             ego,
             obs.route_waypoints,
@@ -164,6 +163,39 @@ def _rollout_single_proposal(
     return accels, steers, traj
 
 
+def _proposal_collision_penalty(
+    traj: jax.Array,
+    agent_forecast: jax.Array,
+    obs: PlannerObservation,
+    *,
+    config: PDMClosedConfig,
+) -> jax.Array:
+    """Compute squared collision clearance violation against forecasted neighbours."""
+    dtype = traj.dtype
+    valid = obs.agent_valid.astype(bool)[None, :]
+    if obs.ego_box_dimensions is not None and obs.agent_box_dimensions is not None:
+        all_dims = jnp.concatenate(
+            [obs.ego_box_dimensions[None, :], obs.agent_box_dimensions], axis=0
+        )
+
+        def _frame_clearances(ego_t: jax.Array, agents_t: jax.Array) -> jax.Array:
+            """Compute ego-to-neighbour rounded-OBB signed clearances at one step."""
+            centers = jnp.concatenate([ego_t[None, :2], agents_t[:, :2]], axis=0)
+            headings = jnp.concatenate([ego_t[None, 2], agents_t[:, 2]], axis=0)
+            return pairwise_rounded_box_distances(centers, headings, all_dims)[0, 1:]
+
+        dists = jax.vmap(_frame_clearances)(traj, agent_forecast)
+        lower_bound = 0.0
+    else:
+        rel_xy = traj[:, None, :2] - agent_forecast[:, :, :2]  # (H, N, 2)
+        dists = safe_norm(rel_xy, axis=-1)  # (H, N)
+        lower_bound = config.collision_radius_m
+
+    safe_dists = jnp.where(valid, dists, jnp.asarray(lower_bound + 10.0, dtype=dtype))
+    clearance_violation = flat_bottom_excess(safe_dists, lower=lower_bound)
+    return jnp.sum(clearance_violation**2)
+
+
 def _score_proposal(
     traj: jax.Array,
     accels: jax.Array,
@@ -176,13 +208,7 @@ def _score_proposal(
 ) -> jax.Array:
     """Compute scalar PDM score (higher is better) for one rolled-out proposal."""
     dtype = traj.dtype
-    # Collision penalty against constant-velocity neighbour forecast.
-    rel_xy = traj[:, None, :2] - agent_forecast[:, :, :2]  # (H, N, 2)
-    dists = safe_norm(rel_xy, axis=-1)  # (H, N)
-    valid = obs.agent_valid.astype(bool)[None, :]
-    safe_dists = jnp.where(valid, dists, jnp.asarray(config.collision_radius_m + 10.0, dtype=dtype))
-    clearance_violation = flat_bottom_excess(safe_dists, lower=config.collision_radius_m)
-    collision_penalty = jnp.sum(clearance_violation**2)
+    collision_penalty = _proposal_collision_penalty(traj, agent_forecast, obs, config=config)
 
     # Offroad penalty when road edges are available.
     if obs.road_edges is not None:

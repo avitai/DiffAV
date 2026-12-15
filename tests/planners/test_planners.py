@@ -595,3 +595,52 @@ class TestCBFQPAndPiecewiseJerkAndMRM:
             act = planner.plan(empty_obs)
             assert act.planned_trajectory.shape == (6, 4)
             assert bool(jnp.all(jnp.isfinite(act.planned_trajectory)))
+
+    def test_unconverged_cbf_qp_fails_closed_into_braking_mrm(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An unconverged CBF-QP triggers fail-closed MRM braking instead of raw output."""
+        import diffav.planners.mpc_shield as shield_mod
+
+        def _failing_cbf(*args: object, **kwargs: object) -> tuple[jax.Array, jax.Array, jax.Array]:
+            del args, kwargs
+            return (
+                jnp.asarray(2.5, dtype=jnp.float32),
+                jnp.asarray(0.4, dtype=jnp.float32),
+                jnp.asarray(False),
+            )
+
+        monkeypatch.setattr(shield_mod, "cbf_qp_safety_filter", _failing_cbf)
+        obs = _obs(ego_speed=10.0)
+        planner = DifferentiableMPCShieldPlanner(MPCShieldPlannerConfig(horizon_steps=6))
+        action = planner.plan(obs)
+        assert bool(action.is_fallback_mrm)
+        assert float(action.acceleration) <= -planner.config.bicycle.max_acceleration + 1e-5
+        # Planned trajectory slows down smoothly rather than accelerating at +2.5.
+        assert float(action.planned_trajectory[-1, 3]) < float(obs.ego_state[3])
+
+    def test_pdm_closed_uses_rounded_obb_clearance_when_box_dimensions_provided(self) -> None:
+        """PDMClosedPlanner accounts for rounded-OBB clearances when box dimensions are set."""
+        obs_boxes = PlannerObservation(
+            ego_state=jnp.array([0.0, 0.0, 0.0, 8.0], dtype=jnp.float32),
+            route_waypoints=jnp.array([[0.0, 0.0], [50.0, 0.0]], dtype=jnp.float32),
+            route_valid=jnp.array([True, True]),
+            agent_states=jnp.array([[7.0, 0.0, 0.0, 2.0]], dtype=jnp.float32),
+            agent_valid=jnp.array([True]),
+            ego_box_dimensions=jnp.array([4.8, 2.0], dtype=jnp.float32),
+            agent_box_dimensions=jnp.array([[10.0, 2.5]], dtype=jnp.float32),
+        )
+        planner = PDMClosedPlanner(
+            PDMClosedConfig(
+                target_speeds=(0.0, 4.0, 10.0),
+                lateral_offsets=(-2.5, 0.0, 2.5),
+                horizon_steps=8,
+            )
+        )
+        action = jax.jit(planner.plan)(obs_boxes)
+        assert action.planned_trajectory.shape == (8, 4)
+        assert bool(jnp.all(jnp.isfinite(action.planned_trajectory)))
+        # With a 10m-long lead truck only 7m centre-to-centre ahead, ego must brake or swerve.
+        assert (
+            float(action.acceleration) < 0.0 or abs(float(action.planned_trajectory[-1, 1])) > 0.5
+        )

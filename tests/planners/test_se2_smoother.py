@@ -103,12 +103,20 @@ class TestSmoothSE2Trajectory:
                 max_position_correction_m=0.05,
                 max_heading_correction_rad=0.02,
             )
-            res = smooth_se2_trajectory(noisy, cfg, blockwise=False)
-            assert bool(res.converged)
-            max_delta = np.asarray(jnp.max(jnp.abs(res.tangent_deltas), axis=0))
-            assert max_delta[0] <= 0.05 + 1e-7
-            assert max_delta[1] <= 0.05 + 1e-7
-            assert max_delta[2] <= 0.02 + 1e-7
+            res_dense = smooth_se2_trajectory(noisy, cfg, blockwise=False)
+            res_block = smooth_se2_trajectory(noisy, cfg, blockwise=True)
+            assert bool(res_dense.converged) and bool(res_block.converged)
+            assert_forward_error(
+                res_block.poses,
+                res_dense.poses,
+                condition=1e2,
+                what="blockwise vs dense Coleman-Li bounded SE(2) poses",
+            )
+            for res in (res_dense, res_block):
+                max_delta = np.asarray(jnp.max(jnp.abs(res.tangent_deltas), axis=0))
+                assert max_delta[0] <= 0.05 + 1e-7
+                assert max_delta[1] <= 0.05 + 1e-7
+                assert max_delta[2] <= 0.02 + 1e-7
 
     def test_implicit_adjoint_grad_and_jvp_match_finite_differences(self) -> None:
         """Implicit differentiation through smooth_se2_trajectory matches float64 FD."""
@@ -120,24 +128,46 @@ class TestSmoothSE2Trajectory:
             ).at[0].set(0.0)
             cfg = SE2SmootherConfig(curvature_weight=0.1)
 
-            def objective(poses: jax.Array) -> jax.Array:
-                out = smooth_se2_trajectory(poses, cfg, blockwise=False)
+            def objective(poses: jax.Array, *, blockwise: bool = False) -> jax.Array:
+                out = smooth_se2_trajectory(poses, cfg, blockwise=blockwise)
                 return jnp.sum(out.poses[-1, :2] ** 2)
 
             grad_ad = np.asarray(jax.grad(objective)(noisy))
+            grad_block = jax.grad(lambda p: objective(p, blockwise=True))(noisy)
+            assert_forward_error(
+                grad_block,
+                jnp.asarray(grad_ad),
+                condition=1e4,
+                what="blockwise vs dense implicit SE(2) gradient",
+            )
             tangent = jnp.ones_like(noisy) * 0.1
             _, jvp_val = jax.jvp(objective, (noisy,), (tangent,))
-            assert bool(jnp.isfinite(jvp_val))
+            _, jvp_block = jax.jvp(lambda p: objective(p, blockwise=True), (noisy,), (tangent,))
+            assert bool(jnp.isfinite(jvp_val)) and bool(jnp.isfinite(jvp_block))
             assert float(jvp_val) == pytest.approx(
                 float(np.sum(grad_ad * np.asarray(tangent))), rel=1e-6
             )
+            assert float(jvp_block) == pytest.approx(float(jvp_val), rel=1e-9, abs=1e-9)
+
+            # vmap(grad) == grad(vmap) parity.
+            batch_poses = jnp.stack([noisy, noisy + jnp.array([1.0, -0.5, 0.05])])
+            g_vmap = jax.vmap(lambda p: jax.grad(lambda q: objective(q, blockwise=True))(p))(
+                batch_poses
+            )
+            g_sum = jax.grad(
+                lambda bp: jnp.sum(jax.vmap(lambda q: objective(q, blockwise=True))(bp))
+            )(batch_poses)
+            assert_forward_error(
+                g_vmap, g_sum, condition=1e2, what="SE(2) vmap(grad) vs grad(vmap)"
+            )
 
             # Spot-check gradient entries against central finite differences.
+            jitted_obj = jax.jit(objective)
             eps = 1e-6
             for i in (1, 4):
                 for j in (0, 1, 2):
                     e = jnp.zeros_like(noisy).at[i, j].set(eps)
-                    fd = (float(objective(noisy + e)) - float(objective(noisy - e))) / (2.0 * eps)
+                    fd = (float(jitted_obj(noisy + e)) - float(jitted_obj(noisy - e))) / (2.0 * eps)
                     assert grad_ad[i, j] == pytest.approx(fd, rel=1e-5, abs=1e-6)
 
     def test_jit_single_trace_vmap_and_short_horizons(self) -> None:
@@ -167,6 +197,27 @@ class TestSmoothSE2Trajectory:
         r_two = smooth_se2_trajectory(p1[:2], cfg)
         assert r_two.poses.shape == (2, 3)
         assert bool(r_two.converged)
+
+        r_two_dense = smooth_se2_trajectory(p1[:2], cfg, blockwise=False)
+        assert r_two_dense.poses.shape == (2, 3)
+        assert bool(r_two_dense.converged)
+
+        # Translation-gauge invariance in float32 at 500 km / 4,100 km UTM world coordinates.
+        # Compare identical relative displacements (p_utm vs p_utm shifted to origin) so the
+        # check isolates solver gauge invariance from float32 input quantization at 4.1e6 m.
+        utm_shift = jnp.array([500_000.0, 4_100_000.0, 0.0], dtype=jnp.float32)
+        p_utm = p1 + utm_shift
+        p_recentered = p_utm.at[:, :2].add(-p_utm[0:1, :2])
+        r_recentered = jitted(p_recentered)
+        r_utm = jitted(p_utm)
+        assert bool(r_utm.converged)
+        assert_forward_error(
+            r_utm.tangent_deltas,
+            r_recentered.tangent_deltas,
+            condition=1e1,
+            what="UTM float32 translation-gauge tangent_deltas",
+        )
+        assert float(r_utm.cost) == pytest.approx(float(r_recentered.cost), rel=1e-6, abs=1e-6)
 
         with pytest.raises(ValueError, match="shape"):
             smooth_se2_trajectory(jnp.zeros((0, 3), dtype=jnp.float32), cfg)
