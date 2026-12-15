@@ -366,7 +366,14 @@ class TrajectoryFlowModel(nnx.Module):
             time_valid_mask=_maybe_add_batch(time_valid_mask, unbatched),
         )
         if rngs is None:
-            vel = self.flow_model.velocity(x_in, t_in, conditioning=cond)
+            eval_flow = nnx.view(
+                self.flow_model,
+                only=nnx.Module,
+                raise_if_not_found=False,
+                deterministic=True,
+                use_running_average=True,
+            )
+            vel = eval_flow.velocity(x_in, t_in, conditioning=cond)
         else:
             pred = self.flow_model(x_in, t_in, conditioning=cond, rngs=rngs)
             vel = prediction_to_velocity(

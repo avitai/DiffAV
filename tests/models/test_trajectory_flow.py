@@ -192,3 +192,11 @@ class TestTrajectoryFlowModel:
         )
         assert vel.shape == traj_b.shape
         assert bool(jnp.all(jnp.isfinite(vel)))
+
+        # Calling velocity(..., rngs=None) in train mode with dropout > 0 must run
+        # deterministically via nnx.view rather than crashing for missing dropout rngs.
+        vel_det_1 = model.velocity(traj_b, jnp.array([0.25, 0.75], dtype=jnp.float32), ctx_b)
+        vel_det_2 = model.velocity(traj_b, jnp.array([0.25, 0.75], dtype=jnp.float32), ctx_b)
+        assert vel_det_1.shape == traj_b.shape
+        assert bool(jnp.all(jnp.isfinite(vel_det_1)))
+        assert bool(jnp.array_equal(vel_det_1, vel_det_2))

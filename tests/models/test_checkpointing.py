@@ -266,7 +266,7 @@ class TestDiffAVCheckpointManager:
         model: _SimpleModel,
     ) -> None:
         """restore_latest returns None (model untouched) with no checkpoints."""
-        before = nnx.state(model, nnx.Param)
+        before = jax.tree.map(jnp.array, nnx.state(model, nnx.Param))
         state = manager.restore_latest(model)
         assert state is None
         assert _states_equal(before, nnx.state(model, nnx.Param))
@@ -295,7 +295,7 @@ class TestDiffAVCheckpointManager:
         manager.save(model, step=10, loss=0.5, architecture_version=1)
 
         fresh_model = _make_model(99)
-        before = nnx.state(fresh_model, nnx.Param)
+        before = jax.tree.map(jnp.array, nnx.state(fresh_model, nnx.Param))
         with pytest.raises(CheckpointCorruptError, match="architecture version"):
             manager.restore_latest(fresh_model, expected_architecture_version=2)
         # The gate fires before nnx.update, so no weights leaked in.
@@ -331,7 +331,7 @@ class TestDiffAVCheckpointManager:
             )
 
         fresh_model = _make_model(99)
-        before = nnx.state(fresh_model, nnx.Param)
+        before = jax.tree.map(jnp.array, nnx.state(fresh_model, nnx.Param))
         with (
             DiffAVCheckpointManager(config) as manager,
             pytest.raises(CheckpointCorruptError, match="architecture version"),
