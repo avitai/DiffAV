@@ -300,17 +300,22 @@ class TestSceneGroupedLogProbs:
             )
             for scene_index in range(2):
                 scene = jax.tree_util.tree_map(lambda leaf, s=scene_index: leaf[s], batch["scene"])
+                scene_key = jax.random.fold_in(key, scene_index)
                 for pair_index in range(2):
+                    pair_key = jax.random.fold_in(scene_key, pair_index)
                     expected = model.denoising_log_prob(
                         batch["chosen"][scene_index, pair_index],
                         batch["agent_rows"][scene_index],
                         scene,
                         reference_pose=batch["reference_pose"][scene_index],
-                        key=key,
+                        key=pair_key,
                         num_samples=_NUM_SAMPLES,
                         freeze_tokenizer=True,
                     )
                     assert jnp.allclose(chosen_lp[scene_index, pair_index], expected, rtol=1e-4)
+
+            # Distinct pairs on identical inputs draw independent Monte Carlo keys.
+            assert not bool(jnp.allclose(chosen_lp[0, 0], chosen_lp[0, 1], rtol=1e-4))
 
 
 class TestMapConditionedDpoStep:

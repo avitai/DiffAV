@@ -66,16 +66,30 @@ def _scene_pair_log_probs(
     Returns:
         ``(chosen_log_probs, rejected_log_probs)``, each ``(S, P)``.
     """
+    num_scenes = chosen.shape[0]
+    scene_keys = (
+        key
+        if key.ndim >= 1 and key.shape[0] == num_scenes
+        else jax.vmap(lambda idx: jax.random.fold_in(key, idx))(jnp.arange(num_scenes))
+    )
 
     def per_scene(
-        scene: Any, rows: jax.Array, pose: jax.Array, chosen_set: jax.Array, rejected_set: jax.Array
+        scene: Any,
+        rows: jax.Array,
+        pose: jax.Array,
+        chosen_set: jax.Array,
+        rejected_set: jax.Array,
+        scene_key: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
-        """Encode one scene once, then score all its pairs against that ``c``."""
+        """Encode one scene once, then score all its pairs with independent folded keys."""
         anchor, scene_tokens, scene_token_valid = model.encode_conditioning(
             scene, rows, freeze_tokenizer=freeze_tokenizer
         )
+        pair_keys = jax.vmap(lambda idx: jax.random.fold_in(scene_key, idx))(
+            jnp.arange(chosen_set.shape[0])
+        )
 
-        def log_prob(trajectories: jax.Array) -> jax.Array:
+        def log_prob(trajectories: jax.Array, pair_key: jax.Array) -> jax.Array:
             """Shared-conditioning log-prob for one trajectory set."""
             return model.log_prob_given_conditioning(
                 trajectories,
@@ -83,13 +97,16 @@ def _scene_pair_log_probs(
                 scene_tokens,
                 scene_token_valid,
                 reference_pose=pose,
-                key=key,
+                key=pair_key,
                 num_samples=num_samples,
             )
 
-        return jax.vmap(log_prob)(chosen_set), jax.vmap(log_prob)(rejected_set)
+        return (
+            jax.vmap(log_prob)(chosen_set, pair_keys),
+            jax.vmap(log_prob)(rejected_set, pair_keys),
+        )
 
-    return jax.vmap(per_scene)(scenes, agent_rows, reference_pose, chosen, rejected)
+    return jax.vmap(per_scene)(scenes, agent_rows, reference_pose, chosen, rejected, scene_keys)
 
 
 def map_conditioned_dpo_loss(
@@ -310,7 +327,7 @@ def _slice_scene_batch(batch: Mapping[str, Any], start: int, stop: int) -> dict[
     }
 
 
-@nnx.jit
+@nnx.jit(donate_argnames=("policy_model", "optimizer"))
 def _apply_accumulated_dpo_update(
     policy_model: MapConditionedTrajectoryModel,
     optimizer: nnx.Optimizer[Any],
@@ -377,6 +394,7 @@ def map_conditioned_dpo_step(
     chunk = num_scenes if scene_microbatch <= 0 else min(scene_microbatch, num_scenes)
     total_pairs = num_scenes * pairs_per_scene
 
+    all_scene_keys = jax.vmap(lambda idx: jax.random.fold_in(key, idx))(jnp.arange(num_scenes))
     total_loss = jnp.array(0.0)
     accumulated: Any = None
     aggregated: dict[str, jax.Array] = {}
@@ -388,12 +406,13 @@ def map_conditioned_dpo_step(
         # The per-chunk value_and_grad is jitted (compiled once per chunk shape and
         # reused across chunks and steps — a >100x speedup over the eager loop),
         # while the pair-count weight is applied outside so a ragged final chunk
-        # does not force a recompile.
+        # does not force a recompile. Slicing all_scene_keys[start:stop] keeps
+        # per-scene/per-pair draws independent AND bit-identical across chunk sizes.
         (chunk_loss, aux), grads = _chunk_value_and_grad(
             policy_model,
             reference_model,
             sub_batch,
-            key,
+            all_scene_keys[start:stop],
             config=config,
             num_samples=num_samples,
             freeze_tokenizer=freeze_tokenizer,
