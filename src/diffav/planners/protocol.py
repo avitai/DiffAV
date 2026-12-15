@@ -26,6 +26,10 @@ class PlannerObservation:
         agent_valid: Boolean validity mask ``(N,)`` for ``agent_states``.
         road_edges: Optional road-edge polyline container for boundary compliance.
         ego_uncertainty: Optional scalar predictive uncertainty score for MRM gating.
+        ego_box_dimensions: Optional ego vehicle ``[length, width]`` in metres ``(2,)``
+            for rounded-OBB collision scoring.
+        agent_box_dimensions: Optional surrounding agent ``[length, width]`` in metres
+            ``(N, 2)`` paired with ``ego_box_dimensions``.
     """
 
     ego_state: jax.Array
@@ -35,6 +39,8 @@ class PlannerObservation:
     agent_valid: jax.Array
     road_edges: RoadEdges | None = None
     ego_uncertainty: jax.Array | None = None
+    ego_box_dimensions: jax.Array | None = None
+    agent_box_dimensions: jax.Array | None = None
 
 
 @jax.tree_util.register_dataclass
