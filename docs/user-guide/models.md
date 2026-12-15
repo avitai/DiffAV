@@ -181,10 +181,12 @@ prediction = model.sample(
 # prediction.agent_ids: ("agent_0", "agent_1", ..., "agent_31")
 ```
 
-With 1000 diffusion steps, inference requires 1000 sequential forward passes
-through the backbone. The loop runs under `jax.lax.scan`, so JIT compile time
-stays constant in `num_timesteps`. For faster sampling, reduce `num_timesteps`
-in the config (e.g., 50 steps for development).
+With 1000 diffusion steps, full DDPM inference requires 1000 sequential forward
+passes through the backbone. The loop runs under `jax.lax.scan`, so JIT compile
+time stays constant in `num_timesteps`. For faster sampling, pass
+`num_sampling_steps` to `sample()` for strided DDIM sampling (with configurable
+`ddim_eta` and `ddim_skip_type="uniform"` or `"quadratic"`), or reduce
+`num_timesteps` in the config (e.g., 50 steps for development).
 
 The model consumes trajectories at whatever scale the data pipeline emits —
 WOD scenarios are ego-centred metres, so the reverse process applies no
@@ -212,15 +214,20 @@ The model composes two artifex primitives:
   and `flax.nnx.MultiHeadAttention` — the attention, feed-forward, and
   timestep/positional building blocks of the backbone
 
-The model does not wrap `DDPMModel` directly because artifex's backbone factory
-uses a closed registry that doesn't support custom backbones. This is documented
-as a future improvement — once artifex adds an open backbone registry,
-`TrajectoryDiffusionModel` can inherit from `DDPMModel` and gain DDIM sampling,
-EMA, and distillation automatically.
+`TrajectoryDiffusionModel` does not inherit from `DDPMModel` directly because
+artifex's diffusion backbone factory uses a closed registry that does not
+support custom backbones; instead, it implements full DDPM sampling and strided
+DDIM sampling directly via `ddim_step()` and `sample(num_sampling_steps=..., ddim_eta=..., ddim_skip_type=...)`.
+For continuous-time generation, `TrajectoryFlowModel`
+(`diffav.models.trajectory_flow`) composes `FactorizedSceneBackbone` directly
+with artifex's `FlowMatchingModel` and `FlowTrainer`. Once artifex adds an open
+diffusion backbone registry, `TrajectoryDiffusionModel` can inherit from
+`DDPMModel` to share upstream EMA and distillation utilities automatically.
 
 ## Related
 
 - [Trajectory Diffusion](../examples/models/trajectory_diffusion.md) — runnable example
 - [TrajectoryDiffusionModel API](../api/models/trajectory_diffusion.md)
+- [TrajectoryFlowModel API](../api/models/trajectory_flow.md)
 - [FactorizedSceneBackbone API](../api/models/factorized_backbone.md)
 - [TrajectoryPrediction](../api/core/types.md)
