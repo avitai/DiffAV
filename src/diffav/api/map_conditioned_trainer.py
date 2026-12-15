@@ -9,10 +9,11 @@ and validation runs against the smoothed weights via ``nnx.view(ema.apply_to(mod
 Validation is an injected callback, so this module does not depend on the evaluation
 layer.
 
-The optimizer is the standard optax composition
-(``adamw(learning_rate=warmup_cosine_schedule)`` behind global-norm clipping)
-rather than a config-builder that would double-apply the learning rate; parameter
-averaging uses :class:`flax.nnx.EMA` filtered to ``nnx.Param``.
+The optimizer delegates to :func:`~diffav.core.training_utils.create_finite_guarded_optimizer`
+and :class:`substrax.optim.OptimizerConfig` (global-norm-clipped AdamW under a
+warmup-cosine schedule wrapped in ``optax.apply_if_finite``, exposing on-device
+``substrax.optim.current_learning_rate``); parameter averaging uses
+:class:`flax.nnx.EMA` filtered to ``nnx.Param``.
 """
 
 from __future__ import annotations
@@ -25,9 +26,11 @@ import jax
 import jax.numpy as jnp
 import optax
 from flax import nnx
+from substrax.optim import create_transformation, OptimizerConfig
 
 from diffav.api.map_conditioned import MapConditionedTrajectoryModel
 from diffav.core.config import validate_positive
+from diffav.core.training_utils import create_finite_guarded_optimizer
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -97,14 +100,15 @@ class TrainingConfig:
             raise ValueError(msg)
 
 
-def build_optimizer(config: TrainingConfig) -> optax.GradientTransformation:
-    """Global-norm-clipped AdamW under a warmup-cosine learning-rate schedule.
+def build_optimizer_config(config: TrainingConfig) -> OptimizerConfig:
+    """Build the ``substrax.optim.OptimizerConfig`` for ``config``.
 
     Args:
         config: Training configuration.
 
     Returns:
-        The composed optax gradient transformation.
+        Substrax optimizer configuration with warmup-cosine AdamW and
+        global-norm gradient clipping.
     """
     schedule = optax.warmup_cosine_decay_schedule(
         init_value=0.0,
@@ -113,10 +117,26 @@ def build_optimizer(config: TrainingConfig) -> optax.GradientTransformation:
         decay_steps=config.total_steps,
         end_value=config.peak_learning_rate * config.final_lr_fraction,
     )
-    base_tx = optax.chain(
-        optax.clip_by_global_norm(config.gradient_clip),
-        optax.adamw(learning_rate=schedule, weight_decay=config.weight_decay),
+    return OptimizerConfig(
+        optimizer_type="adamw",
+        learning_rate=schedule,
+        weight_decay=config.weight_decay,
+        gradient_clip_norm=config.gradient_clip,
+        wrt=nnx.Param,
     )
+
+
+def build_optimizer(model: nnx.Module, config: TrainingConfig) -> optax.GradientTransformation:
+    """Global-norm-clipped AdamW under a warmup-cosine learning-rate schedule.
+
+    Args:
+        model: Flax NNX model whose parameter structure configures the transform.
+        config: Training configuration.
+
+    Returns:
+        The composed optax gradient transformation guarded by ``apply_if_finite``.
+    """
+    base_tx = create_transformation(model, build_optimizer_config(config))
     return optax.apply_if_finite(base_tx, max_consecutive_errors=10)
 
 
@@ -164,7 +184,7 @@ class MapConditionedTrainer:
         """
         self.model = model
         self._config = config
-        self.optimizer = nnx.Optimizer(model, build_optimizer(config), wrt=nnx.Param)
+        self.optimizer = create_finite_guarded_optimizer(model, build_optimizer_config(config))
         self._ema = nnx.EMA(model, decay=config.ema_decay, only=nnx.Param)
         self._jit_step = nnx.jit(_train_step, donate_argnames=("model", "optimizer", "ema"))
         self._step = 0
