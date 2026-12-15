@@ -108,6 +108,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add strided DDIM sampling (`ddim_step`, `num_sampling_steps`, `ddim_eta`, `ddim_skip_type`)
+  to `TrajectoryDiffusionModel` following `artifex.DDIMModel` schedules.
+- Add `TrajectoryFlowModel`, `TrajectoryFlowConfig`, and `FlowScheduleConfig` in
+  `diffav.models.trajectory_flow`, composing `FactorizedSceneBackbone` with
+  `artifex.generative_models.models.flow.FlowMatchingModel` and `FlowTrainer` (Euler,
+  Midpoint, RK4 ODE integration and optional Sinkhorn minibatch optimal transport coupling).
+- Add `SteeringStrategy.FLOW_GRPO` and `FlowGRPOSteeringTrainer` in
+  `diffav.alignment.flow_grpo_steering`, composing `artifex` `rollout_flow_grpo_window`,
+  `FlowGRPOPolicyAdapter`, and `GRPOTrainer` (Dr.GRPO default), wired into
+  `ScenarioMiner.steer` and `benchmarks/steering_bakeoff.py`.
 - Implement `datarax` `IndexedHostRead`, `IndexedHostReadWithProvenance`, and
   `SourceIdentified` protocols on `WODSource` with O(1) uncompressed TFRecord byte-offset
   random access (`datarax.sources.record_index` + `ShardIndex`), `HostRead.GIL_FREE` /
