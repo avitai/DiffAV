@@ -28,16 +28,19 @@ import json
 import logging
 import sys
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from datarax.core.block_order import BlockOrder
 from datarax.core.data_source import RecordIdentity
 from datarax.core.element_batch import Element
+from datarax.core.host_resources import available_cpus, HostResources
 from datarax.core.index_words import to_words
-from datarax.pipeline import materialize
+from datarax.pipeline import materialize, Pipeline
 from dotenv import load_dotenv
 from flax import nnx
 
@@ -180,6 +183,116 @@ def _load_scenarios(
     )
 
 
+def _stack_prepared_train_batch(
+    prepared_items: list[tuple[dict[str, np.ndarray], Any, Any, Any, Any]],
+) -> TrainBatch:
+    """Stack a list of prepared single-scene tuples into one device ``TrainBatch``."""
+    scenes, trajs, valids, poses, rows = zip(*prepared_items, strict=True)
+    batched_scene: dict[str, jax.Array] = {
+        key: jnp.asarray(np.stack([scene[key] for scene in scenes])) for key in TOKENIZER_KEYS
+    }
+    return TrainBatch(
+        scene=batched_scene,
+        trajectories=jnp.asarray(np.stack([np.asarray(t) for t in trajs])),
+        agent_rows=jnp.asarray(np.stack([np.asarray(r) for r in rows])),
+        valid=jnp.asarray(np.stack([np.asarray(v) for v in valids])),
+        reference_pose=jnp.asarray(np.stack([np.asarray(p) for p in poses])),
+    )
+
+
+def _iter_pipeline_prepared_scenes(
+    pipeline: Pipeline,
+    norm: AgentNormalizationOperator,
+    *,
+    max_agents: int,
+    future_steps: int,
+    num_records: int,
+) -> Iterator[tuple[dict[str, np.ndarray], Any, Any, Any, Any]]:
+    """Yield ego-normalized prepared scenes from an infinite ``datarax.Pipeline``."""
+    found_any = False
+    seen_since_usable = 0
+    with closing(pipeline):
+        for raw_batch in pipeline:
+            flat_batch = _flatten_nested_dict(dict(raw_batch.data))
+            first_leaf = next(iter(flat_batch.values()))
+            for row_idx in range(int(first_leaf.shape[0])):
+                elem = Element(
+                    data={k: v[row_idx] for k, v in flat_batch.items()},
+                    state={},
+                )
+                normalized = dict(norm.apply(elem).data)
+                prepared = prepare_scene(normalized, max_agents, future_steps)
+                if prepared is None:
+                    seen_since_usable += 1
+                    if not found_any and seen_since_usable >= num_records:
+                        msg = "No usable scenarios found."
+                        raise RuntimeError(msg)
+                    continue
+                found_any = True
+                seen_since_usable = 0
+                yield prepared
+
+
+def _stream_pipeline_batches(
+    source: WODSource,
+    norm: AgentNormalizationOperator,
+    *,
+    cache_dir: Path,
+    batch_size: int,
+    total_steps: int,
+    max_agents: int,
+    future_steps: int,
+    seed: int = 0,
+    host_resources: HostResources | None = None,
+) -> Iterator[TrainBatch]:
+    """Stream shuffled ``TrainBatch``es out-of-core via ``datarax.Pipeline``.
+
+    Materializes ``source`` once to a memory-mapped ``StreamingDiskSource`` under
+    ``cache_dir`` and reads bounded shuffled blocks through ``datarax.Pipeline``
+    (``BlockOrder`` + optional ``HostResources``), avoiding full-dataset
+    pre-stacking into host RAM or GPU VRAM.
+    """
+    disk_source = materialize(source, directory=cache_dir, host_resources=host_resources)
+    num_records = len(disk_source)
+    if num_records == 0:
+        msg = "No usable scenarios found."
+        raise RuntimeError(msg)
+    pipe_batch = min(batch_size, num_records)
+    block_size = min(max(pipe_batch, 1), num_records)
+    block_order = (
+        BlockOrder(block_size=block_size, blocks_per_buffer=2)
+        if num_records >= 2 * block_size
+        else None
+    )
+    pipeline = Pipeline(
+        source=disk_source,
+        stages=[],
+        batch_size=pipe_batch,
+        rngs=nnx.Rngs(seed),
+        shuffle=True,
+        block_order=block_order,
+        drop_last=False,
+        num_epochs=None,
+        host_resources=host_resources,
+    )
+    prepared_buffer: list[tuple[dict[str, np.ndarray], Any, Any, Any, Any]] = []
+    yielded = 0
+    for prepared in _iter_pipeline_prepared_scenes(
+        pipeline,
+        norm,
+        max_agents=max_agents,
+        future_steps=future_steps,
+        num_records=num_records,
+    ):
+        prepared_buffer.append(prepared)
+        if len(prepared_buffer) == batch_size:
+            yield _stack_prepared_train_batch(prepared_buffer)
+            prepared_buffer.clear()
+            yielded += 1
+            if yielded >= total_steps:
+                return
+
+
 def _train_batch_stream(
     host: tuple[dict[str, jax.Array], jax.Array, jax.Array, jax.Array, jax.Array],
     *,
@@ -287,6 +400,12 @@ def main(argv: list[str] | None = None) -> int:
         help="optional directory for a datarax.pipeline.materialize() decoded disk copy",
     )
     parser.add_argument(
+        "--host-ram-budget-gb",
+        type=float,
+        default=None,
+        help="optional total host RAM budget in GiB for datarax.Pipeline multi-thread prefetch",
+    )
+    parser.add_argument(
         "--val-scenes", type=int, default=32, help="held-out validation scenes (0 disables)"
     )
     parser.add_argument(
@@ -338,18 +457,46 @@ def main(argv: list[str] | None = None) -> int:
         AgentNormalizationConfig(current_step_idx=WOD_CURRENT_TIME_INDEX), rngs=nnx.Rngs(0)
     )
 
-    host_arrays = _load_scenarios(source, norm, args)
-    # Move the working set onto the device once so per-step batching is a fast
-    # on-device gather rather than a host->device copy each step. The set must
-    # fit alongside the model; reduce --max-scenarios if it runs out of memory.
-    host: tuple[dict[str, jax.Array], jax.Array, jax.Array, jax.Array, jax.Array] = (
-        {key: jnp.asarray(value) for key, value in host_arrays[0].items()},
-        jnp.asarray(host_arrays[1]),
-        jnp.asarray(host_arrays[2]),
-        jnp.asarray(host_arrays[3]),
-        jnp.asarray(host_arrays[4]),
-    )
-    num_scenes = int(host[1].shape[0])
+    cache_dir = args.cache_dir
+    batch_stream: Iterator[TrainBatch]
+    if cache_dir is not None and source.record_identity is RecordIdentity.INDEXED:
+        host_resources = (
+            HostResources(
+                ram_budget_bytes=int(args.host_ram_budget_gb * 1024**3),
+                max_workers=min(4, available_cpus()),
+            )
+            if args.host_ram_budget_gb is not None
+            else None
+        )
+        logger.info("Streaming out-of-core batches via datarax.Pipeline (cache_dir=%s)", cache_dir)
+        batch_stream = _stream_pipeline_batches(
+            source,
+            norm,
+            cache_dir=cache_dir,
+            batch_size=args.batch_size,
+            total_steps=args.steps,
+            max_agents=args.max_agents,
+            future_steps=args.future_steps,
+            seed=0,
+            host_resources=host_resources,
+        )
+        num_scenes = len(source)
+    else:
+        host_arrays = _load_scenarios(source, norm, args)
+        # Move the working set onto the device once so per-step batching is a fast
+        # on-device gather rather than a host->device copy each step. The set must
+        # fit alongside the model; reduce --max-scenarios if it runs out of memory.
+        host: tuple[dict[str, jax.Array], jax.Array, jax.Array, jax.Array, jax.Array] = (
+            {key: jnp.asarray(value) for key, value in host_arrays[0].items()},
+            jnp.asarray(host_arrays[1]),
+            jnp.asarray(host_arrays[2]),
+            jnp.asarray(host_arrays[3]),
+            jnp.asarray(host_arrays[4]),
+        )
+        num_scenes = int(host[1].shape[0])
+        batch_stream = _train_batch_stream(
+            host, batch_size=args.batch_size, total_steps=args.steps, key=jax.random.key(0)
+        )
     val_scenes = stream_validation_scenes(
         norm,
         num_scenes=args.val_scenes,
@@ -428,9 +575,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
         history = trainer.fit(
-            _train_batch_stream(
-                host, batch_size=args.batch_size, total_steps=args.steps, key=jax.random.key(0)
-            ),
+            batch_stream,
             key=jax.random.key(0),
             validation_callback=validation_callback if val_scenes else None,
             on_step=on_step,

@@ -10,6 +10,7 @@ import numpy as np
 import optax
 import pytest
 from flax import nnx
+from substrax.optim import current_learning_rate
 
 from diffav.api.map_conditioned import (
     MapConditionedTrajectoryConfig,
@@ -135,8 +136,8 @@ class TestBuildOptimizer:
         # The peak (step 10) exceeds both the warmup start (step 0) and the tail.
         assert float(jnp.asarray(schedule(0))) < float(jnp.asarray(schedule(10)))
         assert float(jnp.asarray(schedule(99))) < float(jnp.asarray(schedule(10)))
-        # build_optimizer returns a usable transformation.
-        tx = build_optimizer(config)
+        # build_optimizer returns a usable substrax-backed transformation.
+        tx = build_optimizer(_model(), config)
         params = jnp.ones((3,))
         state = tx.init(params)
         updates, _ = tx.update(jnp.ones((3,)), state, params)
@@ -148,7 +149,7 @@ class TestBuildOptimizer:
         config = TrainingConfig(
             total_steps=100, peak_learning_rate=1e-2, warmup_steps=1, final_lr_fraction=0.1
         )
-        tx = build_optimizer(config)
+        tx = build_optimizer(_model(), config)
         params = jnp.ones((3,))
         state = tx.init(params)
         # Take one finite step so Adam moments are non-zero, then feed +inf and NaN.
@@ -163,6 +164,15 @@ class TestBuildOptimizer:
             assert bool(jnp.all(jnp.asarray(bad_updates) == 0.0))
             state_leaves = [leaf for leaf in jax.tree.leaves(state) if isinstance(leaf, jax.Array)]
             assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in state_leaves)
+
+    def test_trainer_exposes_on_device_substrax_learning_rate(self) -> None:
+        """MapConditionedTrainer's guarded substrax optimizer supports current_learning_rate."""
+        model = _model()
+        config = TrainingConfig(total_steps=10, peak_learning_rate=1e-3, warmup_steps=2)
+        trainer = MapConditionedTrainer(model, config)
+        lr = current_learning_rate(trainer.optimizer)
+        assert bool(jnp.isfinite(lr))
+        assert float(lr) == pytest.approx(0.0, abs=1e-7)
 
 
 class TestMapConditionedTrainer:

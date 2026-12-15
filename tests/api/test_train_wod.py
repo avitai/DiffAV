@@ -134,3 +134,61 @@ def test_iter_source_elements_materializes_indexed_and_warns_for_stream(
         )
     assert len(streamed) == 2
     assert any("--cache-dir" in rec.message and "ignored" in rec.message for rec in caplog.records)
+
+
+def test_stream_pipeline_batches_yields_bounded_shuffled_train_batches(
+    tmp_path: Path,
+) -> None:
+    """Out-of-core datarax.Pipeline streaming yields exact TrainBatch shapes across epochs."""
+    import jax.numpy as jnp
+
+    from diffav.core.constants import WOD_CURRENT_TIME_INDEX
+    from diffav.core.types import DatasetMode
+    from diffav.data.operators import AgentNormalizationConfig, AgentNormalizationOperator
+    from diffav.data.wod_source import WODSource, WODSourceConfig
+    from tests.adapters.test_wod_decoupling import (
+        _write_synthetic_wod_tfrecord,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    indexed_root = tmp_path / "indexed_stream"
+    val_dir = indexed_root / "validation"
+    val_dir.mkdir(parents=True, exist_ok=True)
+    tfrecord_path = val_dir / "part-00000.tfrecord"
+    _write_synthetic_wod_tfrecord(tfrecord_path)
+
+    source = WODSource(
+        WODSourceConfig(
+            wod_path=str(indexed_root),
+            split="val",
+            mode=DatasetMode.STREAMING,
+            max_agents=4,
+            max_num_rg_points=16,
+        )
+    )
+    norm = AgentNormalizationOperator(
+        AgentNormalizationConfig(current_step_idx=WOD_CURRENT_TIME_INDEX),
+        rngs=nnx.Rngs(0),
+    )
+    cache_dir = tmp_path / "pipeline_cache"
+    batches = list(
+        train_wod._stream_pipeline_batches(  # pyright: ignore[reportPrivateUsage]
+            source,
+            norm,
+            cache_dir=cache_dir,
+            batch_size=2,
+            total_steps=3,
+            max_agents=4,
+            future_steps=4,
+            seed=7,
+        )
+    )
+    assert cache_dir.exists()
+    assert len(batches) == 3
+    for batch in batches:
+        assert set(batch.scene.keys()) == set(train_wod.TOKENIZER_KEYS)
+        assert batch.trajectories.shape == (2, 4, 4, 4)
+        assert batch.valid.shape == (2, 4, 4)
+        assert batch.agent_rows.shape == (2, 4)
+        assert batch.reference_pose.shape == (2, 4, 3)
+        assert bool(jnp.all(jnp.isfinite(batch.trajectories)))
+        assert bool(jnp.all(jnp.isfinite(batch.reference_pose)))

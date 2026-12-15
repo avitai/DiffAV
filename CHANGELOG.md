@@ -14,6 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Apply double-where `NaN`-gradient guards before masked arithmetic across
+  `TrajectoryDiffusionModel.compute_loss_outputs` (`EPSILON`, `X0`, `V`),
+  `adversarial_victim_reward` in `steering_spine`, `_proposal_collision_penalty`
+  in `pdm_closed`, `_nearest_lane_for_points` in `wosac_metametric`,
+  `ade`/`fde`/`benchmark_min_ade` in `evaluation.metrics`, and
+  `MapConditionedEvaluator`, and exclude empty horizons in `benchmark_min_ade`
+  (returning `NaN` when every horizon is empty).
+- Replace `_rank01`'s `nan_policy="propagate"` call with a zero-weight sort-and-cumsum
+  censored mid-rank kernel (`mask=finite_candidates`, `nan_policy="omit"`) so a single
+  non-finite rollout candidate never poisons the remaining `K - 1` valid candidates
+  while all-non-finite batches still fail closed before any optimizer update.
 - Apply full double-where masking before arithmetic in `pairwise_collision_penalty`,
   `BicycleModelConstraint.compute_residuals`, `DiffAVPhysicsLoss` boundary/momentum
   terms, `idm_acceleration`, `cbf_qp_safety_filter`, and `pure_pursuit_steering` so
@@ -37,6 +48,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Compile `steering_spine.sample_and_score` and `draw_candidates` with deterministic
+  `nnx.view` and replace per-call `@nnx.jit` closures in `map_conditioned_steering`
+  and `scenario_miner` with a single module-level `@partial(nnx.jit, static_argnames=("guidance",))`
+  runner (plus compiled `score_scene_candidates`).
+- Replace dynamic boolean indexing (`pred_flat[mask]`) and 12 per-metric host syncs
+  in `MotionMetrics.compute` with a static-shape `jax.ops.segment_sum` compiled kernel,
+  compile `SimAgentMetrics.compute` with a single batched host transfer, avoid
+  mutating `jnp.zeros_like` in `adversarial_metrics`, and batch scalar `jax.device_get`
+  syncs across `preferences`, `models.trainer`, `dpo_trainer`, and `flow_grpo_steering`.
+- Unify `MapConditionedTrainer` onto `substrax.optim` via `build_optimizer_config`,
+  `build_optimizer(model, config)` (**Breaking**), and `create_finite_guarded_optimizer`,
+  and stream shuffled out-of-core training batches via `datarax.Pipeline` (`BlockOrder`
+  + `HostResources`) in `scripts/train_wod.py` when `--cache-dir` is supplied on
+  indexed WOD TFRecords.
 - Delegate `FlowConsistencyLoss` in `diffav.occupancy.losses` to
   `opifex.core.physics.continuity.continuity_residual_loss` (midpoint
   time discretization on interior cells with physical `cell_sizes_m`), and
