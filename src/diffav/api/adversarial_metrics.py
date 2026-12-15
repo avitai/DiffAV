@@ -110,7 +110,10 @@ def map_zeroed_scene(scene: ValidationScene) -> ValidationScene:
         dict.
     """
     zeroed = dict(scene.scene)
-    zeroed[ROADGRAPH_VALID] = np.zeros_like(np.asarray(zeroed[ROADGRAPH_VALID]))
+    rg_valid = zeroed[ROADGRAPH_VALID]
+    zeroed[ROADGRAPH_VALID] = (
+        jnp.zeros_like(rg_valid) if isinstance(rg_valid, jax.Array) else np.zeros_like(rg_valid)
+    )
     return replace(scene, scene=zeroed)
 
 

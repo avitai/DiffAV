@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -47,8 +48,12 @@ def ade(pred: jax.Array, gt: jax.Array, valid: jax.Array) -> jax.Array:
     Returns:
         Scalar ADE value.
     """
-    dists = safe_norm(pred - gt, axis=-1)  # (T,)
-    return jnp.sum(dists * valid) / jnp.maximum(jnp.sum(valid), 1.0)
+    valid_bool = jnp.asarray(valid) > 0
+    safe_pred = jnp.where(valid_bool[:, jnp.newaxis], pred, 0.0)
+    safe_gt = jnp.where(valid_bool[:, jnp.newaxis], gt, 0.0)
+    dists = safe_norm(safe_pred - safe_gt, axis=-1)  # (T,)
+    safe_dists = jnp.where(valid_bool, dists, 0.0)
+    return jnp.sum(safe_dists) / jnp.maximum(jnp.sum(valid_bool.astype(dists.dtype)), 1.0)
 
 
 def offroad_rate(
@@ -102,10 +107,13 @@ def fde(pred: jax.Array, gt: jax.Array, valid: jax.Array) -> jax.Array:
     Returns:
         Scalar FDE value. Returns 0.0 if no valid timesteps.
     """
-    num_steps = valid.shape[0]
-    last_t = (num_steps - 1) - jnp.argmax(valid[::-1] > 0)
-    has_valid = jnp.any(valid > 0).astype(jnp.float32)
-    return safe_norm(pred[last_t] - gt[last_t]) * has_valid
+    valid_bool = jnp.asarray(valid) > 0
+    num_steps = valid_bool.shape[0]
+    last_t = (num_steps - 1) - jnp.argmax(valid_bool[::-1])
+    has_valid = jnp.any(valid_bool)
+    safe_pred = jnp.where(has_valid, pred[last_t], 0.0)
+    safe_gt = jnp.where(has_valid, gt[last_t], 0.0)
+    return jnp.where(has_valid, safe_norm(safe_pred - safe_gt), jnp.asarray(0.0, dtype=pred.dtype))
 
 
 def min_ade(pred_k: jax.Array, gt: jax.Array, valid: jax.Array) -> jax.Array:
@@ -156,18 +164,28 @@ def benchmark_min_ade(
     num_steps = gt.shape[0]
     stride = sample_interval if sample_interval <= num_steps else 1
     sub = jnp.arange(stride - 1, num_steps, stride)  # subsampled step indices
-    distances = safe_norm(pred_k[:, sub, :] - gt[sub, :][None], axis=-1)  # (K, S)
-    sub_valid = valid[sub].astype(jnp.float32)  # (S,)
+    sub_valid_bool = jnp.asarray(valid[sub]) > 0  # (S,)
+    safe_pred = jnp.where(sub_valid_bool[jnp.newaxis, :, jnp.newaxis], pred_k[:, sub, :], 0.0)
+    safe_gt = jnp.where(sub_valid_bool[:, jnp.newaxis], gt[sub, :], 0.0)
+    distances = safe_norm(safe_pred - safe_gt[jnp.newaxis], axis=-1)  # (K, S)
+    dtype = distances.dtype
     horizon_min_ades = []
+    horizon_active = []
     for step in measurement_steps:
         # Static horizon mask (no dynamic slicing): subsampled points at or before
-        # the measurement step. Clamps naturally when the horizon exceeds T.
-        weights = sub_valid * (sub < step).astype(jnp.float32)  # (S,)
-        ade_per_k = jnp.sum(distances * weights[None], axis=-1) / jnp.maximum(
-            jnp.sum(weights), 1.0
-        )  # (K,)
+        # the measurement step. Empty horizons are excluded from the average rather
+        # than contributing fabricated 0.0 errors.
+        h_mask = sub_valid_bool & (sub < step)  # (S,)
+        h_count = jnp.sum(h_mask.astype(dtype))
+        masked_dist = jnp.where(h_mask[jnp.newaxis, :], distances, 0.0)
+        ade_per_k = jnp.sum(masked_dist, axis=-1) / jnp.maximum(h_count, 1.0)  # (K,)
         horizon_min_ades.append(jnp.min(ade_per_k))
-    return jnp.mean(jnp.stack(horizon_min_ades))
+        horizon_active.append(h_count > 0.0)
+    mins = jnp.stack(horizon_min_ades)
+    active = jnp.stack(horizon_active)
+    active_count = jnp.sum(active.astype(dtype))
+    active_sum = jnp.sum(jnp.where(active, mins, 0.0))
+    return jnp.where(active_count > 0.0, active_sum / jnp.maximum(active_count, 1.0), jnp.nan)
 
 
 def min_fde(pred_k: jax.Array, gt: jax.Array, valid: jax.Array) -> jax.Array:
@@ -260,6 +278,50 @@ class MotionMetricsConfig:
     num_future_steps: int = 80
 
 
+_NUM_AGENT_TYPES = len(_TYPE_NAMES)
+
+
+@partial(jax.jit, static_argnames=("threshold",))
+def _jit_motion_metrics_by_type(
+    pred_flat: jax.Array,
+    scores_flat: jax.Array,
+    gt_flat: jax.Array,
+    valid_flat: jax.Array,
+    obj_flat: jax.Array,
+    *,
+    threshold: float,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Compute static-shape per-agent-type motion metrics via ``segment_sum``."""
+    per_ade = jax.vmap(min_ade)(pred_flat, gt_flat, valid_flat)
+    per_fde = jax.vmap(min_fde)(pred_flat, gt_flat, valid_flat)
+    per_miss = jax.vmap(lambda p, g, v: miss_rate(p, g, v, threshold=threshold))(
+        pred_flat, gt_flat, valid_flat
+    )
+    per_map = jax.vmap(lambda p, s, g, v: mean_average_precision(p, s, g, v, threshold=threshold))(
+        pred_flat, scores_flat, gt_flat, valid_flat
+    )
+
+    valid_type = (obj_flat >= 0) & (obj_flat < _NUM_AGENT_TYPES)
+    seg_ids = jnp.where(valid_type, obj_flat.astype(jnp.int32), _NUM_AGENT_TYPES)
+    num_segments = _NUM_AGENT_TYPES + 1
+    ones = jnp.ones_like(per_ade)
+    counts = jax.ops.segment_sum(ones, seg_ids, num_segments=num_segments)[:_NUM_AGENT_TYPES]
+    denom = jnp.maximum(counts, 1.0)
+    ade_means = (
+        jax.ops.segment_sum(per_ade, seg_ids, num_segments=num_segments)[:_NUM_AGENT_TYPES] / denom
+    )
+    fde_means = (
+        jax.ops.segment_sum(per_fde, seg_ids, num_segments=num_segments)[:_NUM_AGENT_TYPES] / denom
+    )
+    miss_means = (
+        jax.ops.segment_sum(per_miss, seg_ids, num_segments=num_segments)[:_NUM_AGENT_TYPES] / denom
+    )
+    map_means = (
+        jax.ops.segment_sum(per_map, seg_ids, num_segments=num_segments)[:_NUM_AGENT_TYPES] / denom
+    )
+    return counts, ade_means, fde_means, miss_means, map_means
+
+
 class MotionMetrics:
     """Motion prediction evaluation metrics with WOD input shapes.
 
@@ -343,36 +405,19 @@ class MotionMetrics:
         )
 
         threshold = self._config.miss_rate_threshold
+        counts, ade_means, fde_means, miss_means, map_means = jax.device_get(
+            _jit_motion_metrics_by_type(
+                pred_flat, scores_flat, gt_flat, valid_flat, obj_flat, threshold=threshold
+            )
+        )
         results: dict[str, float] = {}
         for type_id, type_name in _TYPE_NAMES.items():
-            mask = obj_flat == type_id
-            if not bool(jnp.any(mask)):
+            if float(counts[type_id]) <= 0.0:
                 continue
-            pred_t = pred_flat[mask]
-            gt_t = gt_flat[mask]
-            valid_t = valid_flat[mask]
-            scores_t = scores_flat[mask]
-
-            results[f"{type_name}/minADE"] = float(
-                jnp.mean(jax.vmap(lambda p, g, v: min_ade(p, g, v))(pred_t, gt_t, valid_t))
-            )
-            results[f"{type_name}/minFDE"] = float(
-                jnp.mean(jax.vmap(lambda p, g, v: min_fde(p, g, v))(pred_t, gt_t, valid_t))
-            )
-            results[f"{type_name}/MissRate"] = float(
-                jnp.mean(
-                    jax.vmap(lambda p, g, v: miss_rate(p, g, v, threshold=threshold))(
-                        pred_t, gt_t, valid_t
-                    )
-                )
-            )
-            results[f"{type_name}/mAP"] = float(
-                jnp.mean(
-                    jax.vmap(
-                        lambda p, s, g, v: mean_average_precision(p, s, g, v, threshold=threshold)
-                    )(pred_t, scores_t, gt_t, valid_t)
-                )
-            )
+            results[f"{type_name}/minADE"] = float(ade_means[type_id])
+            results[f"{type_name}/minFDE"] = float(fde_means[type_id])
+            results[f"{type_name}/MissRate"] = float(miss_means[type_id])
+            results[f"{type_name}/mAP"] = float(map_means[type_id])
         return results
 
 
@@ -430,6 +475,57 @@ def _fraction_within(values: jax.Array, lower: float, upper: float) -> jax.Array
     return jnp.sum(ok) / jnp.maximum(jnp.sum(finite), 1)
 
 
+@partial(jax.jit, static_argnames=("collision_threshold",))
+def _jit_sim_agent_metrics(
+    trajectories: jax.Array,
+    road_edge_distances: jax.Array,
+    *,
+    collision_threshold: float,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Compiled kinematic, interactive, and map sim-agent realism proxy scores."""
+    num_agents = trajectories.shape[1]
+    x = trajectories[..., 0]
+    y = trajectories[..., 1]
+    z = jnp.zeros_like(x)
+    heading = trajectories[..., 2]
+    linear_speed, linear_accel, angular_speed, angular_accel = compute_kinematic_features(
+        x, y, z, heading
+    )
+    envelope = WOSAC_2025_KINEMATIC_ENVELOPE
+    speed_ok = _fraction_within(linear_speed, envelope.linear_speed_min, envelope.linear_speed_max)
+    accel_ok = _fraction_within(
+        linear_accel, envelope.linear_acceleration_min, envelope.linear_acceleration_max
+    )
+    angular_speed_ok = _fraction_within(
+        angular_speed, envelope.angular_speed_min, envelope.angular_speed_max
+    )
+    angular_accel_ok = _fraction_within(
+        angular_accel, envelope.angular_acceleration_min, envelope.angular_acceleration_max
+    )
+
+    def rollout_collision_rate(rollout_xy: jax.Array) -> jax.Array:
+        pos_i = rollout_xy[:, jnp.newaxis, :, :]  # (N, 1, T, 2)
+        pos_j = rollout_xy[jnp.newaxis, :, :, :]  # (1, N, T, 2)
+        pairwise = safe_norm(pos_i - pos_j, axis=-1)  # (N, N, T)
+        eye = jnp.eye(num_agents, dtype=bool)[:, :, jnp.newaxis]
+        pairwise_masked = jnp.where(eye, jnp.full_like(pairwise, jnp.inf), pairwise)
+        nearest = jnp.min(pairwise_masked, axis=1)  # (N, T)
+        return jnp.mean((nearest < collision_threshold).astype(jnp.float32))
+
+    interactive = 1.0 - jnp.mean(jax.vmap(rollout_collision_rate)(trajectories[..., :2]))
+    map_free = 1.0 - jnp.mean((road_edge_distances > 0.0).astype(jnp.float32))
+    road_edge_mean = jnp.mean(road_edge_distances)
+    return (
+        speed_ok,
+        accel_ok,
+        angular_speed_ok,
+        angular_accel_ok,
+        interactive,
+        map_free,
+        road_edge_mean,
+    )
+
+
 class SimAgentMetrics:
     """JAX-native sim agent realism proxies aligned with the WOSAC buckets.
 
@@ -469,56 +565,29 @@ class SimAgentMetrics:
         Returns:
             ``SimAgentMetricsResult`` with per-bucket and combined scores.
         """
-        num_agents = trajectories.shape[1]
-
-        # ---- Kinematic bucket: central-difference features at 10 Hz ----
-        x = trajectories[..., 0]
-        y = trajectories[..., 1]
-        z = jnp.zeros_like(x)
-        heading = trajectories[..., 2]
-        linear_speed, linear_accel, angular_speed, angular_accel = compute_kinematic_features(
-            x, y, z, heading
+        (
+            speed_ok,
+            accel_ok,
+            angular_speed_ok,
+            angular_accel_ok,
+            interactive,
+            map_free,
+            road_edge_mean,
+        ) = jax.device_get(
+            _jit_sim_agent_metrics(
+                trajectories,
+                road_edge_distances,
+                collision_threshold=self._config.collision_threshold,
+            )
         )
-        envelope = WOSAC_2025_KINEMATIC_ENVELOPE
-        speed_ok = _fraction_within(
-            linear_speed, envelope.linear_speed_min, envelope.linear_speed_max
-        )
-        accel_ok = _fraction_within(
-            linear_accel,
-            envelope.linear_acceleration_min,
-            envelope.linear_acceleration_max,
-        )
-        angular_speed_ok = _fraction_within(
-            angular_speed, envelope.angular_speed_min, envelope.angular_speed_max
-        )
-        angular_accel_ok = _fraction_within(
-            angular_accel,
-            envelope.angular_acceleration_min,
-            envelope.angular_acceleration_max,
-        )
-        kinematic_score = float((speed_ok + accel_ok + angular_speed_ok + angular_accel_ok) / 4.0)
+        speed_f = float(speed_ok)
+        accel_f = float(accel_ok)
+        ang_speed_f = float(angular_speed_ok)
+        ang_accel_f = float(angular_accel_ok)
+        kinematic_score = (speed_f + accel_f + ang_speed_f + ang_accel_f) / 4.0
+        interactive_score = float(interactive)
+        map_score = float(map_free)
 
-        # ---- Interactive bucket: per-rollout collision rate ----
-        def rollout_collision_rate(rollout_xy: jax.Array) -> jax.Array:
-            """Fraction of agent-steps closer than the collision threshold."""
-            pos_i = rollout_xy[:, jnp.newaxis, :, :]  # (N, 1, T, 2)
-            pos_j = rollout_xy[jnp.newaxis, :, :, :]  # (1, N, T, 2)
-            pairwise = safe_norm(pos_i - pos_j, axis=-1)  # (N, N, T)
-            eye = jnp.eye(num_agents, dtype=bool)[:, :, jnp.newaxis]
-            inf_fill = jnp.full_like(pairwise, jnp.inf)
-            pairwise_masked = jnp.where(eye, inf_fill, pairwise)
-            nearest = jnp.min(pairwise_masked, axis=1)  # (N, T)
-            collision = nearest < self._config.collision_threshold
-            return jnp.mean(collision.astype(jnp.float32))
-
-        collision_rate = jnp.mean(jax.vmap(rollout_collision_rate)(trajectories[..., :2]))
-        interactive_score = float(1.0 - collision_rate)
-
-        # ---- Map-based bucket ----
-        offroad = road_edge_distances > 0.0
-        map_score = float(1.0 - jnp.mean(offroad.astype(jnp.float32)))
-
-        # ---- Combined score ----
         cfg = self._config
         metametric = (
             cfg.kinematic_weight * kinematic_score
@@ -527,12 +596,12 @@ class SimAgentMetrics:
         )
 
         per_feature = {
-            "linear_speed_ok": float(speed_ok),
-            "linear_acceleration_ok": float(accel_ok),
-            "angular_speed_ok": float(angular_speed_ok),
-            "angular_acceleration_ok": float(angular_accel_ok),
+            "linear_speed_ok": speed_f,
+            "linear_acceleration_ok": accel_f,
+            "angular_speed_ok": ang_speed_f,
+            "angular_acceleration_ok": ang_accel_f,
             "collision_free": interactive_score,
-            "distance_to_road_edge_mean": float(jnp.mean(road_edge_distances)),
+            "distance_to_road_edge_mean": float(road_edge_mean),
             "offroad_free": map_score,
         }
 

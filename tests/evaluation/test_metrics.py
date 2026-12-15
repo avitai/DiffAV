@@ -422,3 +422,25 @@ class TestBenchmarkMinAde:
             jnp.zeros((3, 80, 2)), jnp.zeros((80, 2)), jnp.ones((80,), bool)
         )
         assert float(out) == pytest.approx(0.0, abs=1e-6)
+
+    def test_empty_horizons_excluded_and_invalid_nan_gt_safe(self) -> None:
+        """Empty horizons are excluded (not averaged as 0.0) and masked NaN gt stays finite."""
+        # Valid only at steps >= 55 -> 3s and 5s horizons are empty, 8s has exact error sqrt(200).
+        pred = jnp.full((1, 80, 2), 10.0, dtype=jnp.float32)
+        gt = jnp.zeros((80, 2), dtype=jnp.float32).at[:55].set(jnp.nan)
+        valid = jnp.arange(80) >= 55
+        out = benchmark_min_ade(pred, gt, valid)
+        assert float(out) == pytest.approx(float(jnp.sqrt(200.0)), rel=1e-5)
+
+        # All-invalid trajectory returns NaN rather than fabricating 0.0.
+        all_invalid = benchmark_min_ade(pred, gt, jnp.zeros((80,), dtype=bool))
+        assert bool(jnp.isnan(all_invalid))
+
+        # ade and fde double-where mask NaN ground truth in both forward and reverse-mode AD.
+        p4 = jnp.zeros((4, 2), dtype=jnp.float32)
+        g4 = jnp.ones((4, 2), dtype=jnp.float32).at[3].set(jnp.nan)
+        v4_float = jnp.array([1.0, 1.0, 1.0, 0.0], dtype=jnp.float32)
+        assert float(ade(p4, g4, v4_float)) == pytest.approx(float(jnp.sqrt(2.0)), rel=1e-5)
+        grad_ade = jax.grad(lambda p: ade(p, g4, v4_float))(p4)
+        assert bool(jnp.all(jnp.isfinite(grad_ade)))
+        assert float(fde(p4, jnp.full((4, 2), jnp.nan), jnp.zeros((4,), dtype=bool))) == 0.0

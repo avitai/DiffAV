@@ -147,8 +147,9 @@ def _scene_metrics(
     # minADE is a marginal motion-prediction metric scored over the benchmark's
     # tracks_to_predict agents (all valid at the current step); the off-road and
     # kinematic residuals stay realism proxies over every valid agent.
-    score_mask = jnp.any(valid, axis=-1) & tracks_to_predict
-    scene_min_ade = jnp.sum(per_agent_min_ade * score_mask) / jnp.maximum(jnp.sum(score_mask), 1.0)
+    score_mask = jnp.any(valid, axis=-1) & tracks_to_predict & jnp.isfinite(per_agent_min_ade)
+    safe_agent_min_ade = jnp.where(score_mask, per_agent_min_ade, 0.0)
+    scene_min_ade = jnp.sum(safe_agent_min_ade) / jnp.maximum(jnp.sum(score_mask), 1.0)
     scene_offroad = offroad_rate(rollouts, road_edges, valid, chunk_size=chunk_size)
     scene_kinematic = jnp.mean(
         jax.vmap(lambda rollout: bicycle.compute_residuals(rollout, valid))(rollouts)

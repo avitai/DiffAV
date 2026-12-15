@@ -199,11 +199,12 @@ class PreferencePairBuilder:
             List of preference pairs after margin filtering.
         """
         num = candidates.shape[0]
+        host_rewards = jax.device_get(rewards)
         pairs: list[PreferencePair] = []
 
         def _maybe_add_pair(chosen_idx: int, rejected_idx: int) -> None:
-            chosen_r = float(rewards[chosen_idx])
-            rejected_r = float(rewards[rejected_idx])
+            chosen_r = float(host_rewards[chosen_idx])
+            rejected_r = float(host_rewards[rejected_idx])
             margin = chosen_r - rejected_r
             if margin >= self.config.min_reward_margin:
                 pairs.append(

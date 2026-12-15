@@ -376,11 +376,20 @@ class FlowGRPOSteeringTrainer:
             road_edges=road_edges,
             box_dimensions=box_dimensions,
         )
+        host_loss, host_policy, host_kl, host_reward, host_active = jax.device_get(
+            (
+                loss,
+                raw_metrics["policy_loss"],
+                raw_metrics["kl_penalty"],
+                raw_metrics["mean_reward"],
+                raw_metrics["active_groups_fraction"],
+            )
+        )
         return FlowGRPOSteeringMetrics(
-            total_loss=float(loss),
-            policy_loss=float(raw_metrics["policy_loss"]),
-            kl_penalty=float(raw_metrics["kl_penalty"]),
-            mean_reward=float(raw_metrics["mean_reward"]),
-            active_groups_fraction=float(raw_metrics["active_groups_fraction"]),
+            total_loss=float(host_loss),
+            policy_loss=float(host_policy),
+            kl_penalty=float(host_kl),
+            mean_reward=float(host_reward),
+            active_groups_fraction=float(host_active),
             step=self._step,
         )

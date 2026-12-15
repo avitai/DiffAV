@@ -126,12 +126,21 @@ def build_alignment_metrics(
     Returns:
         Immutable ``DPOAlignmentMetrics`` snapshot.
     """
+    host_loss, host_chosen, host_rejected, host_acc, host_margin = jax.device_get(
+        (
+            loss,
+            aux["chosen_log_ratios"],
+            aux["rejected_log_ratios"],
+            aux["reward_accuracy"],
+            aux["reward_margin"],
+        )
+    )
     return DPOAlignmentMetrics(
-        dpo_loss=float(loss),
-        chosen_log_ratio=float(aux["chosen_log_ratios"]),
-        rejected_log_ratio=float(aux["rejected_log_ratios"]),
-        reward_accuracy=float(aux["reward_accuracy"]),
-        reward_margin=float(aux["reward_margin"]),
+        dpo_loss=float(host_loss),
+        chosen_log_ratio=float(host_chosen),
+        rejected_log_ratio=float(host_rejected),
+        reward_accuracy=float(host_acc),
+        reward_margin=float(host_margin),
         grad_norm=grad_norm,
     )
 
