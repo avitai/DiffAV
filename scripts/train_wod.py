@@ -29,6 +29,7 @@ import logging
 import sys
 from collections.abc import Iterator
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -36,10 +37,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from datarax.core.block_order import BlockOrder
+from datarax.core.config import OperatorConfig
 from datarax.core.data_source import RecordIdentity
 from datarax.core.element_batch import Element
 from datarax.core.host_resources import available_cpus, HostResources
 from datarax.core.index_words import to_words
+from datarax.core.operator import OperatorModule
 from datarax.pipeline import materialize, Pipeline
 from dotenv import load_dotenv
 from flax import nnx
@@ -66,6 +69,7 @@ from diffav.core.constants import (
 )
 from diffav.core.types import DatasetMode
 from diffav.data import (
+    prepare_padded_scene_jax,
     resolve_wod_tfrecord_path,
 )
 from diffav.data.operators import AgentNormalizationConfig, AgentNormalizationOperator
@@ -183,54 +187,74 @@ def _load_scenarios(
     )
 
 
-def _stack_prepared_train_batch(
-    prepared_items: list[tuple[dict[str, np.ndarray], Any, Any, Any, Any]],
-) -> TrainBatch:
-    """Stack a list of prepared single-scene tuples into one device ``TrainBatch``."""
-    scenes, trajs, valids, poses, rows = zip(*prepared_items, strict=True)
-    batched_scene: dict[str, jax.Array] = {
-        key: jnp.asarray(np.stack([scene[key] for scene in scenes])) for key in TOKENIZER_KEYS
-    }
-    return TrainBatch(
-        scene=batched_scene,
-        trajectories=jnp.asarray(np.stack([np.asarray(t) for t in trajs])),
-        agent_rows=jnp.asarray(np.stack([np.asarray(r) for r in rows])),
-        valid=jnp.asarray(np.stack([np.asarray(v) for v in valids])),
-        reference_pose=jnp.asarray(np.stack([np.asarray(p) for p in poses])),
-    )
+_TRAIN_TRAJECTORIES_KEY = "_train/trajectories"
+_TRAIN_VALID_KEY = "_train/valid"
+_TRAIN_REFERENCE_POSE_KEY = "_train/reference_pose"
+_TRAIN_AGENT_ROWS_KEY = "_train/agent_rows"
 
 
-def _iter_pipeline_prepared_scenes(
-    pipeline: Pipeline,
-    norm: AgentNormalizationOperator,
-    *,
-    max_agents: int,
-    future_steps: int,
-    num_records: int,
-) -> Iterator[tuple[dict[str, np.ndarray], Any, Any, Any, Any]]:
-    """Yield ego-normalized prepared scenes from an infinite ``datarax.Pipeline``."""
-    found_any = False
-    seen_since_usable = 0
-    with closing(pipeline):
-        for raw_batch in pipeline:
-            flat_batch = _flatten_nested_dict(dict(raw_batch.data))
-            first_leaf = next(iter(flat_batch.values()))
-            for row_idx in range(int(first_leaf.shape[0])):
-                elem = Element(
-                    data={k: v[row_idx] for k, v in flat_batch.items()},
-                    state={},
-                )
-                normalized = dict(norm.apply(elem).data)
-                prepared = prepare_scene(normalized, max_agents, future_steps)
-                if prepared is None:
-                    seen_since_usable += 1
-                    if not found_any and seen_since_usable >= num_records:
-                        msg = "No usable scenarios found."
-                        raise RuntimeError(msg)
-                    continue
-                found_any = True
-                seen_since_usable = 0
-                yield prepared
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _FlattenNestedKeysConfig(OperatorConfig):
+    """Configuration for flattening nested materialized WOD dict trees."""
+
+
+class _FlattenNestedKeysOperator(OperatorModule):
+    """Flatten nested ``StreamingDiskSource`` dict trees to ``'/'``-delimited keys."""
+
+    def apply(
+        self,
+        element: Element,
+        key: jax.Array | None = None,
+        stats: dict[str, Any] | None = None,
+    ) -> Element:
+        """Rekey nested dicts into flat ``'/'``-delimited WOD keys without array copies."""
+        del key, stats
+        return element.replace(data=_flatten_nested_dict(dict(element.data)))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _PrepareTrainBatchConfig(OperatorConfig):
+    """Static shapes for compiled in-pipeline WOD training batch preparation."""
+
+    max_agents: int
+    future_steps: int
+
+
+class _PrepareTrainBatchOperator(OperatorModule):
+    """Compiled pure-JAX scene preparation stage inside ``datarax.Pipeline``."""
+
+    def __init__(
+        self,
+        config: _PrepareTrainBatchConfig,
+        *,
+        rngs: nnx.Rngs | None = None,
+        name: str | None = None,
+    ) -> None:
+        """Initialize the training batch preparation stage."""
+        super().__init__(config, rngs=rngs, name=name)
+        self._cfg = config
+
+    def apply(
+        self,
+        element: Element,
+        key: jax.Array | None = None,
+        stats: dict[str, Any] | None = None,
+    ) -> Element:
+        """Extract fixed-shape padded trajectories and retain only tokenizer + target keys."""
+        del key, stats
+        data = element.data
+        trajectories, validity, reference_pose, agent_rows, _ = prepare_padded_scene_jax(
+            data,
+            num_agents=self._cfg.max_agents,
+            history_steps=WOD_HISTORY_STEPS,
+            future_steps=self._cfg.future_steps,
+        )
+        out: dict[str, Any] = {k: data[k] for k in TOKENIZER_KEYS}
+        out[_TRAIN_TRAJECTORIES_KEY] = trajectories
+        out[_TRAIN_VALID_KEY] = validity
+        out[_TRAIN_REFERENCE_POSE_KEY] = reference_pose
+        out[_TRAIN_AGENT_ROWS_KEY] = agent_rows
+        return element.replace(data=out)
 
 
 def _stream_pipeline_batches(
@@ -245,29 +269,34 @@ def _stream_pipeline_batches(
     seed: int = 0,
     host_resources: HostResources | None = None,
 ) -> Iterator[TrainBatch]:
-    """Stream shuffled ``TrainBatch``es out-of-core via ``datarax.Pipeline``.
+    """Stream shuffled ``TrainBatch``es out-of-core via compiled ``datarax.Pipeline``.
 
     Materializes ``source`` once to a memory-mapped ``StreamingDiskSource`` under
-    ``cache_dir`` and reads bounded shuffled blocks through ``datarax.Pipeline``
-    (``BlockOrder`` + optional ``HostResources``), avoiding full-dataset
-    pre-stacking into host RAM or GPU VRAM.
+    ``cache_dir`` and chains flattening, ego-normalization, and pure-JAX
+    :func:`~diffav.data.prepare_padded_scene_jax` inside ``datarax.Pipeline``'s
+    compiled ``compile_dag`` step on device — avoiding full-dataset pre-stacking
+    and eliminating per-row Device-to-Host-to-Device round-trips.
     """
     disk_source = materialize(source, directory=cache_dir, host_resources=host_resources)
     num_records = len(disk_source)
     if num_records == 0:
         msg = "No usable scenarios found."
         raise RuntimeError(msg)
-    pipe_batch = min(batch_size, num_records)
-    block_size = min(max(pipe_batch, 1), num_records)
+    block_size = min(max(batch_size, 1), num_records)
     block_order = (
         BlockOrder(block_size=block_size, blocks_per_buffer=2)
         if num_records >= 2 * block_size
         else None
     )
+    flatten_op = _FlattenNestedKeysOperator(_FlattenNestedKeysConfig(), rngs=nnx.Rngs(0))
+    prep_op = _PrepareTrainBatchOperator(
+        _PrepareTrainBatchConfig(max_agents=max_agents, future_steps=future_steps),
+        rngs=nnx.Rngs(0),
+    )
     pipeline = Pipeline(
         source=disk_source,
-        stages=[],
-        batch_size=pipe_batch,
+        stages=[flatten_op, norm, prep_op],
+        batch_size=batch_size,
         rngs=nnx.Rngs(seed),
         shuffle=True,
         block_order=block_order,
@@ -275,22 +304,18 @@ def _stream_pipeline_batches(
         num_epochs=None,
         host_resources=host_resources,
     )
-    prepared_buffer: list[tuple[dict[str, np.ndarray], Any, Any, Any, Any]] = []
-    yielded = 0
-    for prepared in _iter_pipeline_prepared_scenes(
-        pipeline,
-        norm,
-        max_agents=max_agents,
-        future_steps=future_steps,
-        num_records=num_records,
-    ):
-        prepared_buffer.append(prepared)
-        if len(prepared_buffer) == batch_size:
-            yield _stack_prepared_train_batch(prepared_buffer)
-            prepared_buffer.clear()
-            yielded += 1
-            if yielded >= total_steps:
+    with closing(pipeline):
+        for step_idx, batch in enumerate(pipeline):
+            if step_idx >= total_steps:
                 return
+            data = batch.data
+            yield TrainBatch(
+                scene={k: data[k] for k in TOKENIZER_KEYS},
+                trajectories=data[_TRAIN_TRAJECTORIES_KEY],
+                agent_rows=data[_TRAIN_AGENT_ROWS_KEY],
+                valid=data[_TRAIN_VALID_KEY],
+                reference_pose=data[_TRAIN_REFERENCE_POSE_KEY],
+            )
 
 
 def _train_batch_stream(
@@ -460,6 +485,14 @@ def main(argv: list[str] | None = None) -> int:
     cache_dir = args.cache_dir
     batch_stream: Iterator[TrainBatch]
     if cache_dir is not None and source.record_identity is RecordIdentity.INDEXED:
+        if args.max_scenarios > 0:
+            logger.warning(
+                "--max-scenarios %d applies only to in-memory staging; out-of-core "
+                "datarax.Pipeline streams all %d materialized scenarios from %s.",
+                args.max_scenarios,
+                len(source),
+                cache_dir,
+            )
         host_resources = (
             HostResources(
                 ram_budget_bytes=int(args.host_ram_budget_gb * 1024**3),

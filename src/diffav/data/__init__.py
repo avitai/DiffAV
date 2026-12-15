@@ -22,6 +22,7 @@ from diffav.data.scenario_prep import (
     PAD_SENTINEL,
     prepare_full_horizon_scene,
     prepare_padded_scene,
+    prepare_padded_scene_jax,
 )
 from diffav.data.tokenizer import (
     ModalityBudgetConfig,
@@ -53,6 +54,7 @@ __all__ = [
     "parse_scenario",
     "prepare_full_horizon_scene",
     "prepare_padded_scene",
+    "prepare_padded_scene_jax",
     "fixed_shape_road_edges_from_wod_dict",
     "road_edges_from_wod_dict",
     "to_wod_submission",
