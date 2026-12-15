@@ -79,6 +79,7 @@ class BakeoffConfig:
         SteeringStrategy.RANKED_DPO,
         SteeringStrategy.WEIGHT_SOUP,
         SteeringStrategy.GUIDANCE,
+        SteeringStrategy.FLOW_GRPO,
     )
     strengths: tuple[float, ...] = (0.1, 0.3, 0.5, 0.8)
     target_scenario: str = "forward"

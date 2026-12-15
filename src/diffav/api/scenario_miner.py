@@ -16,6 +16,7 @@ from substrax.math import safe_atan2, safe_hypot
 from substrax.optim import OptimizerConfig
 
 from diffav.alignment.dpo_trainer import DPOAlignmentConfig, DPOAlignmentTrainer
+from diffav.alignment.flow_grpo_steering import FlowGRPOSteeringConfig, FlowGRPOSteeringTrainer
 from diffav.alignment.rewards import compute_scenario_reward
 from diffav.alignment.scenario_steering import (
     ScenarioSteeringConfig,
@@ -51,6 +52,12 @@ from diffav.models.trajectory_diffusion import (
     StateNormalizationConfig,
     TrajectoryDiffusionConfig,
     TrajectoryDiffusionModel,
+)
+from diffav.models.trajectory_flow import (
+    create_trajectory_flow_model,
+    FlowScheduleConfig,
+    TrajectoryFlowConfig,
+    TrajectoryFlowModel,
 )
 from diffav.physics.losses import DiffAVPhysicsLoss
 
@@ -234,7 +241,7 @@ class ScenarioMiner:
 
     def _generate_with_model(
         self,
-        model: TrajectoryDiffusionModel,
+        model: TrajectoryDiffusionModel | TrajectoryFlowModel,
         scenario_type: str,
         density: str,
         count: int,
@@ -277,7 +284,10 @@ class ScenarioMiner:
 
         def _sample_trajectories(context_arr: jax.Array, sample_key: jax.Array) -> jax.Array:
             merged = nnx.merge(graphdef, state)
-            prediction = merged.sample(context_arr, key=sample_key, guidance=guidance)
+            if isinstance(merged, TrajectoryFlowModel):
+                prediction = merged.sample(context_arr, key=sample_key)
+            else:
+                prediction = merged.sample(context_arr, key=sample_key, guidance=guidance)
             return prediction.trajectories
 
         batched_sample = jax.vmap(_sample_trajectories)
@@ -420,6 +430,9 @@ class ScenarioMiner:
                 guidance_fn=guidance_fn,
                 guidance_scale=steering_config.steering_strength,
             )
+        elif steering_config.strategy is SteeringStrategy.FLOW_GRPO:
+            flow_model = self._train_flow_grpo_expert(steering_config, probe_contexts, steer_key)
+            raw = self._generate_with_model(flow_model, scenario_type, density, count, gen_key)
         else:
             if steering_config.strategy is SteeringStrategy.WEIGHT_SOUP:
                 # Train a full-pressure expert once; steering_strength becomes
@@ -487,6 +500,43 @@ class ScenarioMiner:
             step_key = jax.random.fold_in(key, step)
             steer_trainer.steer_step(probe_contexts, step_key, num_agents=num_agents)
         return expert
+
+    def _train_flow_grpo_expert(
+        self,
+        steering_config: ScenarioSteeringConfig,
+        probe_contexts: jax.Array,
+        key: jax.Array,
+    ) -> TrajectoryFlowModel:
+        """Train a compact continuous-time flow policy via Flow-GRPO SDE rollouts."""
+        init_key, train_key = jax.random.split(key)
+        num_flow_steps = max(4, min(8, self.config.num_diffusion_steps))
+        flow_cfg = TrajectoryFlowConfig(
+            hidden_dim=self.config.hidden_dim,
+            num_heads=self.config.num_heads,
+            num_blocks=self.config.num_blocks,
+            num_agents_max=self.config.max_agents,
+            future_steps=self.config.prediction_horizon,
+            context_dim=self.config.context_dim,
+            schedule=FlowScheduleConfig(num_steps=num_flow_steps),
+            state_normalizer=StateNormalizationConfig(
+                scales=MINER_STATE_SCALES,
+                offsets=MINER_STATE_OFFSETS,
+            ),
+        )
+        flow_model = create_trajectory_flow_model(flow_cfg, rngs=nnx.Rngs(params=init_key))
+        noise_level = float(max(0.05, steering_config.steering_strength))
+        win_len = max(1, min(2, num_flow_steps - 1))
+        grpo_cfg = FlowGRPOSteeringConfig(
+            target_scenario=steering_config.target_scenario,
+            group_size=max(2, steering_config.num_candidates),
+            num_flow_steps=num_flow_steps,
+            window_bounds=(1, win_len),
+            noise_level=noise_level,
+        )
+        trainer = FlowGRPOSteeringTrainer(model=flow_model, config=grpo_cfg)
+        for step in range(steering_config.num_steering_steps):
+            trainer.steer_step(probe_contexts, jax.random.fold_in(train_key, step))
+        return flow_model
 
     def adversarial_search(
         self,

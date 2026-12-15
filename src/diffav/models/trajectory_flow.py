@@ -301,7 +301,7 @@ class TrajectoryFlowModel(nnx.Module):
         scales = jnp.asarray(self.config.state_normalizer.scales, dtype=states.dtype)
         return (states + offsets) / scales
 
-    def _denormalize_states(self, states: jax.Array) -> jax.Array:
+    def denormalize_states(self, states: jax.Array) -> jax.Array:
         """Map normalized flow coordinates back to raw physical units."""
         if self.config.state_normalizer is None:
             return states
@@ -374,7 +374,7 @@ class TrajectoryFlowModel(nnx.Module):
             solver=solver,
             conditioning=cond,
         )[0]
-        x_final = self._denormalize_states(x_final)
+        x_final = self.denormalize_states(x_final)
         agent_ids = tuple(f"agent_{i}" for i in range(num_agents))
         return TrajectoryPrediction(trajectories=x_final, agent_ids=agent_ids)
 
