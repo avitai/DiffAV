@@ -381,3 +381,22 @@ class TestMakeAdversarialGuidance:
         reward = guidance(_adv_x0([(1.0, 0.0), (0.0, 0.0), (3.0, 0.0), (2.0, 2.0)]))
         assert reward.shape == ()
         assert bool(jnp.isfinite(reward))
+
+    def test_rank01_uses_tie_invariant_average_ranks(self) -> None:
+        """Tied candidates must receive equal mid-ranks with zero index bias."""
+        from diffav.alignment.steering_spine import _rank01  # pyright: ignore[reportPrivateUsage]
+
+        tied = _rank01(jnp.zeros((8,), dtype=jnp.float32))
+        np.testing.assert_allclose(
+            np.asarray(tied), np.full((8,), 0.5, dtype=np.float32), atol=1e-6
+        )
+
+        partial_ties = jax.jit(_rank01)(jnp.array([3.0, 1.0, 1.0, 2.0], dtype=jnp.float32))
+        np.testing.assert_allclose(
+            np.asarray(partial_ties),
+            np.array([1.0, 1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0], dtype=np.float32),
+            atol=1e-6,
+        )
+
+        singleton = _rank01(jnp.array([7.0], dtype=jnp.float32))
+        np.testing.assert_allclose(np.asarray(singleton), np.array([0.5], dtype=np.float32))

@@ -619,10 +619,49 @@ def compute_metametric_features(
 
 
 def _masked_mean(values: jax.Array, validity: jax.Array) -> jax.Array:
-    """Mean of ``values`` over the True entries of ``validity``."""
+    """Mean of ``values`` over the True entries of ``validity`` (``NaN`` if none)."""
     valid_bool = jnp.asarray(validity).astype(bool)
+    count = jnp.sum(valid_bool.astype(jnp.float32))
     total = jnp.sum(jnp.where(valid_bool, values, 0.0))
-    return total / jnp.maximum(jnp.sum(valid_bool.astype(jnp.float32)), 1.0)
+    return jnp.where(count > 0.0, total / jnp.maximum(count, 1.0), jnp.asarray(jnp.nan))
+
+
+def _aggregate_metametric_scores(
+    config: WosacMetametricConfig,
+    per_feature: dict[str, float],
+    *,
+    kinematic: tuple[str, ...],
+    interactive: tuple[str, ...],
+    map_features: tuple[str, ...],
+) -> WosacMetametricResult:
+    """Aggregate finite per-feature likelihoods into bucket and combined scores."""
+    active_features = {name: score for name, score in per_feature.items() if math.isfinite(score)}
+
+    def weight_of(feature_name: str) -> float:
+        return getattr(config, feature_name).metametric_weight
+
+    def bucket_score(feature_names: tuple[str, ...]) -> float:
+        active = [name for name in feature_names if name in active_features]
+        if not active:
+            return float("nan")
+        weighted = sum(weight_of(name) * active_features[name] for name in active)
+        weight_sum = sum(weight_of(name) for name in active)
+        return weighted / weight_sum
+
+    active_weight_sum = sum(weight_of(name) for name in active_features)
+    metametric = sum(weight_of(name) * score for name, score in active_features.items())
+    normalized_metametric = (
+        metametric / active_weight_sum if active_weight_sum > 0.0 else float("nan")
+    )
+    return WosacMetametricResult(
+        per_feature=per_feature,
+        kinematic_score=bucket_score(kinematic),
+        interactive_score=bucket_score(interactive),
+        map_score=bucket_score(map_features),
+        metametric=metametric,
+        normalized_metametric=normalized_metametric,
+        active_weight_sum=active_weight_sum,
+    )
 
 
 class WosacMetametric:
@@ -681,26 +720,26 @@ class WosacMetametric:
 
         def timeseries_likelihood(
             feature_name: str, log_array: jax.Array, sim_array: jax.Array, validity: jax.Array
-        ) -> float:
+        ) -> jax.Array:
             log_likelihood = log_likelihood_estimate_timeseries(
                 getattr(config, feature_name), log_array[0], sim_array
             )
-            return float(jnp.exp(_masked_mean(log_likelihood, validity)))
+            return jnp.exp(_masked_mean(log_likelihood, validity))
 
         def indication_likelihood(
             feature_name: str,
             log_per_step: jax.Array,
             sim_per_step: jax.Array,
             eval_agents: jax.Array = agent_valid,
-        ) -> float:
+        ) -> jax.Array:
             log_indication = jnp.any(log_per_step & log_valid[jnp.newaxis], axis=-1)
             sim_indication = jnp.any(sim_per_step & sim_valid[jnp.newaxis], axis=-1)
             score = log_likelihood_estimate_scenario_level(
                 getattr(config, feature_name), log_indication[0], sim_indication
             )
-            return float(jnp.exp(_masked_mean(score, eval_agents)))
+            return jnp.exp(_masked_mean(score, eval_agents))
 
-        per_feature: dict[str, float] = {
+        per_feature_arrays: dict[str, jax.Array] = {
             "linear_speed": timeseries_likelihood(
                 "linear_speed",
                 log_features.linear_speed,
@@ -758,7 +797,7 @@ class WosacMetametric:
                 if vehicle_mask is not None
                 else speed_validity
             )
-            per_feature["time_to_collision"] = timeseries_likelihood(
+            per_feature_arrays["time_to_collision"] = timeseries_likelihood(
                 "time_to_collision",
                 log_features.time_to_collision,
                 sim_features.time_to_collision,
@@ -774,31 +813,20 @@ class WosacMetametric:
                 if vehicle_mask is not None
                 else agent_valid
             )
-            per_feature["traffic_light_violation"] = indication_likelihood(
+            per_feature_arrays["traffic_light_violation"] = indication_likelihood(
                 "traffic_light_violation",
                 log_features.traffic_light_violation_per_step,
                 sim_features.traffic_light_violation_per_step,
                 eval_agents=tl_agents,
             )
 
-        def weight_of(feature_name: str) -> float:
-            return getattr(config, feature_name).metametric_weight
-
-        def bucket_score(feature_names: tuple[str, ...]) -> float:
-            active = [name for name in feature_names if name in per_feature]
-            weighted = sum(weight_of(name) * per_feature[name] for name in active)
-            weight_sum = sum(weight_of(name) for name in active)
-            return weighted / weight_sum
-
-        active_weight_sum = sum(weight_of(name) for name in per_feature)
-        metametric = sum(weight_of(name) * score for name, score in per_feature.items())
-
-        return WosacMetametricResult(
-            per_feature=per_feature,
-            kinematic_score=bucket_score(self._KINEMATIC),
-            interactive_score=bucket_score(self._INTERACTIVE),
-            map_score=bucket_score(self._MAP),
-            metametric=metametric,
-            normalized_metametric=metametric / active_weight_sum,
-            active_weight_sum=active_weight_sum,
+        # Transfer all scalar feature likelihoods in a single host sync.
+        host_scores = jax.device_get(per_feature_arrays)
+        per_feature: dict[str, float] = {name: float(val) for name, val in host_scores.items()}
+        return _aggregate_metametric_scores(
+            config,
+            per_feature,
+            kinematic=self._KINEMATIC,
+            interactive=self._INTERACTIVE,
+            map_features=self._MAP,
         )
