@@ -17,6 +17,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
+from flax import nnx
 
 from diffav.core.geometry import RoadEdges
 from diffav.core.types import TrajectoryPrediction
@@ -155,6 +156,102 @@ def _scene_metrics(
     return scene_min_ade, scene_offroad, scene_kinematic
 
 
+@nnx.jit
+def _jit_sample_scene_rollouts(
+    model: Any,
+    one_scene: Mapping[str, Any],
+    rows: jax.Array,
+    pose: jax.Array,
+    rollout_keys: jax.Array,
+) -> jax.Array:
+    """Encode one scene once and vmap K rollouts under a single compiled XLA graph."""
+    anchor, scene_tokens, scene_token_valid = model.encode_conditioning(
+        one_scene, rows, freeze_tokenizer=True
+    )
+    return jax.vmap(
+        lambda rollout_key: (
+            model.sample_given_conditioning(
+                anchor,
+                scene_tokens,
+                scene_token_valid,
+                reference_pose=pose,
+                key=rollout_key,
+            ).trajectories
+        )
+    )(rollout_keys)
+
+
+@nnx.jit
+def _jit_sample_batched_rollouts(
+    model: Any,
+    scene_batch: Mapping[str, Any],
+    agent_rows: jax.Array,
+    reference_pose: jax.Array,
+    keys: jax.Array,
+) -> jax.Array:
+    """Encode each scene in a batch once and sample K rollouts per scene under JIT."""
+
+    def sample_one(
+        one_scene: Mapping[str, Any],
+        rows: jax.Array,
+        pose: jax.Array,
+        rollout_keys: jax.Array,
+    ) -> jax.Array:
+        """Encode one scene once and sample K rollouts from shared conditioning."""
+        anchor, scene_tokens, scene_token_valid = model.encode_conditioning(
+            one_scene, rows, freeze_tokenizer=True
+        )
+        return jax.vmap(
+            lambda rollout_key: (
+                model.sample_given_conditioning(
+                    anchor,
+                    scene_tokens,
+                    scene_token_valid,
+                    reference_pose=pose,
+                    key=rollout_key,
+                ).trajectories
+            )
+        )(rollout_keys)
+
+    return jax.vmap(sample_one)(scene_batch, agent_rows, reference_pose, keys)
+
+
+def _supports_shared_conditioning(model: object) -> bool:
+    """Return True when ``model`` is an NNX module supporting single-encode sampling."""
+    return (
+        isinstance(model, nnx.Module)
+        and hasattr(model, "encode_conditioning")
+        and hasattr(model, "sample_given_conditioning")
+    )
+
+
+def _sample_batched_rollouts(
+    model: MapConditionedSampler,
+    scene_batch: Mapping[str, Any],
+    agent_rows: jax.Array,
+    reference_pose: jax.Array,
+    keys: jax.Array,
+) -> jax.Array:
+    """Sample K rollouts per scene via compiled single-encode path or fallback sampler."""
+    if _supports_shared_conditioning(model):
+        return _jit_sample_batched_rollouts(model, scene_batch, agent_rows, reference_pose, keys)
+
+    def sample_scene(
+        one_scene: Mapping[str, Any],
+        rows: jax.Array,
+        pose: jax.Array,
+        rollout_keys: jax.Array,
+    ) -> jax.Array:
+        """Fallback per-scene sampler for custom MapConditionedSampler mocks."""
+        return jax.vmap(
+            lambda rollout_key: (
+                model.sample(one_scene, rows, reference_pose=pose, key=rollout_key).trajectories
+            )
+        )(rollout_keys)
+
+    return jax.vmap(sample_scene)(scene_batch, agent_rows, reference_pose, keys)
+
+
 class MapConditionedEvaluator:
     """Scores a map-conditioned model's rollouts against logged validation scenes."""
 
@@ -185,16 +282,21 @@ class MapConditionedEvaluator:
             ``(min_ade, offroad_rate, kinematic_residual)`` for the scene.
         """
         keys = jax.random.split(key, self._config.num_rollouts)
-        rollouts = jax.vmap(
-            lambda rollout_key: (
-                model.sample(
-                    scene.scene,
-                    scene.agent_rows,
-                    reference_pose=scene.reference_pose,
-                    key=rollout_key,
-                ).trajectories
+        if _supports_shared_conditioning(model):
+            rollouts = _jit_sample_scene_rollouts(
+                model, scene.scene, scene.agent_rows, scene.reference_pose, keys
             )
-        )(keys)  # (num_rollouts, num_agents, future_steps, 4)
+        else:
+            rollouts = jax.vmap(
+                lambda rollout_key: (
+                    model.sample(
+                        scene.scene,
+                        scene.agent_rows,
+                        reference_pose=scene.reference_pose,
+                        key=rollout_key,
+                    ).trajectories
+                )
+            )(keys)  # (num_rollouts, num_agents, future_steps, 4)
         if self._config.num_modes is not None:
             rollouts = select_representative_modes(rollouts, self._config.num_modes)
         scene_min_ade, scene_offroad, scene_kinematic = _scene_metrics(
@@ -251,19 +353,7 @@ class MapConditionedEvaluator:
         num_rollouts = self._config.num_rollouts
         keys = jax.random.split(key, num_scenes * num_rollouts).reshape(num_scenes, num_rollouts)
 
-        def sample_scene(
-            one_scene: Mapping[str, Any],
-            rows: jax.Array,
-            pose: jax.Array,
-            rollout_keys: jax.Array,
-        ) -> jax.Array:
-            return jax.vmap(
-                lambda rollout_key: (
-                    model.sample(one_scene, rows, reference_pose=pose, key=rollout_key).trajectories
-                )
-            )(rollout_keys)
-
-        rollouts = jax.vmap(sample_scene)(scene_batch, agent_rows, reference_pose, keys)
+        rollouts = _sample_batched_rollouts(model, scene_batch, agent_rows, reference_pose, keys)
         if self._config.num_modes is not None:
             num_modes = self._config.num_modes
             rollouts = jax.vmap(

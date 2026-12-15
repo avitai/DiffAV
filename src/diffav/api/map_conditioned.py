@@ -275,8 +275,49 @@ class MapConditionedTrajectoryModel(nnx.Module):
             A :class:`TrajectoryPrediction` with one trajectory per selected
             agent row, in the shared frame.
         """
-        scene_tokens, agent_emb, scene_token_valid = self._encode_scene_eval(scene)
-        anchor = agent_emb[agent_rows]
+        anchor, scene_tokens, scene_token_valid = self.encode_conditioning(scene, agent_rows)
+        return self.sample_given_conditioning(
+            anchor,
+            scene_tokens,
+            scene_token_valid,
+            reference_pose=reference_pose,
+            key=key,
+            guidance=guidance,
+            agent_valid_mask=agent_valid_mask,
+            time_valid_mask=time_valid_mask,
+        )
+
+    def sample_given_conditioning(
+        self,
+        anchor: jax.Array,
+        scene_tokens: jax.Array,
+        scene_token_valid: jax.Array,
+        *,
+        reference_pose: jax.Array,
+        key: jax.Array,
+        guidance: GuidanceSpec | None = None,
+        agent_valid_mask: jax.Array | None = None,
+        time_valid_mask: jax.Array | None = None,
+    ) -> TrajectoryPrediction:
+        """Generate trajectories given pre-encoded scene conditioning.
+
+        Enables multi-rollout evaluation and candidate generation to run
+        :meth:`encode_conditioning` once per scene and share the tokens across
+        all ``K`` rollouts instead of re-encoding the map ``K`` times.
+
+        Args:
+            anchor: Per-agent anchor embeddings ``(num_agents, embed_dim)``.
+            scene_tokens: Fused scene tokens from :meth:`encode_conditioning`.
+            scene_token_valid: Scene-token validity mask.
+            reference_pose: Per-agent current pose ``(num_agents, 3)``.
+            key: JAX random key.
+            guidance: Optional test-time x̂₀ guidance.
+            agent_valid_mask: Optional ``(num_agents,)`` boolean mask for padded agents.
+            time_valid_mask: Optional ``(num_agents, future_steps)`` boolean mask.
+
+        Returns:
+            A :class:`TrajectoryPrediction` in the shared world frame.
+        """
         eval_diffusion = nnx.view(
             self.diffusion,
             deterministic=True,
