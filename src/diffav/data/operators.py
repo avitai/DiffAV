@@ -29,6 +29,7 @@ from diffav.core.constants import (
     STACKED_HISTORY,
     STATE_BBOX_YAW,
     STATE_IS_SDC,
+    STATE_VALID,
     STATE_VELOCITY_X,
     STATE_VELOCITY_Y,
     STATE_X,
@@ -229,10 +230,16 @@ class TemporalStackingOperator(OperatorModule):
         updates: dict[str, Any] = {}
         h = self._cfg.history_steps
 
+        history_step_valid = (
+            jnp.asarray(data[STATE_VALID])[:, :h] > 0 if STATE_VALID in data else None
+        )
         history_parts: list[jnp.ndarray] = []
         for field_name in self._cfg.feature_fields:
             arr = jnp.asarray(data[field_name])
-            history_parts.append(arr[:, :h])
+            hist_slice = arr[:, :h]
+            if history_step_valid is not None:
+                hist_slice = jnp.where(history_step_valid, hist_slice, 0.0)
+            history_parts.append(hist_slice)
             future_key = f"future_{field_name.split('/')[-1]}"
             updates[future_key] = arr[:, h:]
 

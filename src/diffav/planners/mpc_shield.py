@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -27,6 +27,7 @@ from opifex.uncertainty.conformal import (
     select_threshold_rcps,
 )
 from opifex.uncertainty.selective import abstention_decision
+from substrax.control_flow.ad import filter_custom_jvp
 from substrax.math import safe_divide, safe_hypot
 from substrax.solver.status import is_successful
 
@@ -479,7 +480,7 @@ class SelectiveMRMGuard:
     """
 
     confidence_threshold: jax.Array
-    mrm_deceleration: float = 4.0
+    mrm_deceleration: float = field(default=4.0, metadata={"static": True})
 
     def should_abstain(self, ego_uncertainty: jax.Array) -> jax.Array:
         """Return scalar boolean ``True`` when uncertainty triggers an MRM fallback.
@@ -644,6 +645,122 @@ class MPCShieldPlannerConfig:
             raise ValueError(msg)
 
 
+def _zero_if_none(tangent: jax.Array | None, primal: jax.Array) -> jax.Array:
+    """Materialize a zero tangent when ``filter_custom_jvp`` passes ``None``."""
+    return jnp.zeros_like(primal) if tangent is None else tangent
+
+
+@filter_custom_jvp
+def _speed_qp_or_fallback(
+    initial_speed: jax.Array,
+    target_speed: jax.Array,
+    lead_s: jax.Array,
+    fallback_accels: jax.Array,
+    qp_config: PiecewiseJerkSpeedConfig,
+) -> jax.Array:
+    """Solve speed QP or fall back to ``fallback_accels`` with exact fallback-branch AD."""
+    sol = solve_piecewise_jerk_speed_qp(
+        initial_speed=initial_speed,
+        target_speed=target_speed,
+        lead_positions=lead_s,
+        config=qp_config,
+    )
+    return jnp.where(sol.converged, sol.accelerations, fallback_accels)
+
+
+def _speed_qp_or_fallback_jvp(
+    primals: tuple[Any, ...],
+    tangents: tuple[Any, ...],
+) -> tuple[jax.Array, jax.Array]:
+    """Propagate implicit QP tangents when converged, or fallback tangents without 0*NaN."""
+    v0, vt, lead_s, fallback_accels, qp_config = primals
+    t_v0 = _zero_if_none(tangents[0], v0)
+    t_vt = _zero_if_none(tangents[1], vt)
+    t_lead = _zero_if_none(tangents[2], lead_s)
+    t_fb = _zero_if_none(tangents[3], fallback_accels)
+
+    def _solve(s: jax.Array, ts: jax.Array, ls: jax.Array) -> PiecewiseJerkSpeedSolution:
+        return solve_piecewise_jerk_speed_qp(
+            initial_speed=s, target_speed=ts, lead_positions=ls, config=qp_config
+        )
+
+    sol, lin_fn = jax.linearize(_solve, v0, vt, lead_s)
+    ok = sol.converged
+    # Gate input tangents by `ok` so reverse-mode transpose computes where(ok, NaN, 0) = 0.
+    sol_t = lin_fn(
+        jnp.where(ok, t_v0, jnp.zeros_like(t_v0)),
+        jnp.where(ok, t_vt, jnp.zeros_like(t_vt)),
+        jnp.where(ok, t_lead, jnp.zeros_like(t_lead)),
+    )
+    return (
+        jnp.where(ok, sol.accelerations, fallback_accels),
+        jnp.where(ok, sol_t.accelerations, t_fb),
+    )
+
+
+_speed_qp_or_fallback.def_jvp(_speed_qp_or_fallback_jvp)
+
+
+@filter_custom_jvp
+def _cbf_qp_or_mrm(
+    nominal_accel: jax.Array,
+    nominal_steer: jax.Array,
+    ego_state: jax.Array,
+    agent_states: jax.Array,
+    agent_valid: jax.Array,
+    mrm_a: jax.Array,
+    mrm_steer: jax.Array,
+    cbf_config: CBFShieldConfig,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Filter control through CBF-QP or fail closed to MRM with exact fallback-branch AD."""
+    safe_a, safe_steer, cbf_ok = cbf_qp_safety_filter(
+        nominal_accel,
+        nominal_steer,
+        ego_state,
+        agent_states,
+        agent_valid,
+        config=cbf_config,
+    )
+    return (
+        jnp.where(cbf_ok, safe_a, mrm_a),
+        jnp.where(cbf_ok, safe_steer, mrm_steer),
+        cbf_ok,
+    )
+
+
+def _cbf_qp_or_mrm_jvp(
+    primals: tuple[Any, ...],
+    tangents: tuple[Any, ...],
+) -> tuple[tuple[jax.Array, jax.Array, jax.Array], tuple[jax.Array, jax.Array, None]]:
+    """Propagate CBF-QP tangents when converged, or MRM tangents without 0*NaN."""
+    nom_a, nom_s, ego, agents, valid, mrm_a, mrm_s, cbf_cfg = primals
+    t_nom_a = _zero_if_none(tangents[0], nom_a)
+    t_nom_s = _zero_if_none(tangents[1], nom_s)
+    t_ego = _zero_if_none(tangents[2], ego)
+    t_agents = _zero_if_none(tangents[3], agents)
+    t_mrm_a = _zero_if_none(tangents[5], mrm_a)
+    t_mrm_s = _zero_if_none(tangents[6], mrm_s)
+
+    def _solve(
+        a: jax.Array, s: jax.Array, e: jax.Array, ag: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return cbf_qp_safety_filter(a, s, e, ag, valid, config=cbf_cfg)
+
+    (safe_a, safe_s, ok), lin_fn = jax.linearize(_solve, nom_a, nom_s, ego, agents)
+    t_safe_a, t_safe_s, _ = lin_fn(
+        jnp.where(ok, t_nom_a, jnp.zeros_like(t_nom_a)),
+        jnp.where(ok, t_nom_s, jnp.zeros_like(t_nom_s)),
+        jnp.where(ok, t_ego, jnp.zeros_like(t_ego)),
+        jnp.where(ok, t_agents, jnp.zeros_like(t_agents)),
+    )
+    primals_out = (jnp.where(ok, safe_a, mrm_a), jnp.where(ok, safe_s, mrm_s), ok)
+    tangents_out = (jnp.where(ok, t_safe_a, t_mrm_a), jnp.where(ok, t_safe_s, t_mrm_s), None)
+    return primals_out, tangents_out
+
+
+_cbf_qp_or_mrm.def_jvp(_cbf_qp_or_mrm_jvp)
+
+
 class DifferentiableMPCShieldPlanner:
     """Receding-horizon planner composing piecewise-jerk QP, CBF-QP shield, and RCPS MRM."""
 
@@ -691,14 +808,14 @@ class DifferentiableMPCShieldPlanner:
             gap + jnp.maximum(lead_speed, jnp.asarray(0.0, dtype=dtype)) * steps,
             jnp.full((cfg.horizon_steps,), _FREE_LEAD_HORIZON_M, dtype=dtype),
         )
-        sol = solve_piecewise_jerk_speed_qp(
-            initial_speed=obs.ego_state[3],
-            target_speed=jnp.asarray(cfg.idm.target_speed, dtype=dtype),
-            lead_positions=lead_s,
-            config=self._speed_qp_config,
-        )
         fallback_accels = jnp.full((cfg.horizon_steps,), nominal_accel, dtype=dtype)
-        return jnp.where(sol.converged, sol.accelerations, fallback_accels)
+        return _speed_qp_or_fallback(
+            obs.ego_state[3],
+            jnp.asarray(cfg.idm.target_speed, dtype=dtype),
+            lead_s,
+            fallback_accels,
+            self._speed_qp_config,
+        )
 
     def plan(self, obs: PlannerObservation) -> PlannerAction:
         """Plan via piecewise-jerk speed QP, filter through CBF-QP, and apply RCPS MRM.
@@ -726,14 +843,6 @@ class DifferentiableMPCShieldPlanner:
             max_steering_angle=cfg.bicycle.max_steering_angle,
         )
         planned_accels = self._plan_longitudinal_profile(obs, nominal_accel)
-        safe_a, safe_steer, cbf_ok = cbf_qp_safety_filter(
-            planned_accels[0],
-            nominal_steer,
-            obs.ego_state,
-            obs.agent_states,
-            obs.agent_valid,
-            config=cfg.cbf,
-        )
 
         mrm_decel = (
             cfg.mrm_guard.mrm_deceleration
@@ -744,8 +853,16 @@ class DifferentiableMPCShieldPlanner:
         mrm_steer = nominal_steer
 
         # Fail closed on an unconverged CBF-QP by entering controlled MRM braking.
-        guarded_a = jnp.where(cbf_ok, safe_a, mrm_a)
-        guarded_steer = jnp.where(cbf_ok, safe_steer, mrm_steer)
+        guarded_a, guarded_steer, cbf_ok = _cbf_qp_or_mrm(
+            planned_accels[0],
+            nominal_steer,
+            obs.ego_state,
+            obs.agent_states,
+            obs.agent_valid,
+            mrm_a,
+            mrm_steer,
+            cfg.cbf,
+        )
         if cfg.mrm_guard is not None and obs.ego_uncertainty is not None:
             abstain_mrm = cfg.mrm_guard.should_abstain(obs.ego_uncertainty)
         else:

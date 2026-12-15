@@ -83,19 +83,19 @@ class CameraEncoder(OperatorModule):
         )
         self.pool_proj = nnx.Linear(config.embed_dim, config.embed_dim, rngs=rngs)
 
-    def _encode_single(self, img: jnp.ndarray) -> jnp.ndarray:
-        """Encode a single camera image.
+    def _encode_batch(self, images: jnp.ndarray) -> jnp.ndarray:
+        """Encode a batch of camera images natively through ``nnx.Conv``.
 
         Args:
-            img: Image tensor ``[H, W, C]``.
+            images: Image tensor ``[num_cams, H, W, C]``.
 
         Returns:
-            Embedding vector ``[embed_dim]``.
+            Embedding tensor ``[num_cams, embed_dim]``.
         """
-        x = nnx.relu(self.conv1(img))
+        x = nnx.relu(self.conv1(images))
         x = nnx.relu(self.conv2(x))
         x = nnx.relu(self.conv3(x))
-        x = jnp.mean(x, axis=(0, 1))
+        x = jnp.mean(x, axis=(1, 2))
         return self.pool_proj(x)
 
     def apply(
@@ -119,5 +119,5 @@ class CameraEncoder(OperatorModule):
         """
         del key, stats
         images = jnp.asarray(element.data[CAMERA_IMAGES])
-        cam_embs = jax.vmap(self._encode_single)(images)
+        cam_embs = self._encode_batch(images)
         return element.update_data({CAMERA_EMBEDDING: cam_embs})

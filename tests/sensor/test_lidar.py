@@ -210,3 +210,12 @@ class TestTransformCompatibility:
         second = caster.cast_rays(_VOXEL, _ORIGIN, _ROTATION, key=jax.random.key(5))
         assert jnp.array_equal(first.points, second.points)
         assert jnp.array_equal(first.intensities, second.intensities)
+
+    def test_non_hit_beams_report_zero_intensity_and_non_cubic_voxel_raises(self) -> None:
+        """Beams below density_threshold report zero intensity; non-cubic grids raise."""
+        caster = LiDARRayCaster(LiDARConfig(num_beams=8, density_threshold=0.5, noise_std=0.0))
+        sub_threshold = jnp.full((8, 8, 8), 1e-4, dtype=jnp.float32)
+        cloud = caster.cast_rays(sub_threshold, _ORIGIN, _ROTATION, key=jax.random.key(0))
+        assert float(jnp.max(cloud.intensities)) == 0.0
+        with pytest.raises(ValueError, match="cubic 3D array"):
+            caster.cast_rays(jnp.zeros((4, 8, 8)), _ORIGIN, _ROTATION, key=jax.random.key(0))

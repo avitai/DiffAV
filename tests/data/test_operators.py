@@ -446,3 +446,16 @@ class TestTemporalStackingOperator:
         assert result.data["stacked_history"].shape == (2, num_agents, 5 * 2)
         assert result.data["future_x"].shape == (2, num_agents, 15)
         assert result.data["future_y"].shape == (2, num_agents, 15)
+
+    def test_masks_invalid_history_steps_before_stacking(self) -> None:
+        """Invalid history timesteps (including NaNs) are zeroed before concatenation."""
+        x_data = jnp.ones((2, 8), dtype=jnp.float32).at[0, 0].set(jnp.nan)
+        valid = jnp.ones((2, 8), dtype=jnp.int32).at[0, 0].set(0)
+        op = TemporalStackingOperator(
+            TemporalStackingConfig(history_steps=4, feature_fields=["state/all/x"]),
+            rngs=nnx.Rngs(0),
+        )
+        out = op.apply(Element(data={"state/all/x": x_data, "state/all/valid": valid})).data
+        assert bool(jnp.all(jnp.isfinite(out["stacked_history"])))
+        assert float(out["stacked_history"][0, 0]) == 0.0
+        assert float(out["stacked_history"][0, 1]) == 1.0

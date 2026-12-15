@@ -173,6 +173,9 @@ class LiDARRayCaster:
         Returns:
             Density values, shape ``(N,)``.
         """
+        if voxel.ndim != 3 or not (voxel.shape[0] == voxel.shape[1] == voxel.shape[2]):
+            msg = f"voxel_density must be a cubic 3D array (R, R, R), got shape {voxel.shape}"
+            raise ValueError(msg)
         r = voxel.shape[0]
         center = jnp.array(self.config.grid_center)
         max_range = self.config.max_range
@@ -284,8 +287,8 @@ class LiDARRayCaster:
         noise = jax.random.normal(key, (n_beams,)) * cfg.noise_std
         hit_t = jnp.clip(hit_t + noise, 0.0, cfg.max_range)
 
-        # Convert distances to world-space positions.
+        # Convert distances to world-space positions; zero intensity on non-hit beams.
         hit_points = sensor_position[None, :] + dirs_world * hit_t[:, None]  # (B, 3)
-        intensities = jnp.clip(hit_density, 0.0, 1.0)
+        intensities = jnp.where(hit_mask, jnp.clip(hit_density, 0.0, 1.0), 0.0)
 
         return PointCloud(points=hit_points, intensities=intensities)
