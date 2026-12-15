@@ -172,10 +172,16 @@ def _proposal_collision_penalty(
 ) -> jax.Array:
     """Compute squared collision clearance violation against forecasted neighbours."""
     dtype = traj.dtype
-    valid = obs.agent_valid.astype(bool)[None, :]
+    agent_valid = obs.agent_valid.astype(bool)
+    valid = agent_valid[None, :]
+    safe_forecast = jnp.where(valid[..., None], agent_forecast, 0.0)
     if obs.ego_box_dimensions is not None and obs.agent_box_dimensions is not None:
         ego_dims = obs.ego_box_dimensions
-        agent_dims = obs.agent_box_dimensions
+        safe_agent_dims = jnp.where(
+            agent_valid[:, None],
+            obs.agent_box_dimensions,
+            jnp.ones_like(obs.agent_box_dimensions),
+        )
 
         def _frame_clearances(ego_t: jax.Array, agents_t: jax.Array) -> jax.Array:
             """Compute ego-to-neighbour rounded-OBB signed clearances in O(N)."""
@@ -185,13 +191,13 @@ def _proposal_collision_penalty(
                 ego_dims,
                 agents_t[:, :2],
                 agents_t[:, 2],
-                agent_dims,
+                safe_agent_dims,
             )
 
-        dists = jax.vmap(_frame_clearances)(traj, agent_forecast)
+        dists = jax.vmap(_frame_clearances)(traj, safe_forecast)
         lower_bound = 0.0
     else:
-        rel_xy = traj[:, None, :2] - agent_forecast[:, :, :2]  # (H, N, 2)
+        rel_xy = traj[:, None, :2] - safe_forecast[:, :, :2]  # (H, N, 2)
         dists = safe_norm(rel_xy, axis=-1)  # (H, N)
         lower_bound = config.collision_radius_m
 

@@ -400,3 +400,32 @@ class TestMakeAdversarialGuidance:
 
         singleton = _rank01(jnp.array([7.0], dtype=jnp.float32))
         np.testing.assert_allclose(np.asarray(singleton), np.array([0.5], dtype=np.float32))
+
+    def test_adversarial_victim_reward_double_where_blocks_invalid_nan_agents(self) -> None:
+        """NaN positions in invalid padded agents never poison reward or adversary gradients."""
+        from diffav.alignment.steering_spine import (
+            adversarial_victim_reward,
+            AdversarialRewardConfig,
+        )
+
+        pos = jnp.array(
+            [
+                [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]],
+                [[5.0, 0.0], [5.0, 0.0], [5.0, 0.0], [5.0, 0.0]],
+                [[jnp.nan, jnp.nan]] * 4,
+            ],
+            dtype=jnp.float32,
+        )
+        valid_agents = jnp.array([True, True, False])
+        cfg = AdversarialRewardConfig()
+        reward = adversarial_victim_reward(
+            pos, adversary_index=0, victim_index=1, valid_agents=valid_agents, config=cfg
+        )
+        grad = jax.grad(
+            lambda p: adversarial_victim_reward(
+                p, adversary_index=0, victim_index=1, valid_agents=valid_agents, config=cfg
+            )
+        )(pos)
+        assert bool(jnp.isfinite(reward))
+        assert bool(jnp.all(jnp.isfinite(grad[:2])))
+        assert bool(jnp.all(grad[2] == 0.0))

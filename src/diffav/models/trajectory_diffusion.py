@@ -253,6 +253,23 @@ class TrajectoryDiffusionConfig(FactorizedBackboneHyperparams):
             raise ValueError(msg)
 
 
+def _masked_elementwise_loss(
+    elementwise: jax.Array,
+    valid_mask: jax.Array | None,
+    *,
+    state_dim: int,
+) -> jax.Array:
+    """Compute double-where masked mean of ``elementwise`` diffusion errors."""
+    if valid_mask is None:
+        return jnp.mean(elementwise)
+    valid_bool = valid_mask > 0
+    weights = jnp.where(valid_bool, valid_mask, 0.0)
+    masked_elementwise = jnp.where(valid_bool[..., None], elementwise, 0.0)
+    numerator = jnp.sum(weights[..., None] * masked_elementwise)
+    denominator = jnp.maximum(jnp.sum(weights) * state_dim, 1.0)
+    return numerator / denominator
+
+
 class TrajectoryDiffusionModel(nnx.Module):
     """Diffusion model for multi-agent trajectory generation."""
 
@@ -628,6 +645,18 @@ class TrajectoryDiffusionModel(nnx.Module):
         key_t, key_noise, key_dropout = jax.random.split(key, 3)
         schedule = self.config.schedule
 
+        resolved_time_valid = (
+            (valid_mask > 0)
+            if (time_valid_mask is None and valid_mask is not None)
+            else time_valid_mask
+        )
+        resolved_agent_valid = (
+            jnp.any(resolved_time_valid, axis=-1)
+            if (agent_valid_mask is None and resolved_time_valid is not None)
+            else agent_valid_mask
+        )
+        if resolved_time_valid is not None:
+            trajectories = jnp.where(resolved_time_valid[..., None], trajectories, 0.0)
         trajectories = self._normalize_states(trajectories)
 
         if timestep_stratum is None:
@@ -639,16 +668,6 @@ class TrajectoryDiffusionModel(nnx.Module):
         noise = jax.random.normal(key_noise, trajectories.shape)
         noisy = self.q_sample(trajectories, t, noise)
 
-        resolved_time_valid = (
-            (valid_mask > 0)
-            if (time_valid_mask is None and valid_mask is not None)
-            else time_valid_mask
-        )
-        resolved_agent_valid = (
-            jnp.any(resolved_time_valid, axis=-1)
-            if (agent_valid_mask is None and resolved_time_valid is not None)
-            else agent_valid_mask
-        )
         if resolved_time_valid is not None:
             noisy = jnp.where(resolved_time_valid[..., None], noisy, 0.0)
 
@@ -675,13 +694,7 @@ class TrajectoryDiffusionModel(nnx.Module):
             if schedule.loss_type == LossType.MSE
             else jnp.abs(model_output - target)
         )
-        if valid_mask is None:
-            loss = jnp.mean(elementwise)
-        else:
-            weights = valid_mask[..., None]
-            numerator = jnp.sum(weights * elementwise)
-            denominator = jnp.maximum(jnp.sum(valid_mask) * self.config.state_dim, 1.0)
-            loss = numerator / denominator
+        loss = _masked_elementwise_loss(elementwise, valid_mask, state_dim=self.config.state_dim)
 
         alpha_bar_t = self.noise_schedule.alphas_cumprod[t]
         loss = self._apply_snr_weighting(loss, t)

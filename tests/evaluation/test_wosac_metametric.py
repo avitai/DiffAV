@@ -258,3 +258,25 @@ class TestWosacMetametric:
         assert ped_res.normalized_metametric == pytest.approx(
             base_res.normalized_metametric, rel=1e-6
         )
+
+        # Invalid NaN lane points in _nearest_lane_for_points never leak NaNs or NaN gradients.
+        from diffav.evaluation.wosac_metametric import (
+            _nearest_lane_for_points,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        lanes = jnp.array(
+            [
+                [[0.0, 0.0], [10.0, 0.0], [jnp.nan, jnp.nan]],
+                [[0.0, 5.0], [10.0, 5.0], [20.0, 5.0]],
+            ],
+            dtype=jnp.float32,
+        )
+        lane_valid = jnp.array([[True, True, False], [True, True, True]])
+        pts = jnp.array([[5.0, 1.0], [5.0, 4.0]], dtype=jnp.float32)
+        idx, dist = _nearest_lane_for_points(pts, lanes, lane_valid=lane_valid)
+        assert idx.tolist() == [0, 1]
+        assert bool(jnp.all(jnp.isfinite(dist)))
+        g_pts = jax.grad(
+            lambda p: jnp.sum(_nearest_lane_for_points(p, lanes, lane_valid=lane_valid)[1])
+        )(pts)
+        assert bool(jnp.all(jnp.isfinite(g_pts)))
