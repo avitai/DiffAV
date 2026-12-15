@@ -470,15 +470,19 @@ def build_steering_pairs(
         margins ``(num_pairs,)``), or ``None`` when no valid pairing exists
         (no feasible candidate, or a single candidate total).
     """
-    pools = _select_candidate_pools(pool, selection_pressure, key)
-    if pools is None:
-        return None
-    chosen_pool, rejected_pool = pools
-
     if selection_pressure == 0.0:
+        pools = _select_candidate_pools(pool, selection_pressure, key)
+        if pools is None:
+            return None
+        chosen_pool, rejected_pool = pools
         indices = _cycle_pair_indices(chosen_pool, rejected_pool, num_pairs)
     else:
-        indices = _cycle_strict_ranked_pairs(pool, chosen_pool, rejected_pool, num_pairs)
+        host_scores = _host_pool_scores(pool)
+        pools = _select_candidate_pools(pool, selection_pressure, key, host_scores=host_scores)
+        if pools is None:
+            return None
+        chosen_pool, rejected_pool = pools
+        indices = _cycle_strict_ranked_pairs(host_scores, chosen_pool, rejected_pool, num_pairs)
     if indices is None:
         return None
     chosen_idx, rejected_idx = indices
@@ -493,12 +497,15 @@ def _select_candidate_pools(
     pool: CandidatePool,
     selection_pressure: float,
     key: jax.Array,
+    *,
+    host_scores: tuple[list[bool], list[float]] | None = None,
 ) -> tuple[list[int], list[int]] | None:
     """Select chosen/rejected index pools per the selection-pressure rules."""
     if selection_pressure == 0.0:
         pools = _random_pools(pool, key)
     else:
-        pools = _ranked_pools(pool, selection_pressure)
+        resolved_scores = host_scores if host_scores is not None else _host_pool_scores(pool)
+        pools = _ranked_pools(pool, selection_pressure, resolved_scores)
     if pools is None:
         return None
     chosen_pool, rejected_pool = pools
@@ -526,10 +533,11 @@ def _random_pools(pool: CandidatePool, key: jax.Array) -> tuple[list[int], list[
 def _ranked_pools(
     pool: CandidatePool,
     selection_pressure: float,
+    host_scores: tuple[list[bool], list[float]],
 ) -> tuple[list[int], list[int]] | None:
     """Top/bottom reward-ranked pools with the feasibility gate applied."""
     num_candidates = int(pool.trajectories.shape[0])
-    feasible_mask, rewards = _host_pool_scores(pool)
+    feasible_mask, rewards = host_scores
     feasible_ranked = sorted(
         (i for i in range(num_candidates) if feasible_mask[i]),
         key=lambda i: -rewards[i],
@@ -606,13 +614,13 @@ def _first_dominated_rejected(
 
 
 def _cycle_strict_ranked_pairs(
-    pool: CandidatePool,
+    host_scores: tuple[list[bool], list[float]],
     chosen_pool: list[int],
     rejected_pool: list[int],
     num_pairs: int,
 ) -> tuple[list[int], list[int]] | None:
     """Emit pairs where ``chosen`` strictly dominates ``rejected`` (ties dropped)."""
-    feasible_mask, rewards = _host_pool_scores(pool)
+    feasible_mask, rewards = host_scores
     max_len = max(len(chosen_pool), len(rejected_pool))
     valid_pairs: list[tuple[int, int]] = []
     for step in range(max_len):

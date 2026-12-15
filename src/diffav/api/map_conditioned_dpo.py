@@ -310,6 +310,20 @@ def _slice_scene_batch(batch: Mapping[str, Any], start: int, stop: int) -> dict[
     }
 
 
+@nnx.jit
+def _apply_accumulated_dpo_update(
+    policy_model: MapConditionedTrajectoryModel,
+    optimizer: nnx.Optimizer[Any],
+    total_loss: jax.Array,
+    accumulated_grads: Any,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute global gradient norm, guard NaNs, and apply one compiled optimizer update."""
+    grad_norm = jnp.asarray(optax.tree.norm(accumulated_grads))
+    safe_grads, has_nan = nan_safe_gradients(total_loss, accumulated_grads)
+    optimizer.update(policy_model, safe_grads)
+    return grad_norm, has_nan
+
+
 def map_conditioned_dpo_step(
     policy_model: MapConditionedTrajectoryModel,
     reference_model: MapConditionedTrajectoryModel | None,
@@ -394,12 +408,13 @@ def map_conditioned_dpo_step(
         for name, value in aux.items():
             aggregated[name] = aggregated.get(name, jnp.array(0.0)) + weight * value
 
-    grad_norm = (
-        jnp.asarray(optax.tree.norm(accumulated)) if accumulated is not None else jnp.array(0.0)
-    )
-
-    safe_grads, has_nan = nan_safe_gradients(total_loss, accumulated)
-    optimizer.update(policy_model, safe_grads)
+    if accumulated is not None:
+        grad_norm, has_nan = _apply_accumulated_dpo_update(
+            policy_model, optimizer, total_loss, accumulated
+        )
+    else:
+        grad_norm = jnp.array(0.0)
+        has_nan = jnp.asarray(False)
 
     aggregated["grad_norm"] = grad_norm
     aggregated["has_nan"] = has_nan

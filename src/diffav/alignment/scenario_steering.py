@@ -19,7 +19,6 @@ import jax
 import jax.numpy as jnp
 
 from diffav.alignment.dpo_trainer import (
-    build_alignment_metrics,
     DPOAlignmentMetrics,
     DPOAlignmentTrainer,
 )
@@ -226,12 +225,7 @@ class ScenarioSteeringTrainer:
             reference_speed=reference_speed,
             road_edges=road_edges,
         )
-        loss, aux = self.dpo_trainer.compute_dpo_step(
-            self.dpo_trainer.model, self.dpo_trainer.optimizer, batch, loss_key
-        )
-
-        if bool(aux["has_nan"]):
-            logger.warning("NaN detected in steer_step, gradients zeroed")
-        logger.info("steer_step mean reward margin: %.4f", float(jnp.mean(margins)))
-
-        return build_alignment_metrics(loss, aux, float(aux["grad_norm"]))
+        metrics = self.dpo_trainer.train_step(batch, loss_key)
+        if logger.isEnabledFor(logging.INFO):
+            logger.info("steer_step mean reward margin: %.4f", float(jnp.mean(margins)))
+        return metrics

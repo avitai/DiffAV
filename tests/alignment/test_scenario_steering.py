@@ -158,6 +158,35 @@ class TestComputeScenarioReward:
         assert reward.shape == ()
         assert jnp.isfinite(reward)
 
+    def test_reward_rounded_obb_clearance_for_adversarial_scenario(self) -> None:
+        """Passing box_dimensions evaluates rounded-OBB clearance instead of center distance."""
+        t = jnp.arange(FUTURE_STEPS, dtype=jnp.float32) * 0.1
+        # Two collinear vehicles 4.5 m apart center-to-center (length 5.0 m -> near-touching OBBs).
+        ego = jnp.stack([t * 5.0, jnp.zeros_like(t), jnp.zeros_like(t), jnp.full_like(t, 5.0)], -1)
+        lead = jnp.stack(
+            [t * 5.0 + 4.5, jnp.zeros_like(t), jnp.zeros_like(t), jnp.full_like(t, 5.0)], -1
+        )
+        trajs = jnp.stack([ego, lead], axis=0)
+        box_dims = jnp.array([[5.0, 2.0], [5.0, 2.0]], dtype=jnp.float32)
+
+        r_center = compute_scenario_reward(trajs, "adversarial", reference_speed=10.0)
+        r_obb = compute_scenario_reward(
+            trajs, "adversarial", reference_speed=10.0, box_dimensions=box_dims
+        )
+        # Center distance 4.5 m > 4.0 m -> negative robustness; OBB clearance ~0 m -> positive.
+        assert float(r_center) < 0.0
+        assert float(r_obb) > 0.0
+        grad_obb = jax.grad(
+            lambda tr: compute_scenario_reward(
+                tr,
+                "adversarial",
+                reference_speed=10.0,
+                approx_method="softmax",
+                box_dimensions=box_dims,
+            )
+        )(trajs)
+        assert bool(jnp.all(jnp.isfinite(grad_obb)))
+
 
 # ---------------------------------------------------------------------------
 # TestScenarioSteeringTrainer

@@ -974,3 +974,38 @@ class TestPhysicsAlphaBarAnnealing:
         m_a = t_a.train_step(traj, ctx, key=jax.random.key(55), valid_mask=valid_mask)
         m_b = t_b.train_step(traj_perturbed, ctx, key=jax.random.key(55), valid_mask=valid_mask)
         assert m_a.diffusion_loss == pytest.approx(m_b.diffusion_loss, rel=1e-5, abs=1e-6)
+
+    def test_train_epoch_scanned_matches_sequential_epoch(self) -> None:
+        """Compiled lax.scan epoch matches sequential train_epoch losses and parameter updates."""
+        traj, ctx = _sample_data()
+        traj_batches = jnp.stack([traj, traj + 0.1, traj - 0.1], axis=0)
+        ctx_batches = jnp.stack([ctx, ctx, ctx], axis=0)
+
+        t_seq = TrajectoryTrainer(_make_model(), TrainerConfig())
+        t_scan = TrajectoryTrainer(_make_model(), TrainerConfig())
+
+        key = jax.random.key(99)
+        seq_metrics = t_seq.train_epoch(
+            iter([(traj_batches[i], ctx_batches[i]) for i in range(3)]),
+            key=key,
+        )
+        scan_summary = t_scan.train_epoch_scanned(traj_batches, ctx_batches, key=key)
+
+        expected_mean = float(np.mean([m.total_loss for m in seq_metrics]))
+        assert float(scan_summary["total_loss"]) == pytest.approx(expected_mean, rel=1e-4, abs=1e-5)
+        assert not bool(scan_summary["any_nan"])
+        for p_scan, p_seq in zip(
+            jax.tree.leaves(nnx.state(t_scan.model, nnx.Param)),
+            jax.tree.leaves(nnx.state(t_seq.model, nnx.Param)),
+            strict=True,
+        ):
+            np.testing.assert_allclose(np.asarray(p_scan), np.asarray(p_seq), rtol=1e-4, atol=1e-5)
+        next_scan = t_scan.train_step(traj, ctx, key=jax.random.key(100))
+        next_seq = t_seq.train_step(traj, ctx, key=jax.random.key(100))
+        assert next_scan.step == next_seq.step == 3
+        assert next_scan.epoch == next_seq.epoch == 1
+
+        # Empty batch axis returns finite zero summary without error.
+        empty = t_scan.train_epoch_scanned(traj_batches[:0], ctx_batches[:0], key=key)
+        assert float(empty["total_loss"]) == 0.0
+        assert not bool(empty["any_nan"])

@@ -158,7 +158,7 @@ class TestMapConditionedDpoLoss:
     def test_returns_finite_loss_and_reward_metrics(self) -> None:
         """The loss is a finite scalar with in-range reward metrics."""
         policy = _model(0)
-        reference = nnx.clone(policy)
+        reference = nnx.clone(policy, arrays=True)
         loss, aux = map_conditioned_dpo_loss(
             policy,
             reference,
@@ -176,7 +176,7 @@ class TestMapConditionedDpoLoss:
     def test_identical_policy_and_reference_give_zero_margin(self) -> None:
         """A fresh reference clone yields ~zero implicit-reward margin."""
         policy = _model(0)
-        reference = nnx.clone(policy)
+        reference = nnx.clone(policy, arrays=True)
         _, aux = map_conditioned_dpo_loss(
             policy,
             reference,
@@ -415,7 +415,7 @@ class TestMapConditionedDpoStep:
 
         def run(scene_microbatch: int) -> tuple[float, float, bool]:
             policy, _, optimizer = build_dpo_arm(base, learning_rate=1e-2)
-            reference = nnx.clone(reference_source)
+            reference = nnx.clone(reference_source, arrays=True)
             before = _backbone_leaves(policy)
             loss, aux = map_conditioned_dpo_step(
                 policy,
