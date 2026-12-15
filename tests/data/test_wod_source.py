@@ -8,6 +8,7 @@ TFRecords required.
 from __future__ import annotations
 
 import gzip
+import pickle
 import struct
 from pathlib import Path
 from typing import Any, cast
@@ -27,7 +28,7 @@ from datarax.core.data_source import (
     StreamHostRead,
 )
 from datarax.core.element_batch import Batch, Element
-from datarax.core.host_resources import HostResources
+from datarax.core.host_resources import available_cpus, HostResources
 from datarax.core.index_words import low_words, to_words
 from datarax.pipeline import materialize, Pipeline
 from datarax.sources import StreamingDiskSource
@@ -793,11 +794,14 @@ class TestWODSourceDataraxMaterialization:
         jitted_window = jax.jit(lambda start: source.get_batch_at(start, 2))(jnp.int32(1))
         assert jitted_window["state/all/x"].shape[0] == 2
 
-        # Multi-process materialize(..., host_resources=...) exercises source pickling.
+        # Verify pickling directly (for worker processes) and end-to-end
+        # materialize(..., host_resources=...) using datarax's virtual budget idiom.
+        unpickled = pickle.loads(pickle.dumps(source))  # noqa: S301  # nosec B301
+        assert len(unpickled) == len(source)
         copy_dir = tmp_path / "worker_copy"
         resources = HostResources(
-            ram_budget_bytes=4 * 1024**3,
-            max_workers=2,
+            ram_budget_bytes=1 << 40,
+            max_workers=min(2, available_cpus()),
             worker_bytes=256 * 1024**2,
         )
         disk_source = materialize(
