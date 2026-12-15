@@ -117,14 +117,11 @@ with `.tfrecord` files. See the [Quick Start](quickstart.md) for download instru
 
 ### Sister Repo Installation
 
-DiffAV depends on four sister repositories, pinned to their latest
-release tags via `[tool.uv.sources]` in `pyproject.toml` (the artifex
-distribution is published as `avitai-artifex`; imports stay `artifex`):
+DiffAV depends on five companion libraries published on PyPI (`substrax`,
+`calibrax`, `datarax`, `avitai-artifex`, and `opifex`; the `avitai-artifex`
+distribution imports as `artifex`):
 
 ```bash
-# These are installed automatically by uv sync. Manual install if needed:
-uv pip install "datarax @ git+https://github.com/avitai/datarax@v0.1.4"
-uv pip install "avitai-artifex @ git+https://github.com/avitai/artifex@v0.1.2"
-uv pip install "opifex @ git+https://github.com/avitai/opifex@v0.2.0"
-uv pip install "calibrax @ git+https://github.com/avitai/calibrax@v0.1.1"
+# Installed automatically by `uv sync` from pyproject.toml.
+uv sync --extra dev --extra test
 ```

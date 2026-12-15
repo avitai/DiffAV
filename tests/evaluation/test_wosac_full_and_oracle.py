@@ -13,11 +13,10 @@ import numpy as np
 import pytest
 from substrax.testing.accuracy import assert_forward_error
 
-from diffav.core.geometry import RoadEdges
+from diffav.core.geometry import compute_rounded_box_distances, RoadEdges
 from diffav.evaluation.wosac_metametric import (
     compute_metametric_features,
     compute_red_light_violation,
-    compute_rounded_box_distances,
     compute_time_to_collision,
     MetametricFeatures,
     OBJECT_TYPE_VEHICLE,

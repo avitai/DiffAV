@@ -28,7 +28,7 @@ PreferencePairBuilder.build_batch()
 PreferenceBatch.to_dpo_batch()
     |  (format for DPO)
     v
-DPOTrainer.train_step()
+DPOAlignmentTrainer.train_step()
 ```
 
 ## Safety Reward Composition

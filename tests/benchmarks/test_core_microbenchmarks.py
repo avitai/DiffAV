@@ -13,12 +13,12 @@ from flax import nnx
 from diffav.alignment.dpo_trainer import DPOAlignmentConfig, DPOAlignmentTrainer
 from diffav.core.geometry import (
     cartesian_to_frenet,
+    compute_rounded_box_distances,
     FrenetReferencePoint,
     RoadEdges,
     signed_distance_to_polylines,
 )
 from diffav.core.stl import Always, And, Eventually, Predicate
-from diffav.evaluation.wosac_metametric import compute_rounded_box_distances
 from diffav.models.trainer import TrainerConfig, TrajectoryTrainer
 from diffav.models.trajectory_diffusion import (
     DiffusionScheduleConfig,

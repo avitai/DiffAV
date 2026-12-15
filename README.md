@@ -89,7 +89,7 @@ DiffAV builds on five companion libraries in the Avitai JAX ecosystem:
 | [Calibrax](https://github.com/avitai/calibrax) | Profiling, statistics & benchmarking | Roofline/FLOPs analysis, Pareto fronts, statistical verification |
 | [Datarax](https://github.com/avitai/datarax) | Data pipelines | Operators, cross-modal fusion operators, streaming sources |
 | [Artifex](https://github.com/avitai/artifex) | Generative models & RL | Diffusion schedules, DiT layers, EGNN, DPO/RL alignment trainers and constraint extensions |
-| [Opifex](https://github.com/avitai/opifex) | Scientific ML & physics | Adaptive physics-weight scheduling, multi-scale Fourier neural operators, neural primitives |
+| [Opifex](https://github.com/avitai/opifex) | Scientific ML & physics | Adaptive physics-weight scheduling, multi-scale Fourier neural operators, Lie groups (`SE2Group`), Coleman-Li `LevenbergMarquardt`, `PrimalDualQP` (`solve_qp`), RCPS/CRC conformal risk control, selective abstention, and error recovery |
 
 ## Installation
 
