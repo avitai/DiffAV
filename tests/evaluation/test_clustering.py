@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import pytest
 
 from diffav.evaluation.clustering import select_representative_modes
 
@@ -70,3 +71,12 @@ def test_jit_and_vmap_compatible() -> None:
     rollouts = jax.random.normal(jax.random.key(3), (8, 2, 4, 4))
     jitted = jax.jit(lambda r: select_representative_modes(r, num_modes=3))(rollouts)
     assert jitted.shape == (3, 2, 4, 4)
+
+
+def test_nonpositive_num_modes_or_nms_radius_raises() -> None:
+    """Zero or negative mode counts and NMS radii are rejected fail-fast."""
+    rollouts = jnp.zeros((4, 2, 4, 4))
+    with pytest.raises(ValueError, match="num_modes"):
+        select_representative_modes(rollouts, num_modes=0)
+    with pytest.raises(ValueError, match="nms_radius"):
+        select_representative_modes(rollouts, num_modes=2, nms_radius=0.0)

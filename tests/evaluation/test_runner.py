@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 
+from diffav.core.constants import SCENE_CONTEXT
 from diffav.core.types import MetricsReport, TrajectoryPrediction
 from diffav.evaluation.metrics import (
     MotionMetrics,
@@ -124,6 +125,34 @@ class TestEvaluationRunner:
         runner = _make_runner()
         with pytest.raises(Exception):
             runner.motion_metrics = MotionMetrics(MotionMetricsConfig())  # type: ignore[misc]
+
+    def test_runner_weights_motion_metrics_by_agent_count_across_batches(self) -> None:
+        """Unequal-size batches are weighted by per-type agent count, not unweighted."""
+
+        # Batch 1: 1 vehicle with 0.0 m error. Batch 2: 3 vehicles with 4.0 m error.
+        # Agent-weighted mean = (1*0 + 3*4) / 4 = 3.0 (unweighted batch mean would be 2.0).
+        def _batch(n_veh: int, gt_x: float) -> dict[str, object]:
+            gt = jnp.zeros((n_veh, 4, 7), dtype=jnp.float32).at[:, :, 0].set(gt_x)
+            return {
+                SCENE_CONTEXT: jnp.zeros((n_veh, 8), dtype=jnp.float32),
+                "ground_truth": gt,
+                "ground_truth_is_valid": jnp.ones((n_veh, 4), dtype=jnp.float32),
+                "object_type": jnp.zeros((n_veh,), dtype=jnp.int32),
+                "key": jax.random.key(n_veh),
+            }
+
+        class _ZeroModel:
+            def sample(self, scene_context: jax.Array, *, key: jax.Array) -> TrajectoryPrediction:
+                del key
+                n = scene_context.shape[0]
+                return TrajectoryPrediction(
+                    trajectories=jnp.zeros((n, 4, 4), dtype=jnp.float32),
+                    agent_ids=tuple(f"agent_{i}" for i in range(n)),
+                )
+
+        report = _make_runner().run(_ZeroModel(), [_batch(1, 0.0), _batch(3, 4.0)])
+        assert report.metric_values["VEHICLE/minADE"] == pytest.approx(3.0, rel=1e-5)
+        assert report.metric_values["VEHICLE/minFDE"] == pytest.approx(3.0, rel=1e-5)
 
 
 class TestTrajectorySamplerSeam:

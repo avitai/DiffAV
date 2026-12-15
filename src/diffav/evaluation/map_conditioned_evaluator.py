@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Protocol, runtime_checkable
 
 import jax
@@ -148,13 +149,89 @@ def _scene_metrics(
     # tracks_to_predict agents (all valid at the current step); the off-road and
     # kinematic residuals stay realism proxies over every valid agent.
     score_mask = jnp.any(valid, axis=-1) & tracks_to_predict & jnp.isfinite(per_agent_min_ade)
+    score_count = jnp.sum(score_mask.astype(per_agent_min_ade.dtype))
     safe_agent_min_ade = jnp.where(score_mask, per_agent_min_ade, 0.0)
-    scene_min_ade = jnp.sum(safe_agent_min_ade) / jnp.maximum(jnp.sum(score_mask), 1.0)
+    scene_min_ade = jnp.where(
+        score_count > 0.0,
+        jnp.sum(safe_agent_min_ade) / jnp.maximum(score_count, 1.0),
+        jnp.nan,
+    )
     scene_offroad = offroad_rate(rollouts, road_edges, valid, chunk_size=chunk_size)
     scene_kinematic = jnp.mean(
         jax.vmap(lambda rollout: bicycle.compute_residuals(rollout, valid))(rollouts)
     )
     return scene_min_ade, scene_offroad, scene_kinematic
+
+
+@partial(jax.jit, static_argnames=("num_modes", "bicycle_config", "chunk_size"))
+def _jit_score_single_scene(
+    rollouts: jax.Array,
+    trajectories: jax.Array,
+    valid: jax.Array,
+    tracks_to_predict: jax.Array,
+    road_edges: RoadEdges,
+    *,
+    num_modes: int | None,
+    bicycle_config: BicycleModelConfig,
+    chunk_size: int | None,
+) -> jax.Array:
+    """Select optional modes and score one scene in a single compiled XLA graph."""
+    if num_modes is not None:
+        rollouts = select_representative_modes(rollouts, num_modes)
+    bicycle = BicycleModelConstraint(bicycle_config)
+    scene_min_ade, scene_offroad, scene_kinematic = _scene_metrics(
+        rollouts, trajectories, valid, tracks_to_predict, road_edges, bicycle, chunk_size
+    )
+    return jnp.stack([scene_min_ade, scene_offroad, scene_kinematic])
+
+
+@partial(jax.jit, static_argnames=("num_modes", "bicycle_config", "chunk_size"))
+def _jit_score_batched_scenes(
+    rollouts: jax.Array,
+    trajectories: jax.Array,
+    valid: jax.Array,
+    tracks_to_predict: jax.Array,
+    road_edges: RoadEdges,
+    *,
+    num_modes: int | None,
+    bicycle_config: BicycleModelConfig,
+    chunk_size: int | None,
+) -> jax.Array:
+    """Select optional modes and aggregate metrics across a scene batch under JIT."""
+    if num_modes is not None:
+        rollouts = jax.vmap(
+            lambda scene_rollouts: select_representative_modes(scene_rollouts, num_modes)
+        )(rollouts)
+    bicycle = BicycleModelConstraint(bicycle_config)
+
+    def _score_one(
+        scene_rollouts: jax.Array,
+        scene_traj: jax.Array,
+        scene_valid: jax.Array,
+        scene_tracks: jax.Array,
+        scene_edges: RoadEdges,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return _scene_metrics(
+            scene_rollouts,
+            scene_traj,
+            scene_valid,
+            scene_tracks,
+            scene_edges,
+            bicycle,
+            chunk_size,
+        )
+
+    min_ades, offroads, kinematics = jax.vmap(_score_one)(
+        rollouts, trajectories, valid, tracks_to_predict, road_edges
+    )
+    valid_scenes = jnp.isfinite(min_ades)
+    valid_count = jnp.sum(valid_scenes.astype(min_ades.dtype))
+    mean_min_ade = jnp.where(
+        valid_count > 0.0,
+        jnp.sum(jnp.where(valid_scenes, min_ades, 0.0)) / jnp.maximum(valid_count, 1.0),
+        jnp.nan,
+    )
+    return jnp.stack([mean_min_ade, jnp.mean(offroads), jnp.mean(kinematics)])
 
 
 @nnx.jit
@@ -263,7 +340,7 @@ class MapConditionedEvaluator:
             config: Evaluation configuration. Uses defaults if ``None``.
         """
         self._config = config or ValidationEvalConfig()
-        self._bicycle = BicycleModelConstraint(BicycleModelConfig())
+        self._bicycle_config = BicycleModelConfig()
 
     def evaluate_scene(
         self,
@@ -298,18 +375,19 @@ class MapConditionedEvaluator:
                     ).trajectories
                 )
             )(keys)  # (num_rollouts, num_agents, future_steps, 4)
-        if self._config.num_modes is not None:
-            rollouts = select_representative_modes(rollouts, self._config.num_modes)
-        scene_min_ade, scene_offroad, scene_kinematic = _scene_metrics(
-            rollouts,
-            scene.trajectories,
-            scene.valid,
-            scene.tracks_to_predict,
-            scene.road_edges,
-            self._bicycle,
-            self._config.offroad_chunk_size,
+        metrics = jax.device_get(
+            _jit_score_single_scene(
+                rollouts,
+                scene.trajectories,
+                scene.valid,
+                scene.tracks_to_predict,
+                scene.road_edges,
+                num_modes=self._config.num_modes,
+                bicycle_config=self._bicycle_config,
+                chunk_size=self._config.offroad_chunk_size,
+            )
         )
-        return float(scene_min_ade), float(scene_offroad), float(scene_kinematic)
+        return float(metrics[0]), float(metrics[1]), float(metrics[2])
 
     def evaluate(
         self,
@@ -355,38 +433,17 @@ class MapConditionedEvaluator:
         keys = jax.random.split(key, num_scenes * num_rollouts).reshape(num_scenes, num_rollouts)
 
         rollouts = _sample_batched_rollouts(model, scene_batch, agent_rows, reference_pose, keys)
-        if self._config.num_modes is not None:
-            num_modes = self._config.num_modes
-            rollouts = jax.vmap(
-                lambda scene_rollouts: select_representative_modes(scene_rollouts, num_modes)
-            )(rollouts)
-
-        bicycle = self._bicycle
-        chunk_size = self._config.offroad_chunk_size
-
-        def score(
-            scene_rollouts: jax.Array,
-            scene_traj: jax.Array,
-            scene_valid: jax.Array,
-            scene_tracks: jax.Array,
-            scene_edges: RoadEdges,
-        ) -> tuple[jax.Array, jax.Array, jax.Array]:
-            return _scene_metrics(
-                scene_rollouts,
-                scene_traj,
-                scene_valid,
-                scene_tracks,
-                scene_edges,
-                bicycle,
-                chunk_size,
-            )
-
-        min_ades, offroads, kinematics = jax.vmap(score)(
-            rollouts, trajectories, valid, tracks_to_predict, road_edges
-        )
-
         means = jax.device_get(
-            jnp.stack([jnp.mean(min_ades), jnp.mean(offroads), jnp.mean(kinematics)])
+            _jit_score_batched_scenes(
+                rollouts,
+                trajectories,
+                valid,
+                tracks_to_predict,
+                road_edges,
+                num_modes=self._config.num_modes,
+                bicycle_config=self._bicycle_config,
+                chunk_size=self._config.offroad_chunk_size,
+            )
         )
         return ValidationMetrics(
             min_ade=float(means[0]),

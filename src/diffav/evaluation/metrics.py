@@ -160,7 +160,13 @@ def benchmark_min_ade(
 
     Returns:
         Scalar WOMD-style minADE.
+
+    Raises:
+        ValueError: If ``measurement_steps`` is empty.
     """
+    if not measurement_steps:
+        msg = "measurement_steps must be non-empty"
+        raise ValueError(msg)
     num_steps = gt.shape[0]
     stride = sample_interval if sample_interval <= num_steps else 1
     sub = jnp.arange(stride - 1, num_steps, stride)  # subsampled step indices
@@ -341,6 +347,75 @@ class MotionMetrics:
         """
         self._config = config
 
+    def compute_with_counts(
+        self,
+        predictions: jax.Array,
+        scores: jax.Array,
+        ground_truth: jax.Array,
+        ground_truth_is_valid: jax.Array,
+        object_type: jax.Array,
+    ) -> tuple[dict[str, float], dict[str, float]]:
+        """Compute motion metrics and per-type agent counts over a batch of scenarios.
+
+        Args:
+            predictions: Multi-hypothesis trajectory predictions, ``(B, M, K, N, T, 2)``.
+            scores: Confidence scores per hypothesis, ``(B, M, K)``.
+            ground_truth: Ground truth trajectories, ``(B, A, TG, 7)``.
+            ground_truth_is_valid: Per-timestep validity mask, ``(B, A, TG)``.
+            object_type: Integer agent type codes, ``(B, A)``.
+
+        Returns:
+            Tuple ``(results, type_counts)`` where ``results`` maps ``"TYPE/metric"``
+            to float means and ``type_counts`` maps ``"TYPE"`` to the positive agent
+            count contributing to each present breakdown.
+
+        Raises:
+            ValueError: If the ground-truth agent count does not equal ``M * N``.
+        """
+        b, m, k, n, t = predictions.shape[:5]
+        num_ground_truth_agents = ground_truth.shape[1]
+        if num_ground_truth_agents != m * n:
+            msg = (
+                f"ground_truth carries {num_ground_truth_agents} agents but "
+                f"predictions imply {m} groups x {n} agents = {m * n}; the "
+                "row-major group-to-agent correspondence requires A == M * N"
+            )
+            raise ValueError(msg)
+
+        # Flatten (B, M, N) → single agent axis in row-major group order;
+        # each agent has k hypotheses of t timesteps.
+        num_agents = b * m * n
+        tg = ground_truth.shape[2]
+        use_t = min(t, tg)
+        pred_flat = predictions.transpose(0, 1, 3, 2, 4, 5).reshape(num_agents, k, t, 2)
+        pred_flat = pred_flat[:, :, :use_t, :]
+        gt_flat = ground_truth[..., :2].reshape(num_agents, tg, 2)[:, :use_t, :]
+        valid_flat = ground_truth_is_valid.reshape(num_agents, tg)[:, :use_t]
+        obj_flat = object_type.reshape(num_agents)
+        # Each agent in a group shares the group's hypothesis scores.
+        scores_flat = jnp.broadcast_to(scores[:, :, jnp.newaxis, :], (b, m, n, k)).reshape(
+            num_agents, k
+        )
+
+        threshold = self._config.miss_rate_threshold
+        counts, ade_means, fde_means, miss_means, map_means = jax.device_get(
+            _jit_motion_metrics_by_type(
+                pred_flat, scores_flat, gt_flat, valid_flat, obj_flat, threshold=threshold
+            )
+        )
+        results: dict[str, float] = {}
+        type_counts: dict[str, float] = {}
+        for type_id, type_name in _TYPE_NAMES.items():
+            count_val = float(counts[type_id])
+            if count_val <= 0.0:
+                continue
+            type_counts[type_name] = count_val
+            results[f"{type_name}/minADE"] = float(ade_means[type_id])
+            results[f"{type_name}/minFDE"] = float(fde_means[type_id])
+            results[f"{type_name}/MissRate"] = float(miss_means[type_id])
+            results[f"{type_name}/mAP"] = float(map_means[type_id])
+        return results, type_counts
+
     def compute(
         self,
         predictions: jax.Array,
@@ -379,45 +454,9 @@ class MotionMetrics:
             ValueError: If the ground-truth agent count does not equal
                 ``M * N``.
         """
-        b, m, k, n, t = predictions.shape[:5]
-        num_ground_truth_agents = ground_truth.shape[1]
-        if num_ground_truth_agents != m * n:
-            msg = (
-                f"ground_truth carries {num_ground_truth_agents} agents but "
-                f"predictions imply {m} groups x {n} agents = {m * n}; the "
-                "row-major group-to-agent correspondence requires A == M * N"
-            )
-            raise ValueError(msg)
-
-        # Flatten (B, M, N) → single agent axis in row-major group order;
-        # each agent has k hypotheses of t timesteps.
-        num_agents = b * m * n
-        tg = ground_truth.shape[2]
-        use_t = min(t, tg)
-        pred_flat = predictions.transpose(0, 1, 3, 2, 4, 5).reshape(num_agents, k, t, 2)
-        pred_flat = pred_flat[:, :, :use_t, :]
-        gt_flat = ground_truth[..., :2].reshape(num_agents, tg, 2)[:, :use_t, :]
-        valid_flat = ground_truth_is_valid.reshape(num_agents, tg)[:, :use_t]
-        obj_flat = object_type.reshape(num_agents)
-        # Each agent in a group shares the group's hypothesis scores.
-        scores_flat = jnp.broadcast_to(scores[:, :, jnp.newaxis, :], (b, m, n, k)).reshape(
-            num_agents, k
+        results, _ = self.compute_with_counts(
+            predictions, scores, ground_truth, ground_truth_is_valid, object_type
         )
-
-        threshold = self._config.miss_rate_threshold
-        counts, ade_means, fde_means, miss_means, map_means = jax.device_get(
-            _jit_motion_metrics_by_type(
-                pred_flat, scores_flat, gt_flat, valid_flat, obj_flat, threshold=threshold
-            )
-        )
-        results: dict[str, float] = {}
-        for type_id, type_name in _TYPE_NAMES.items():
-            if float(counts[type_id]) <= 0.0:
-                continue
-            results[f"{type_name}/minADE"] = float(ade_means[type_id])
-            results[f"{type_name}/minFDE"] = float(fde_means[type_id])
-            results[f"{type_name}/MissRate"] = float(miss_means[type_id])
-            results[f"{type_name}/mAP"] = float(map_means[type_id])
         return results
 
 

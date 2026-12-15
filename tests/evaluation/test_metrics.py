@@ -444,3 +444,6 @@ class TestBenchmarkMinAde:
         grad_ade = jax.grad(lambda p: ade(p, g4, v4_float))(p4)
         assert bool(jnp.all(jnp.isfinite(grad_ade)))
         assert float(fde(p4, jnp.full((4, 2), jnp.nan), jnp.zeros((4,), dtype=bool))) == 0.0
+
+        with pytest.raises(ValueError, match="measurement_steps"):
+            benchmark_min_ade(pred, gt, valid, measurement_steps=())

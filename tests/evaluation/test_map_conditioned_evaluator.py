@@ -121,6 +121,24 @@ class TestEvaluateScene:
         # Only the perfectly-predicted track agent is scored.
         assert scene_ade == pytest.approx(0.0, abs=1e-5)
 
+    def test_zero_tracks_to_predict_returns_nan_and_is_excluded_from_aggregate(self) -> None:
+        """A scene with no tracks_to_predict returns NaN minADE rather than fabricating 0.0."""
+        gt = jnp.zeros((_AGENTS, _STEPS, 4))
+        pred = gt.at[..., 0].set(3.0)
+        evaluator = MapConditionedEvaluator(ValidationEvalConfig(num_rollouts=2))
+        empty_tracks = jnp.zeros((_AGENTS,), dtype=bool)
+        empty_scene = _scene(gt, tracks_to_predict=empty_tracks)
+        single_ade, _, _ = evaluator.evaluate_scene(
+            _StubSampler(pred), empty_scene, key=jax.random.key(4)
+        )
+        assert bool(jnp.isnan(single_ade))
+
+        # Averaging one valid scene (minADE=3.0) with one empty-track scene keeps 3.0.
+        agg = evaluator.evaluate(
+            _StubSampler(pred), [_scene(gt), empty_scene], key=jax.random.key(5)
+        )
+        assert agg.min_ade == pytest.approx(3.0, rel=1e-4)
+
 
 class TestEvaluateAggregate:
     """Aggregation across the validation set."""

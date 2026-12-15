@@ -49,7 +49,16 @@ def select_representative_modes(
     Returns:
         The selected rollouts, shape ``(min(num_modes, num_rollouts), num_agents,
         future_steps, state_dim)`` (a subset of the inputs, per agent).
+
+    Raises:
+        ValueError: If ``num_modes`` or ``nms_radius`` is not positive.
     """
+    if num_modes <= 0:
+        msg = f"num_modes must be positive, got {num_modes}"
+        raise ValueError(msg)
+    if nms_radius <= 0.0:
+        msg = f"nms_radius must be positive, got {nms_radius}"
+        raise ValueError(msg)
     num_rollouts = rollouts.shape[0]
     num_agents = rollouts.shape[1]
     modes = min(num_modes, num_rollouts)
