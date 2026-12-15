@@ -22,12 +22,14 @@ import os
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import datarax
 import jax
 import jax.numpy as jnp
 import numpy as np
+from datarax.core.block_order import BlockOrder, buffer_bytes
 from datarax.core.config import StructuralConfig
 from datarax.core.data_source import (
     DataSourceModule,
@@ -38,7 +40,8 @@ from datarax.core.data_source import (
     RecordIdentity,
 )
 from datarax.core.element_batch import Batch, Element
-from datarax.core.index_words import low_words, to_words
+from datarax.core.index_words import from_words, low_words, to_words
+from datarax.core.prng import pass_seed
 from datarax.core.spec import array_to_spec, device_spec
 from datarax.sources import (
     iter_tfrecord_records,
@@ -46,10 +49,13 @@ from datarax.sources import (
     record_index,
     resolve_wrapped_indices,
     ShardIndex,
+    StreamChunk,
 )
 from datarax.sources.eager_source import named_batch, read_host_batch, run_words
+from datarax.sources.stream_iterator import StreamBatches
 from flax import nnx
 from jax.core import Tracer
+from jax.experimental import io_callback
 from jax.typing import ArrayLike
 
 from diffav.core.config import VALID_SPLITS, validate_positive
@@ -374,9 +380,15 @@ class _IndexedTFRecordStore:
 
 
 class _WODStreamRuntime:
-    """Host-only TFRecord file handles, iterator, and random-access shard index."""
+    """Host-only TFRecord file handles, iterator, cached spec, and shard index."""
 
-    __slots__ = ("source_files", "tf_dataset", "tf_iterator", "tfrecord_store")
+    __slots__ = (
+        "cached_element_spec",
+        "source_files",
+        "tf_dataset",
+        "tf_iterator",
+        "tfrecord_store",
+    )
 
     def __init__(self) -> None:
         """Initialize empty host runtime state."""
@@ -384,6 +396,7 @@ class _WODStreamRuntime:
         self.tf_iterator: Iterator[bytes] | None = None
         self.tfrecord_store: _IndexedTFRecordStore | None = None
         self.source_files: tuple[Path, ...] = ()
+        self.cached_element_spec: dict[str, jax.ShapeDtypeStruct] | None = None
 
     def __getstate__(self) -> dict[str, Any]:
         """Exclude active generator state so worker processes can pickle the source."""
@@ -392,6 +405,7 @@ class _WODStreamRuntime:
             "tf_iterator": None,
             "tfrecord_store": self.tfrecord_store,
             "source_files": self.source_files,
+            "cached_element_spec": self.cached_element_spec,
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -400,6 +414,7 @@ class _WODStreamRuntime:
         self.tf_iterator = state["tf_iterator"]
         self.tfrecord_store = state["tfrecord_store"]
         self.source_files = state["source_files"]
+        self.cached_element_spec = state["cached_element_spec"]
 
 
 def _package_version(package_name: str) -> str:
@@ -783,11 +798,17 @@ class WODSource(DataSourceModule):
                 {"name": path.name, "size": path.stat().st_size}
                 for path in self._stream.source_files
             ]
+            store = self._stream.tfrecord_store
+            records = (
+                len(self._scenarios)
+                if self._scenarios
+                else (store.total_records if store is not None else None)
+            )
             source_desc: dict[str, Any] = {
                 "kind": "wod_tfrecord",
                 "split": self.config.split,
                 "files": files_info,
-                "records": len(self),
+                "records": records,
                 "max_agents": self.config.max_agents,
                 "max_num_rg_points": self.config.max_num_rg_points,
             }
@@ -825,15 +846,20 @@ class WODSource(DataSourceModule):
         return raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)
 
     def __len__(self) -> int:
-        """Return the number of indexed scenarios (0 for unindexed streaming sources)."""
+        """Return the number of indexed scenarios; raise for unindexed streaming shards."""
         if self._scenarios:
             return len(self._scenarios)
         if self._stream.tfrecord_store is not None:
             return self._stream.tfrecord_store.total_records
+        if self.config.mode == DatasetMode.STREAMING and self._stream.tf_dataset:
+            msg = "Length unknown for unindexed streaming TFRecords"
+            raise TypeError(msg)
         return 0
 
     def __getitem__(self, idx: int) -> Element | None:
         """Get scenario Element at ``idx``, or ``None`` if out of bounds."""
+        if not self.supports_indexed_access():
+            return None
         total = len(self)
         if idx < 0 or idx >= total:
             return None
@@ -1016,22 +1042,133 @@ class WODSource(DataSourceModule):
             }
         return self._indexed_cache
 
+    def _build_stream_chunk(
+        self,
+        scenarios: list[dict[str, Any]],
+        ids: list[int],
+    ) -> StreamChunk:
+        """Stack buffered streaming scenarios into one ``datarax`` ``StreamChunk``."""
+        numeric_keys = self._numeric_keys_for(scenarios[0])
+        columns = {
+            key: np.stack([np.asarray(s[key]) for s in scenarios], axis=0) for key in numeric_keys
+        }
+        prov: Provenance = tuple(
+            MappingProxyType(
+                {"scenario_id": self._decode_scenario_id(s), "split": self.config.split}
+            )
+            for s in scenarios
+        )
+        return StreamChunk(columns, prov, np.asarray(ids, dtype=np.uint64))
+
+    def _open_pass(
+        self,
+        pass_index: int,
+        key: np.ndarray | None,
+        read_size: int,
+    ) -> Iterator[StreamChunk]:
+        """Stream one pass over TFRecord shards as ``StreamChunk`` batches."""
+        shards = self._stream.tf_dataset
+        if not shards:
+            raise NotImplementedError(
+                f"{type(self).__name__} has no TFRecord shards backing streaming passes."
+            )
+        shard_order = (
+            list(range(len(shards)))
+            if key is None
+            else np.random.default_rng(pass_seed(key, pass_index)).permutation(len(shards)).tolist()
+        )
+        features_desc = self._features_description()
+        chunk_cap = max(1, read_size)
+        buf_scenarios: list[dict[str, Any]] = []
+        buf_ids: list[int] = []
+        for shard_idx in shard_order:
+            for offset, raw_record in enumerate(
+                iter_tfrecord_records(shards[shard_idx], compression="auto")
+            ):
+                buf_scenarios.append(self._parse_single_record(raw_record, features_desc))
+                buf_ids.append((int(shard_idx) << 32) | int(offset))
+                if len(buf_scenarios) >= chunk_cap:
+                    yield self._build_stream_chunk(buf_scenarios, buf_ids)
+                    buf_scenarios = []
+                    buf_ids = []
+        if buf_scenarios:
+            yield self._build_stream_chunk(buf_scenarios, buf_ids)
+
+    def iter_batches(  # noqa: PLR0913 - StreamHostRead protocol signature
+        self,
+        batch_size: int,
+        *,
+        num_passes: int | None = 1,
+        key: ArrayLike | None = None,
+        with_provenance: bool = False,
+        read_size: int | None = None,
+        drop_last: bool = False,
+    ) -> StreamBatches[Any]:
+        """Read streaming TFRecord passes as resumable host ``Batch``es (``StreamHostRead``)."""
+        return StreamBatches(
+            self,
+            batch_size,
+            num_passes=num_passes,
+            key=key,
+            with_provenance=with_provenance,
+            read_size=read_size,
+            drop_last=drop_last,
+        )
+
+    def order_working_bytes(self, order: BlockOrder) -> int:
+        """Estimate page-cache working bytes for ``datarax`` ``Pipeline`` RAM planning.
+
+        Returns ``0`` for eager in-memory sources (matching ``EagerSource``,
+        already resident in process memory) and unindexed streams; returns
+        ``buffer_bytes`` over the decoded record size for indexed disk TFRecords.
+        """
+        store = self._stream.tfrecord_store
+        if self._scenarios or store is None or store.total_records == 0:
+            return 0
+        spec = self.element_spec()
+        record_bytes = sum(
+            int(np.prod(leaf.shape)) * np.dtype(leaf.dtype).itemsize for leaf in spec.values()
+        )
+        return buffer_bytes(order, store.total_records, record_bytes)
+
+    def _get_indexed_streaming_records(self, indices: jax.Array) -> dict[str, jax.Array]:
+        """Gather indexed TFRecord rows inside ``jax.jit`` via ``io_callback``."""
+        spec = self.element_spec()
+        keys = tuple(spec.keys())
+        dtypes = tuple(jax.dtypes.canonicalize_dtype(np.dtype(spec[k].dtype)) for k in keys)
+        result_spec = tuple(
+            jax.ShapeDtypeStruct((indices.shape[0], *spec[k].shape), dt)
+            for k, dt in zip(keys, dtypes, strict=True)
+        )
+
+        def _host_read(idx_array: np.ndarray) -> tuple[np.ndarray, ...]:
+            rows = from_words(idx_array)
+            columns, _ = self._read_indexed_streaming_rows(rows)
+            return tuple(
+                np.asarray(columns[k], dtype=dt) for k, dt in zip(keys, dtypes, strict=True)
+            )
+
+        raw = io_callback(_host_read, result_spec, indices)
+        return {k: jax.lax.stop_gradient(rows) for k, rows in zip(keys, raw, strict=True)}
+
     def get_records(self, indices: jax.Array) -> dict[str, jax.Array]:
         """Stateless JAX-traceable gather of numeric scenario columns at ``indices``."""
-        if not self._scenarios:
-            raise NotImplementedError(
-                f"{type(self).__name__} only supports traced get_records() in eager mode; "
-                "use Pipeline host iteration or datarax.pipeline.materialize() for TFRecord shards."
-            )
-        stacked = self._ensure_indexed_cache()
-        rows = low_words(indices, len(self._scenarios))
-        if isinstance(rows, Tracer):
-            return {
-                key_name: jnp.take(jnp.asarray(value), rows, axis=0)
-                for key_name, value in stacked.items()
-            }
-        host_idx = np.asarray(rows)
-        return {key_name: jnp.asarray(value[host_idx]) for key_name, value in stacked.items()}
+        if self._scenarios:
+            stacked = self._ensure_indexed_cache()
+            rows = low_words(indices, len(self._scenarios))
+            if isinstance(rows, Tracer):
+                return {
+                    key_name: jnp.take(jnp.asarray(value), rows, axis=0)
+                    for key_name, value in stacked.items()
+                }
+            host_idx = np.asarray(rows)
+            return {key_name: jnp.asarray(value[host_idx]) for key_name, value in stacked.items()}
+        if self._stream.tfrecord_store is not None:
+            return self._get_indexed_streaming_records(indices)
+        raise NotImplementedError(
+            f"{type(self).__name__} in unindexed streaming mode does not support traced "
+            "get_records(); use Pipeline host iteration via iter_batches()."
+        )
 
     def get_batch_at(
         self,
@@ -1050,32 +1187,40 @@ class WODSource(DataSourceModule):
         if total == 0:
             raise ValueError("WODSource is empty; get_batch_at has nothing to serve.")
         indices = resolve_wrapped_indices(start, size, total, key=None)
-        if self._scenarios:
-            return self.get_records(indices)
-        batch = self.get_batch(indices)
-        return {key_name: jnp.asarray(value) for key_name, value in batch.data.items()}
+        return self.get_records(indices)
 
-    def element_spec(self) -> dict[str, jax.ShapeDtypeStruct]:
-        """Return a per-element shape/dtype contract for downstream consumers."""
-        if not self.supports_indexed_access():
+    def _sample_record_for_spec(self) -> dict[str, Any]:
+        """Decode one representative scenario for ``element_spec`` derivation."""
+        if self._scenarios:
+            return self._scenarios[0]
+        store = self._stream.tfrecord_store
+        if store is not None:
+            if store.total_records == 0:
+                raise ValueError("WODSource is empty; element_spec cannot be inferred.")
+            raw0 = store.read_payloads(np.asarray([0], dtype=np.int64))[0]
+            return self._parse_single_record(raw0, self._features_description())
+        if self._stream.tf_dataset:
+            first_raw = next(_iter_tfrecord_shards(self._stream.tf_dataset), None)
+            if first_raw is None:
+                raise ValueError("WODSource is empty; element_spec cannot be inferred.")
+            return self._parse_single_record(first_raw, self._features_description())
+        if self.config.mode == DatasetMode.STREAMING:
             raise NotImplementedError(
                 f"{type(self).__name__} in streaming mode cannot derive element_spec "
-                "without materializing a record; use eager mode."
+                "without TFRecord shards; use eager mode or backed shards."
             )
-        if len(self) == 0:
-            raise ValueError("WODSource is empty; element_spec cannot be inferred.")
-        if self._scenarios:
-            sample = self._scenarios[0]
-        else:
-            store = self._stream.tfrecord_store
-            if store is None:
-                msg = "WODSource has no indexed TFRecord store; element_spec cannot be inferred."
-                raise RuntimeError(msg)
-            raw0 = store.read_payloads(np.asarray([0], dtype=np.int64))[0]
-            sample = self._parse_single_record(raw0, self._features_description())
-        return device_spec(
+        raise ValueError("WODSource is empty; element_spec cannot be inferred.")
+
+    def element_spec(self) -> dict[str, jax.ShapeDtypeStruct]:
+        """Return cached per-element shape/dtype contract for downstream consumers."""
+        if self._stream.cached_element_spec is not None:
+            return self._stream.cached_element_spec
+        sample = self._sample_record_for_spec()
+        spec: dict[str, jax.ShapeDtypeStruct] = device_spec(
             {key: array_to_spec(sample[key]) for key in self._numeric_keys_for(sample)}
         )
+        self._stream.cached_element_spec = spec
+        return spec
 
     def get_by_scenario_id(self, scenario_id: str | bytes) -> Element | None:
         """Get scenario by its WOD scenario ID in eager mode."""
@@ -1093,10 +1238,14 @@ class WODSource(DataSourceModule):
 
     def __repr__(self) -> str:
         """String representation."""
+        try:
+            count: int | str = len(self)
+        except TypeError:
+            count = "streaming"
         return (
             f"WODSource("
             f"split={self.config.split}, "
             f"mode={self.config.mode}, "
-            f"scenarios={len(self)}, "
+            f"scenarios={count}, "
             f"epoch={self.epoch.get_value()})"
         )
