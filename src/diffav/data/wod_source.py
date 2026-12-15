@@ -42,11 +42,11 @@ from datarax.core.index_words import low_words, to_words
 from datarax.core.spec import array_to_spec, device_spec
 from datarax.sources import (
     iter_tfrecord_records,
+    payload as read_tfrecord_payload,
     record_index,
     resolve_wrapped_indices,
     ShardIndex,
 )
-from datarax.sources._tfrecord import payload as read_tfrecord_payload
 from datarax.sources.eager_source import named_batch, read_host_batch, run_words
 from flax import nnx
 from jax.core import Tracer

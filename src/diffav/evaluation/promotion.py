@@ -1,4 +1,4 @@
-"""Statistical candidate promotion gates and multi-objective Pareto selection.
+"""Statistical candidate promotion gates composing calibrax.statistics.
 
 Composes ``calibrax.statistics.noninferiority`` (Tango paired non-inferiority,
 Berger's 1982 Intersection-Union Test for promotion, Holm's 1979 FWER step-down
@@ -9,7 +9,7 @@ intervals) to gate model, soup, and planner promotions without ad-hoc thresholds
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
@@ -359,61 +359,3 @@ def evaluate_candidate_promotion(
         binary_results=binary_results,
         continuous_results=continuous_results,
     )
-
-
-def _validate_pareto_matrix(
-    objectives: ArrayLike,
-    higher_is_better: Sequence[bool],
-) -> np.ndarray:
-    """Convert and validate the 2-D finite objective matrix for Pareto selection."""
-    arr = np.asarray(objectives, dtype=np.float64)
-    if arr.ndim != 2:
-        msg = f"objectives must be a 2-D array, got shape {arr.shape}"
-        raise ValueError(msg)
-    if len(higher_is_better) != arr.shape[1]:
-        msg = (
-            f"higher_is_better length ({len(higher_is_better)}) must match "
-            f"number of objectives ({arr.shape[1]})"
-        )
-        raise ValueError(msg)
-    if arr.shape[0] > 0 and not np.all(np.isfinite(arr)):
-        msg = "objectives must contain only finite numeric values"
-        raise ValueError(msg)
-    return arr
-
-
-def pareto_nondominated_indices(
-    objectives: ArrayLike,
-    *,
-    higher_is_better: Sequence[bool],
-) -> tuple[int, ...]:
-    """Return sorted indices of non-dominated points for an arbitrary ``M``-objective matrix.
-
-    Point ``j`` strictly dominates point ``i`` if ``j`` is at least as good as ``i``
-    in every objective and strictly better in at least one objective. Exact ties do
-    not dominate one another.
-
-    Args:
-        objectives: 2-D numeric array of shape ``(num_points, num_objectives)``.
-        higher_is_better: Boolean sequence of length ``num_objectives`` indicating
-            the optimization direction of each column.
-
-    Returns:
-        Tuple of 0-based indices of non-dominated points in ascending order.
-
-    Raises:
-        ValueError: If ``objectives`` is not 2-D, contains non-finite entries, or
-            ``higher_is_better`` length does not match ``objectives.shape[1]``.
-    """
-    arr = _validate_pareto_matrix(objectives, higher_is_better)
-    if arr.shape[0] == 0:
-        return ()
-
-    signs = np.where(np.asarray(higher_is_better, dtype=bool), 1.0, -1.0)
-    oriented = arr * signs[np.newaxis, :]  # Maximize every column.
-
-    # Pairwise dominance: oriented[j] >= oriented[i] in all cols and > in >= 1 col.
-    at_least = np.all(oriented[:, np.newaxis, :] >= oriented[np.newaxis, :, :], axis=-1)
-    strictly = np.any(oriented[:, np.newaxis, :] > oriented[np.newaxis, :, :], axis=-1)
-    dominated_by_any = np.any(at_least & strictly, axis=0)
-    return tuple(int(idx) for idx in np.flatnonzero(~dominated_by_any))

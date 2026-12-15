@@ -5,13 +5,13 @@ from __future__ import annotations
 import jax
 import numpy as np
 import pytest
+from calibrax.analysis import pareto_nondominated_indices
 from calibrax.statistics.noninferiority import PromotionDecision
 
 from diffav.evaluation.promotion import (
     BinaryGuardrailSpec,
     ContinuousMetricSpec,
     evaluate_candidate_promotion,
-    pareto_nondominated_indices,
 )
 
 

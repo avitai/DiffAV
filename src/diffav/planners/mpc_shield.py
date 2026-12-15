@@ -16,6 +16,7 @@ from typing import Literal
 import jax
 import jax.numpy as jnp
 import numpy as np
+from calibrax.metrics.functional.uncertainty import area_under_risk_coverage
 from opifex.solvers.qp import PrimalDualQP, QuadraticProgram, solve_qp
 from opifex.uncertainty.conformal import (
     minimum_calibration_size,
@@ -23,10 +24,7 @@ from opifex.uncertainty.conformal import (
     select_threshold_crc,
     select_threshold_rcps,
 )
-from opifex.uncertainty.selective import (
-    abstention_decision,
-    area_under_risk_coverage,
-)
+from opifex.uncertainty.selective import abstention_decision
 from substrax.math import safe_divide, safe_hypot
 from substrax.solver.status import is_successful
 

@@ -52,7 +52,6 @@ from diffav.evaluation.promotion import (
     ContinuousMetricEvaluation,
     ContinuousMetricSpec,
     evaluate_candidate_promotion,
-    pareto_nondominated_indices,
 )
 from diffav.evaluation.runner import EvaluationRunner, TrajectorySampler
 from diffav.evaluation.wosac_metametric import (
@@ -124,6 +123,5 @@ __all__ = [
     "ContinuousMetricEvaluation",
     "ContinuousMetricSpec",
     "evaluate_candidate_promotion",
-    "pareto_nondominated_indices",
     "select_representative_modes",
 ]

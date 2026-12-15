@@ -30,6 +30,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
+from calibrax.analysis import pareto_nondominated_indices
 from calibrax.core.models import Metric, Point, Run
 from calibrax.exporters import PublicationGenerator
 from flax import nnx
@@ -43,7 +44,6 @@ from diffav.evaluation.promotion import (
     CandidatePromotionReport,
     ContinuousMetricSpec,
     evaluate_candidate_promotion,
-    pareto_nondominated_indices,
 )
 from diffav.evaluation.wosac_metametric import (
     compute_metametric_features,

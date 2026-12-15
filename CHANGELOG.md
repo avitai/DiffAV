@@ -15,14 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Upgrade Avitai sibling dependencies to closed minor ranges: `substrax>=0.1.45,<0.1.46`,
-  `calibrax>=0.1.31,<0.1.32`, `datarax>=0.1.19,<0.1.20`,
-  `avitai-artifex>=0.1.20,<0.1.21`, and `opifex>=0.2.23,<0.2.24`, with `flax>=0.12.12`,
+  `calibrax>=0.1.32,<0.1.33`, `datarax>=0.1.20,<0.1.21`,
+  `avitai-artifex>=0.1.21,<0.1.22`, and `opifex>=0.2.24,<0.2.25`, with `flax>=0.12.12`,
   `flatbuffers>=25.12`, `google-crc32c>=1.8`, `optax>=0.2.9`, `jax>=0.11.1,<0.11.2`,
   `deptry>=0.25.1` and
   `utilifex>=0.1.1,<0.2.0` in `dev`, `tf-keras>=2.20.0` in `wod`, and
   `substrax[notebooks,testing]>=0.1.45,<0.1.46` in `test`. Rename the `[gpu]` optional
   extra to `[cuda12]` and replace deprecated `XLA_PYTHON_CLIENT_MEM_FRACTION` settings
-  with `XLA_CLIENT_MEM_FRACTION`.
+  with `XLA_CLIENT_MEM_FRACTION`. Migrate `area_under_risk_coverage` to
+  `calibrax.metrics.functional.uncertainty`, import `payload` from public `datarax.sources`,
+  and delegate Pareto front selection directly to `calibrax.analysis.pareto_nondominated_indices`
+  (removing the duplicate helper in `diffav.evaluation.promotion`).
 - Move `tensorflow>=2.20.0` out of core runtime dependencies into the optional
   `diffav[wod]` extra (`diffav.adapters.wod.tf_converter`), decode WOD Motion TFRecords
   natively in `WODSource` via `datarax.sources.iter_tfrecord_records` (Castagnoli CRC32C
