@@ -260,14 +260,22 @@ def _classify_failure_mode(loss_components: dict[str, jax.Array]) -> str:
     return "kinematics_violation" if kin >= col else "collision_risk"
 
 
-@nnx.jit
-def _jit_batched_sample_unguided(
+@partial(nnx.jit, static_argnames=("guidance",))
+def _jit_batched_sample(
     model: TrajectoryDiffusionModel | TrajectoryFlowModel,
     context_stack: jax.Array,
     key_stack: jax.Array,
+    *,
+    guidance: GuidanceSpec | None = None,
 ) -> jax.Array:
-    """Compiled vmapped sampling across a chunk of scenarios."""
-    return jax.vmap(lambda ctx, k: model.sample(ctx, key=k).trajectories)(context_stack, key_stack)
+    """Compiled vmapped sampling across a chunk of scenarios with optional guidance."""
+
+    def _sample_one(context_arr: jax.Array, sample_key: jax.Array) -> jax.Array:
+        if guidance is None or isinstance(model, TrajectoryFlowModel):
+            return model.sample(context_arr, key=sample_key).trajectories
+        return model.sample(context_arr, key=sample_key, guidance=guidance).trajectories
+
+    return jax.vmap(_sample_one)(context_stack, key_stack)
 
 
 @nnx.jit
@@ -278,30 +286,6 @@ def _jit_single_sample_unguided(
 ) -> jax.Array:
     """Compiled single-scene unguided sampling for adversarial failure generation."""
     return model.sample(context_arr, key=sample_key).trajectories
-
-
-def _make_guided_batched_sampler(
-    guidance: GuidanceSpec,
-) -> Callable[[TrajectoryDiffusionModel | TrajectoryFlowModel, jax.Array, jax.Array], jax.Array]:
-    """Build a compiled vmapped sampler applying ``guidance`` to diffusion models."""
-
-    @nnx.jit
-    def _sample(
-        traced_model: TrajectoryDiffusionModel | TrajectoryFlowModel,
-        context_stack: jax.Array,
-        key_stack: jax.Array,
-    ) -> jax.Array:
-        """Sample one guided chunk under JIT."""
-
-        def _sample_one(context_arr: jax.Array, sample_key: jax.Array) -> jax.Array:
-            """Sample one scenario with optional guidance."""
-            if isinstance(traced_model, TrajectoryFlowModel):
-                return traced_model.sample(context_arr, key=sample_key).trajectories
-            return traced_model.sample(context_arr, key=sample_key, guidance=guidance).trajectories
-
-        return jax.vmap(_sample_one)(context_stack, key_stack)
-
-    return _sample
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -394,13 +378,6 @@ class ScenarioMiner:
             if guidance_fn is not None
             else None
         )
-        batched_sample: Callable[
-            [TrajectoryDiffusionModel | TrajectoryFlowModel, jax.Array, jax.Array], jax.Array
-        ] = (
-            _jit_batched_sample_unguided
-            if guidance is None
-            else _make_guided_batched_sampler(guidance)
-        )
 
         agent_ids = tuple(f"agent_{i}" for i in range(n_agents))
 
@@ -411,7 +388,9 @@ class ScenarioMiner:
                 [_scene_to_context_array(contexts[i], self.config.context_dim) for i in chunk]
             )
             key_stack = jnp.stack([subkeys[i] for i in chunk])
-            chunk_trajectories = batched_sample(model, context_stack, key_stack)
+            chunk_trajectories = _jit_batched_sample(
+                model, context_stack, key_stack, guidance=guidance
+            )
             for offset, i in enumerate(chunk):
                 scenarios.append(
                     Scenario(
