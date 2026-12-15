@@ -13,12 +13,22 @@ from pathlib import Path
 from typing import Any, cast
 
 import google_crc32c
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from datarax.core.data_source import RecordIdentity
-from datarax.core.element_batch import Element
-from datarax.core.index_words import low_words
+from datarax.core.data_source import (
+    has_indexed_host_read,
+    HostRead,
+    IndexedHostReadWithProvenance,
+    RecordIdentity,
+    SourceIdentified,
+)
+from datarax.core.element_batch import Batch, Element
+from datarax.core.index_words import low_words, to_words
+from datarax.pipeline import materialize, Pipeline
+from datarax.sources import StreamingDiskSource
+from flax import nnx
 
 from diffav.core.types import DatasetMode
 from diffav.data.wod_source import (
@@ -213,12 +223,19 @@ class TestWODSource:
         assert len(list(source)) == 1
 
     def test_get_batch(self, raw_wod_dict: dict[str, Any]) -> None:
-        """get_batch returns a list of Elements."""
+        """get_batch implements datarax IndexedHostRead returning a host Batch."""
         cfg = WODSourceConfig(wod_path="/mock", split="train", max_agents=32)
         source = WODSource(config=cfg, raw_scenarios=[raw_wod_dict, raw_wod_dict, raw_wod_dict])
-        batch = source.get_batch(2)
-        assert len(batch) == 2
-        assert all(isinstance(e, Element) for e in batch)
+        assert has_indexed_host_read(source)
+        words = to_words(np.array([0, 2], dtype=np.int64))
+        batch = source.get_batch(words, epochs=1)
+        assert isinstance(batch, Batch)
+        assert batch.batch_size == 2
+        assert isinstance(batch.data["state/all/x"], np.ndarray)
+        contiguous = source.get_batch(
+            to_words(np.array([0, 1], dtype=np.int64)), epochs=0, contiguous=True
+        )
+        assert contiguous.batch_size == 2
 
     def test_get_by_scenario_id(self, raw_wod_dict: dict[str, Any]) -> None:
         """get_by_scenario_id returns the matching Element."""
@@ -366,8 +383,6 @@ class TestWODSourceIndexedAccess:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Eager get_batch_at slices NumPy rows on host before transferring to JAX."""
-        import jax
-
         import diffav.data.wod_source as wod_module
 
         transferred_leading_dims: list[int] = []
@@ -546,3 +561,141 @@ class TestWODSourceIntegrityAndCompression:
         example = _encode_len_field(1, features)
         with pytest.raises(ValueError, match="Truncated"):
             decode_example_wire_bytes(example)
+
+
+class TestWODSourceDataraxMaterialization:
+    """Tests for IndexedHostRead, SourceIdentified, Pipeline, and materialize()."""
+
+    def test_eager_source_protocols_get_records_and_pipeline_shuffle(
+        self, raw_wod_dict: dict[str, Any]
+    ) -> None:
+        """Eager WODSource satisfies IndexedHostRead, Provenance, and Pipeline shuffle."""
+        scenarios = []
+        for idx in range(4):
+            item = {k: np.array(v, copy=True) for k, v in raw_wod_dict.items()}
+            item["state/all/x"] = item["state/all/x"] + float(idx * 10)
+            item["scenario/id"] = np.array([f"scene_{idx}".encode()])
+            scenarios.append(item)
+
+        source = WODSource(
+            WODSourceConfig(wod_path="/mock", split="train", max_agents=32),
+            raw_scenarios=scenarios,
+        )
+        assert has_indexed_host_read(source)
+        assert isinstance(source, IndexedHostReadWithProvenance)
+        assert isinstance(source, SourceIdentified)
+        assert source.host_read is HostRead.GIL_FREE
+
+        # Read with provenance in random order.
+        words = to_words(np.array([3, 1], dtype=np.int64))
+        batch, prov = source.read_with_provenance(words, epochs=2)
+        assert batch.batch_size == 2
+        assert [p["scenario_id"] for p in prov] == ["scene_3", "scene_1"]
+        assert all(p["split"] == "train" for p in prov)
+        np.testing.assert_allclose(batch.data["state/all/x"][0], scenarios[3]["state/all/x"])
+
+        # Traced get_records works under jax.jit.
+        jitted_gather = jax.jit(source.get_records)
+        gathered = jitted_gather(jnp.asarray(words))
+        np.testing.assert_allclose(
+            np.asarray(gathered["state/all/x"][1]), scenarios[1]["state/all/x"]
+        )
+
+        # Runs through datarax Pipeline with shuffle=True.
+        pipe = Pipeline(source=source, stages=[], batch_size=2, rngs=nnx.Rngs(0), shuffle=True)
+        batches = list(pipe)
+        assert len(batches) == 2
+        assert sum(b.batch_size for b in batches) == 4
+
+    def test_streaming_uncompressed_tfrecord_indexes_and_materializes_to_disk(
+        self, tmp_path: Path
+    ) -> None:
+        """Streaming uncompressed TFRecords support O(1) indexed reads and materialize()."""
+        from tests.adapters.test_wod_decoupling import (
+            _write_synthetic_wod_tfrecord,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        val_dir = tmp_path / "validation"
+        val_dir.mkdir(parents=True, exist_ok=True)
+        _write_synthetic_wod_tfrecord(val_dir / "part-00000.tfrecord")
+        _write_synthetic_wod_tfrecord(val_dir / "part-00001.tfrecord")
+
+        source = WODSource(
+            WODSourceConfig(
+                wod_path=str(tmp_path),
+                split="val",
+                mode=DatasetMode.STREAMING,
+                max_agents=4,
+                max_num_rg_points=16,
+            )
+        )
+        assert source.record_identity is RecordIdentity.INDEXED
+        assert source.host_read is HostRead.GIL_BOUND
+        assert has_indexed_host_read(source)
+        assert isinstance(source, SourceIdentified)
+        assert len(source) == 4
+        assert source.supports_indexed_access() is True
+
+        # Source identity never leaks absolute filesystem paths.
+        identity = source.source_identity()
+        assert identity["source"]["kind"] == "wod_tfrecord"
+        assert identity["source"]["records"] == 4
+        assert str(tmp_path) not in str(identity)
+
+        # Random-order host batch read with provenance across both shards.
+        words = to_words(np.array([3, 0, 2], dtype=np.int64))
+        batch, prov = source.read_with_provenance(words)
+        assert batch.batch_size == 3
+        assert [p["scenario_id"] for p in prov] == [
+            "tf_free_scene_1",
+            "tf_free_scene_0",
+            "tf_free_scene_0",
+        ]
+
+        # Materialize to decoded copy on disk -> StreamingDiskSource, then reuse on second call.
+        copy_dir = tmp_path / "decoded_copy"
+        disk_source = materialize(source, directory=copy_dir, unit_records=2)
+        assert isinstance(disk_source, StreamingDiskSource)
+        assert len(disk_source) == 4
+        reused = materialize(source, directory=copy_dir, unit_records=2)
+        assert isinstance(reused, StreamingDiskSource)
+        assert len(reused) == 4
+
+        # Verify record-for-record equality and shuffled Pipeline consumption.
+        # datarax decoded_copy splits '/' field paths into nested dicts on StreamingDiskSource.
+        all_words = to_words(np.arange(4, dtype=np.int64))
+        orig_batch = source.get_batch(all_words)
+        disk_batch = disk_source.get_batch(all_words)
+        np.testing.assert_allclose(
+            disk_batch.data["state"]["all"]["x"], orig_batch.data["state/all/x"]
+        )
+
+        pipe = Pipeline(source=disk_source, stages=[], batch_size=2, rngs=nnx.Rngs(7), shuffle=True)
+        assert sum(b.batch_size for b in pipe) == 4
+
+    def test_streaming_gzip_tfrecord_falls_back_to_stream_ids(self, tmp_path: Path) -> None:
+        """Streaming GZIP TFRecords stay sequential STREAM_IDS without error."""
+        from tests.adapters.test_wod_decoupling import (
+            _write_synthetic_wod_tfrecord,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        raw_shard = tmp_path / "raw.tfrecord"
+        _write_synthetic_wod_tfrecord(raw_shard)
+        shard = tmp_path / "validation" / "part-00000.tfrecord.gz"
+        shard.parent.mkdir(parents=True, exist_ok=True)
+        shard.write_bytes(gzip.compress(raw_shard.read_bytes()))
+
+        source = WODSource(
+            WODSourceConfig(
+                wod_path=str(tmp_path),
+                split="val",
+                mode=DatasetMode.STREAMING,
+                max_agents=4,
+                max_num_rg_points=16,
+            )
+        )
+        assert source.record_identity is RecordIdentity.STREAM_IDS
+        assert source.supports_indexed_access() is False
+        elems = list(source)
+        assert len(elems) == 2
+        assert source.scenario_id_for(0) == "tf_free_scene_0"

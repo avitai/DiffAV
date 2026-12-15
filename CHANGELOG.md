@@ -108,6 +108,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Implement `datarax` `IndexedHostRead`, `IndexedHostReadWithProvenance`, and
+  `SourceIdentified` protocols on `WODSource` with O(1) uncompressed TFRecord byte-offset
+  random access (`datarax.sources.record_index` + `ShardIndex`), `HostRead.GIL_FREE` /
+  `GIL_BOUND` metadata, `get_records`, `read_with_provenance`, and `element_spec()`,
+  unlocking `datarax.pipeline.materialize()` and global shuffling (`Pipeline(..., shuffle=True)`).
 - Add on-manifold `SE(2)` trajectory smoothing (`smooth_se2_trajectory`, `SE2SmootherConfig`,
   `SE2SmootherResult` in `diffav.planners.se2_smoother`) composing `opifex.geometry.algebra.SE2Group`
   and `opifex.solvers.nonlinear_least_squares.LevenbergMarquardt` (`blockwise=True`, thin

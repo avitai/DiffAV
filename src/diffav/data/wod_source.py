@@ -16,6 +16,7 @@ TFRecord scenarios with zero runtime TensorFlow dependency:
 from __future__ import annotations
 
 import gc
+import importlib.metadata
 import logging
 import os
 from collections.abc import Iterator, Mapping, Sequence
@@ -23,17 +24,33 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import datarax
 import jax
 import jax.numpy as jnp
 import numpy as np
 from datarax.core.config import StructuralConfig
-from datarax.core.data_source import DataSourceModule, RecordIdentity
-from datarax.core.element_batch import Element
+from datarax.core.data_source import (
+    DataSourceModule,
+    host_rows,
+    HostRead,
+    Provenance,
+    record_words,
+    RecordIdentity,
+)
+from datarax.core.element_batch import Batch, Element
 from datarax.core.index_words import low_words, to_words
 from datarax.core.spec import array_to_spec, device_spec
-from datarax.sources import iter_tfrecord_records, resolve_wrapped_indices
+from datarax.sources import (
+    iter_tfrecord_records,
+    record_index,
+    resolve_wrapped_indices,
+    ShardIndex,
+)
+from datarax.sources._tfrecord import payload as read_tfrecord_payload
+from datarax.sources.eager_source import named_batch, read_host_batch, run_words
 from flax import nnx
 from jax.core import Tracer
+from jax.typing import ArrayLike
 
 from diffav.core.config import VALID_SPLITS, validate_positive
 from diffav.core.constants import (
@@ -294,6 +311,105 @@ def _iter_tfrecord_shards(tfrecord_files: Sequence[Path]) -> Iterator[bytes]:
         yield from iter_tfrecord_records(shard_path, compression="auto")
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _IndexedTFRecordStore:
+    """Byte-offset index across uncompressed TFRecord shards via ``datarax.sources``."""
+
+    paths: tuple[Path, ...]
+    indexes: tuple[ShardIndex, ...]
+    shard_ends: np.ndarray
+
+    @classmethod
+    def try_build(cls, tfrecord_files: Sequence[Path]) -> _IndexedTFRecordStore | None:
+        """Build a random-access index if every shard is an uncompressed TFRecord file."""
+        paths = tuple(tfrecord_files)
+        if not paths:
+            return None
+        indexes: list[ShardIndex] = []
+        ends: list[int] = []
+        running = 0
+        for shard_path in paths:
+            try:
+                shard_idx = record_index(str(shard_path))
+            except ValueError:
+                return None
+            indexes.append(shard_idx)
+            running += len(shard_idx.lengths)
+            ends.append(running)
+        return cls(
+            paths=paths,
+            indexes=tuple(indexes),
+            shard_ends=np.asarray(ends, dtype=np.int64),
+        )
+
+    @property
+    def total_records(self) -> int:
+        """Total number of indexed TFRecord records across all shards."""
+        return int(self.shard_ends[-1]) if len(self.shard_ends) else 0
+
+    def read_payloads(self, rows: np.ndarray) -> list[bytes]:
+        """Read CRC32C-verified payloads for ``rows``, opening each touched shard once."""
+        if len(rows) == 0:
+            return []
+        shard_ids = np.searchsorted(self.shard_ends, rows, side="right")
+        shard_starts = np.concatenate([np.zeros(1, dtype=np.int64), self.shard_ends[:-1]])
+        local_offsets = rows - shard_starts[shard_ids]
+
+        grouped: dict[int, list[tuple[int, int]]] = {}
+        for out_pos, (s_id, local_off) in enumerate(
+            zip(shard_ids.tolist(), local_offsets.tolist(), strict=True)
+        ):
+            grouped.setdefault(int(s_id), []).append((out_pos, int(local_off)))
+
+        payloads: list[bytes] = [b""] * len(rows)
+        for s_id, entries in grouped.items():
+            path = self.paths[s_id]
+            shard_idx = self.indexes[s_id]
+            with path.open("rb", buffering=0) as handle:
+                for out_pos, local_off in entries:
+                    payloads[out_pos] = read_tfrecord_payload(
+                        handle, str(path), shard_idx, local_off
+                    )
+        return payloads
+
+
+class _WODStreamRuntime:
+    """Host-only TFRecord file handles, iterator, and random-access shard index."""
+
+    __slots__ = ("source_files", "tf_dataset", "tf_iterator", "tfrecord_store")
+
+    def __init__(self) -> None:
+        """Initialize empty host runtime state."""
+        self.tf_dataset: Sequence[Path] | None = None
+        self.tf_iterator: Iterator[bytes] | None = None
+        self.tfrecord_store: _IndexedTFRecordStore | None = None
+        self.source_files: tuple[Path, ...] = ()
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Exclude active generator state so worker processes can pickle the source."""
+        return {
+            "tf_dataset": self.tf_dataset,
+            "tf_iterator": None,
+            "tfrecord_store": self.tfrecord_store,
+            "source_files": self.source_files,
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore picklable host runtime fields."""
+        self.tf_dataset = state["tf_dataset"]
+        self.tf_iterator = state["tf_iterator"]
+        self.tfrecord_store = state["tfrecord_store"]
+        self.source_files = state["source_files"]
+
+
+def _package_version(package_name: str) -> str:
+    """Return installed distribution version string or ``'unknown'``."""
+    try:
+        return importlib.metadata.version(package_name)
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
+
+
 def resolve_wod_tfrecord_path(env_var: str = "WOD_MOTION_TFRECORD_PATH") -> str:
     """Read the WOD Motion TFRecord directory from the environment.
 
@@ -402,8 +518,7 @@ class WODSource(DataSourceModule):
             name = f"WODSource({config.split}:{config.mode})"
         super().__init__(config, rngs=rngs, name=name)
 
-        self._tf_dataset: Sequence[Path] | None = None
-        self._tf_iterator: Iterator[bytes] | None = None
+        self._stream = _WODStreamRuntime()
         self._features_desc: dict[str, Any] | None = None
 
         if raw_scenarios is not None:
@@ -416,7 +531,11 @@ class WODSource(DataSourceModule):
         else:
             self._scenarios = []
             self._scenario_ids = []
-            self._tf_dataset = self._build_streaming_dataset()
+            tf_dataset = self._build_streaming_dataset()
+            self._stream.tf_dataset = tf_dataset
+            if tf_dataset:
+                self._stream.source_files = tuple(tf_dataset)
+                self._stream.tfrecord_store = _IndexedTFRecordStore.try_build(tf_dataset)
 
         self._indexed_cache = None
         if self._scenarios:
@@ -603,6 +722,7 @@ class WODSource(DataSourceModule):
     def _load_eager(self) -> list[dict[str, Any]]:
         """Load all scenarios from TFRecords into memory without TensorFlow."""
         tfrecord_files = self._find_tfrecord_files(self.config.wod_path, self.config.split)
+        self._stream.source_files = tuple(tfrecord_files)
         features_desc = self._features_description()
         scenarios = [
             self._parse_single_record(raw_record, features_desc)
@@ -628,11 +748,11 @@ class WODSource(DataSourceModule):
 
     def _streaming_next(self) -> dict[str, Any]:
         """Advance the streaming TFRecord iterator by one scenario."""
-        if self._tf_iterator is None:
-            if self._tf_dataset is None:
+        if self._stream.tf_iterator is None:
+            if self._stream.tf_dataset is None:
                 raise StopIteration
-            self._tf_iterator = _iter_tfrecord_shards(self._tf_dataset)
-        raw_record = next(self._tf_iterator)
+            self._stream.tf_iterator = _iter_tfrecord_shards(self._stream.tf_dataset)
+        raw_record = next(self._stream.tf_iterator)
         return self._parse_single_record(raw_record, self._features_description())
 
     @staticmethod
@@ -642,10 +762,52 @@ class WODSource(DataSourceModule):
 
     @property
     def record_identity(self) -> RecordIdentity:
-        """Declare stable indexed identity in eager mode and stream identity in streaming mode."""
-        if self.config.mode == DatasetMode.STREAMING and not self._scenarios:
+        """Declare indexed identity for eager or byte-offset indexed TFRecords."""
+        if self._scenarios or self._stream.tfrecord_store is not None:
+            return RecordIdentity.INDEXED
+        if self.config.mode == DatasetMode.STREAMING:
             return RecordIdentity.STREAM_IDS
         return RecordIdentity.INDEXED
+
+    @property
+    def host_read(self) -> HostRead:
+        """Declare ``GIL_FREE`` for eager NumPy gathers and ``GIL_BOUND`` for TFRecord decodes."""
+        if self._scenarios:
+            return HostRead.GIL_FREE
+        return HostRead.GIL_BOUND
+
+    def source_identity(self) -> dict[str, Any]:
+        """Declare JSON-serializable source identity without leaking filesystem paths."""
+        if self._stream.source_files:
+            files_info = [
+                {"name": path.name, "size": path.stat().st_size}
+                for path in self._stream.source_files
+            ]
+            source_desc: dict[str, Any] = {
+                "kind": "wod_tfrecord",
+                "split": self.config.split,
+                "files": files_info,
+                "records": len(self),
+                "max_agents": self.config.max_agents,
+                "max_num_rg_points": self.config.max_num_rg_points,
+            }
+        else:
+            source_desc = {
+                "kind": "wod_memory",
+                "split": self.config.split,
+                "records": len(self),
+                "scenario_ids": [self.scenario_id_for(i) for i in range(len(self._scenarios))],
+                "max_agents": self.config.max_agents,
+                "max_num_rg_points": self.config.max_num_rg_points,
+            }
+        return {
+            "source": source_desc,
+            "decoder": {
+                "diffav": _package_version("diffav"),
+                "datarax": getattr(datarax, "__version__", _package_version("datarax")),
+                "numpy": np.__version__,
+            },
+        }
 
     def _scenario_to_element(self, idx: int, scenario: dict[str, Any]) -> Element:
         """Convert a raw WOD scenario dict to a datarax :class:`Element`.
@@ -658,19 +820,31 @@ class WODSource(DataSourceModule):
         return Element(data=scenario, state={}, index=index_words)
 
     def scenario_id_for(self, idx: int) -> str:
-        """Return the decoded host ``scenario_id`` string for eager scenario ``idx``."""
+        """Return the decoded host ``scenario_id`` string for scenario ``idx``."""
         raw_id = self._scenario_ids[idx]
         return raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)
 
     def __len__(self) -> int:
-        """Return the number of loaded scenarios (0 in unconsumed streaming mode)."""
-        return len(self._scenarios)
+        """Return the number of indexed scenarios (0 for unindexed streaming sources)."""
+        if self._scenarios:
+            return len(self._scenarios)
+        if self._stream.tfrecord_store is not None:
+            return self._stream.tfrecord_store.total_records
+        return 0
 
     def __getitem__(self, idx: int) -> Element | None:
         """Get scenario Element at ``idx``, or ``None`` if out of bounds."""
-        if idx < 0 or idx >= len(self._scenarios):
+        total = len(self)
+        if idx < 0 or idx >= total:
             return None
-        return self._scenario_to_element(idx, self._scenarios[idx])
+        if self._scenarios:
+            return self._scenario_to_element(idx, self._scenarios[idx])
+        store = self._stream.tfrecord_store
+        if store is None:
+            return None
+        raw_record = store.read_payloads(np.asarray([idx], dtype=np.int64))[0]
+        scenario = self._parse_single_record(raw_record, self._features_description())
+        return self._scenario_to_element(idx, scenario)
 
     def __iter__(self) -> Iterator[Element]:
         """Iterate over scenarios in eager or streaming mode."""
@@ -678,7 +852,7 @@ class WODSource(DataSourceModule):
         self.index.set_value(0)
         self.epoch.set_value(self.epoch.get_value() + 1)
 
-        if self.config.mode == DatasetMode.STREAMING and self._tf_dataset is not None:
+        if self.config.mode == DatasetMode.STREAMING and self._stream.tf_dataset is not None:
             return self._stream_iter()
         return self._eager_iter()
 
@@ -699,18 +873,18 @@ class WODSource(DataSourceModule):
 
     def _stream_iter(self) -> Iterator[Element]:
         """Iterate lazily over streaming TFRecord shard files."""
-        if self._tf_dataset is None:
+        if self._stream.tf_dataset is None:
             return
-        self._tf_iterator = _iter_tfrecord_shards(self._tf_dataset)
+        self._stream.tf_iterator = _iter_tfrecord_shards(self._stream.tf_dataset)
         features_desc = self._features_description()
-        for idx, raw_record in enumerate(self._tf_iterator):
+        for idx, raw_record in enumerate(self._stream.tf_iterator):
             scenario = self._parse_single_record(raw_record, features_desc)
             self._record_streamed_scenario_id(idx, scenario)
             yield self._scenario_to_element(idx, scenario)
 
     def __next__(self) -> Element:
         """Return the next scenario Element in iteration."""
-        if self.config.mode == DatasetMode.STREAMING and self._tf_dataset is not None:
+        if self.config.mode == DatasetMode.STREAMING and self._stream.tf_dataset is not None:
             scenario = self._streaming_next()
             self._record_streamed_scenario_id(self._current_idx, scenario)
             elem = self._scenario_to_element(self._current_idx, scenario)
@@ -728,35 +902,110 @@ class WODSource(DataSourceModule):
         del seed
         self._current_idx = 0
         self.index.set_value(0)
-        self._tf_iterator = None
+        self._stream.tf_iterator = None
+
+    @staticmethod
+    def _decode_scenario_id(scenario: Mapping[str, Any]) -> str:
+        """Extract UTF-8 ``scenario_id`` string from a decoded scenario dict."""
+        raw_id = scenario.get(SCENARIO_ID, [b"unknown"])[0]
+        return raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)
+
+    @staticmethod
+    def _numeric_keys_for(sample: Mapping[str, Any]) -> list[str]:
+        """Return keys of ``sample`` holding JAX-traceable numeric arrays."""
+        return [key for key, value in sample.items() if np.asarray(value).dtype.kind not in "OSU"]
+
+    def _read_indexed_streaming_rows(
+        self,
+        rows: np.ndarray,
+    ) -> tuple[dict[str, np.ndarray], Provenance]:
+        """Decode indexed TFRecord rows on demand into stacked host columns and provenance."""
+        store = self._stream.tfrecord_store
+        if store is None:
+            raise NotImplementedError(
+                f"{type(self).__name__} in unindexed streaming mode does not support indexed reads."
+            )
+        features_desc = self._features_description()
+        scenarios = [
+            self._parse_single_record(raw_payload, features_desc)
+            for raw_payload in store.read_payloads(rows)
+        ]
+        if not scenarios:
+            return {}, ()
+        numeric_keys = self._numeric_keys_for(scenarios[0])
+        columns = {
+            key: np.stack([np.asarray(s[key]) for s in scenarios], axis=0) for key in numeric_keys
+        }
+        prov = tuple(
+            {"scenario_id": self._decode_scenario_id(s), "split": self.config.split}
+            for s in scenarios
+        )
+        return columns, prov
+
+    def read_with_provenance(
+        self,
+        indices: ArrayLike,
+        *,
+        epochs: ArrayLike = 0,
+        contiguous: bool = False,
+    ) -> tuple[Batch, Provenance]:
+        """Read host ``Batch`` and per-record provenance once."""
+        words = record_words(indices)
+        rows = host_rows(words, len(self))
+        if contiguous and len(rows):
+            words = run_words(rows)
+        if self._scenarios:
+            batch = read_host_batch(
+                self._ensure_indexed_cache(),
+                len(self._scenarios),
+                words,
+                epochs=epochs,
+                contiguous=contiguous,
+            )
+            prov: Provenance = tuple(
+                {"scenario_id": self.scenario_id_for(int(row)), "split": self.config.split}
+                for row in rows
+            )
+            return batch, prov
+        if self._stream.tfrecord_store is not None:
+            columns, prov = self._read_indexed_streaming_rows(rows)
+            return named_batch(columns, words, epochs), prov
+        raise NotImplementedError(
+            f"{type(self).__name__} in unindexed streaming mode does not support indexed reads."
+        )
 
     def get_batch(
         self,
-        batch_size: int,
-        key: None = None,
-    ) -> list[Element]:
-        """Get a sequential batch of scenario Elements in eager mode."""
-        del key
-        batch = []
-        for _ in range(batch_size):
-            if self._current_idx >= len(self._scenarios):
-                break
-            elem = self._scenario_to_element(self._current_idx, self._scenarios[self._current_idx])
-            batch.append(elem)
-            self._current_idx += 1
-        return batch
+        indices: ArrayLike,
+        *,
+        epochs: ArrayLike = 0,
+        contiguous: bool = False,
+    ) -> Batch:
+        """Stateless indexed host batch read implementing ``datarax`` ``IndexedHostRead``."""
+        return self.read_with_provenance(indices, epochs=epochs, contiguous=contiguous)[0]
+
+    def provenance(self, indices: ArrayLike) -> Provenance:
+        """Return per-record host metadata mappings for ``indices``."""
+        if self._scenarios:
+            words = record_words(indices)
+            rows = host_rows(words, len(self._scenarios))
+            return tuple(
+                {"scenario_id": self.scenario_id_for(int(row)), "split": self.config.split}
+                for row in rows
+            )
+        return self.read_with_provenance(indices)[1]
 
     def supports_indexed_access(self) -> bool:
-        """Whether random-access ``get_batch_at`` is available."""
-        return len(self._scenarios) > 0 or self.config.mode == DatasetMode.EAGER
+        """Whether random-access indexed reads are available."""
+        return (
+            len(self._scenarios) > 0
+            or self._stream.tfrecord_store is not None
+            or self.config.mode == DatasetMode.EAGER
+        )
 
     def _numeric_scenario_keys(self) -> list[str]:
         """Return scenario dict keys holding numeric arrays (JAX-traceable)."""
-        return [
-            key
-            for key, value in self._scenarios[0].items()
-            if np.asarray(value).dtype.kind not in "OSU"
-        ]
+        return self._numeric_keys_for(self._scenarios[0])
 
     def _ensure_indexed_cache(self) -> dict[str, np.ndarray]:
         """Build once and return the key -> stacked-array cache."""
@@ -766,6 +1015,23 @@ class WODSource(DataSourceModule):
                 for key in self._numeric_scenario_keys()
             }
         return self._indexed_cache
+
+    def get_records(self, indices: jax.Array) -> dict[str, jax.Array]:
+        """Stateless JAX-traceable gather of numeric scenario columns at ``indices``."""
+        if not self._scenarios:
+            raise NotImplementedError(
+                f"{type(self).__name__} only supports traced get_records() in eager mode; "
+                "use Pipeline host iteration or datarax.pipeline.materialize() for TFRecord shards."
+            )
+        stacked = self._ensure_indexed_cache()
+        rows = low_words(indices, len(self._scenarios))
+        if isinstance(rows, Tracer):
+            return {
+                key_name: jnp.take(jnp.asarray(value), rows, axis=0)
+                for key_name, value in stacked.items()
+            }
+        host_idx = np.asarray(rows)
+        return {key_name: jnp.asarray(value[host_idx]) for key_name, value in stacked.items()}
 
     def get_batch_at(
         self,
@@ -780,24 +1046,14 @@ class WODSource(DataSourceModule):
                 f"{type(self).__name__} in streaming mode does not support indexed "
                 "batch access; use eager mode or the iterator path."
             )
-        if not self._scenarios:
+        total = len(self)
+        if total == 0:
             raise ValueError("WODSource is empty; get_batch_at has nothing to serve.")
-
-        stacked = self._ensure_indexed_cache()
-        indices = resolve_wrapped_indices(
-            start,
-            size,
-            len(self._scenarios),
-            key=None,
-        )
-        rows = low_words(indices, len(self._scenarios))
-        if isinstance(rows, Tracer):
-            return {
-                key_name: jnp.take(jnp.asarray(value), rows, axis=0)
-                for key_name, value in stacked.items()
-            }
-        host_rows = np.asarray(rows)
-        return {key_name: jnp.asarray(value[host_rows]) for key_name, value in stacked.items()}
+        indices = resolve_wrapped_indices(start, size, total, key=None)
+        if self._scenarios:
+            return self.get_records(indices)
+        batch = self.get_batch(indices)
+        return {key_name: jnp.asarray(value) for key_name, value in batch.data.items()}
 
     def element_spec(self) -> dict[str, jax.ShapeDtypeStruct]:
         """Return a per-element shape/dtype contract for downstream consumers."""
@@ -806,11 +1062,19 @@ class WODSource(DataSourceModule):
                 f"{type(self).__name__} in streaming mode cannot derive element_spec "
                 "without materializing a record; use eager mode."
             )
-        if not self._scenarios:
+        if len(self) == 0:
             raise ValueError("WODSource is empty; element_spec cannot be inferred.")
-        sample = self._scenarios[0]
+        if self._scenarios:
+            sample = self._scenarios[0]
+        else:
+            store = self._stream.tfrecord_store
+            if store is None:
+                msg = "WODSource has no indexed TFRecord store; element_spec cannot be inferred."
+                raise RuntimeError(msg)
+            raw0 = store.read_payloads(np.asarray([0], dtype=np.int64))[0]
+            sample = self._parse_single_record(raw0, self._features_description())
         return device_spec(
-            {key: array_to_spec(sample[key]) for key in self._numeric_scenario_keys()}
+            {key: array_to_spec(sample[key]) for key in self._numeric_keys_for(sample)}
         )
 
     def get_by_scenario_id(self, scenario_id: str | bytes) -> Element | None:
@@ -833,6 +1097,6 @@ class WODSource(DataSourceModule):
             f"WODSource("
             f"split={self.config.split}, "
             f"mode={self.config.mode}, "
-            f"scenarios={len(self._scenarios)}, "
+            f"scenarios={len(self)}, "
             f"epoch={self.epoch.get_value()})"
         )
