@@ -17,14 +17,17 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from datarax.core.block_order import BlockOrder, buffer_bytes
 from datarax.core.data_source import (
     has_indexed_host_read,
     HostRead,
     IndexedHostReadWithProvenance,
     RecordIdentity,
     SourceIdentified,
+    StreamHostRead,
 )
 from datarax.core.element_batch import Batch, Element
+from datarax.core.host_resources import HostResources
 from datarax.core.index_words import low_words, to_words
 from datarax.pipeline import materialize, Pipeline
 from datarax.sources import StreamingDiskSource
@@ -674,16 +677,18 @@ class TestWODSourceDataraxMaterialization:
         assert sum(b.batch_size for b in pipe) == 4
 
     def test_streaming_gzip_tfrecord_falls_back_to_stream_ids(self, tmp_path: Path) -> None:
-        """Streaming GZIP TFRecords stay sequential STREAM_IDS without error."""
+        """Streaming GZIP TFRecords satisfy StreamHostRead and run through Pipeline."""
         from tests.adapters.test_wod_decoupling import (
             _write_synthetic_wod_tfrecord,  # pyright: ignore[reportPrivateUsage]
         )
 
         raw_shard = tmp_path / "raw.tfrecord"
         _write_synthetic_wod_tfrecord(raw_shard)
-        shard = tmp_path / "validation" / "part-00000.tfrecord.gz"
-        shard.parent.mkdir(parents=True, exist_ok=True)
-        shard.write_bytes(gzip.compress(raw_shard.read_bytes()))
+        val_dir = tmp_path / "validation"
+        val_dir.mkdir(parents=True, exist_ok=True)
+        for idx in range(2):
+            shard = val_dir / f"part-{idx:05d}.tfrecord.gz"
+            shard.write_bytes(gzip.compress(raw_shard.read_bytes()))
 
         source = WODSource(
             WODSourceConfig(
@@ -696,6 +701,110 @@ class TestWODSourceDataraxMaterialization:
         )
         assert source.record_identity is RecordIdentity.STREAM_IDS
         assert source.supports_indexed_access() is False
+        assert isinstance(source, StreamHostRead)
+
+        spec = source.element_spec()
+        assert "state/all/x" in spec
+        assert source.element_spec() is spec
+
+        # Resumable StreamBatches iterator roundtrips state cleanly.
+        it = source.iter_batches(batch_size=2, num_passes=1, with_provenance=True)
+        first_batch, first_prov = next(it)
+        assert first_batch.batch_size == 2
+        assert len(first_prov) == 2
+        saved_state = it.get_state()
+        it_resumed = source.iter_batches(batch_size=2, num_passes=1, with_provenance=True)
+        it_resumed.set_state(saved_state)
+        second_batch, _ = next(it_resumed)
+        assert second_batch.batch_size == 2
+        it.close()
+        it_resumed.close()
+
+        # Runs end-to-end through datarax Pipeline with shuffle enabled.
+        pipe = Pipeline(source=source, stages=[], batch_size=2, rngs=nnx.Rngs(3), shuffle=True)
+        batches = list(pipe)
+        assert len(batches) == 2
+        assert sum(b.batch_size for b in batches) == 4
+
         elems = list(source)
-        assert len(elems) == 2
+        assert len(elems) == 4
         assert source.scenario_id_for(0) == "tf_free_scene_0"
+
+    def test_indexed_streaming_protocols_spec_cache_working_bytes_traced_reads_and_workers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Indexed streaming TFRecords cache element_spec, budget RAM, trace reads, and pickle."""
+        from tests.adapters.test_wod_decoupling import (
+            _write_synthetic_wod_tfrecord,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        val_dir = tmp_path / "validation"
+        val_dir.mkdir(parents=True, exist_ok=True)
+        _write_synthetic_wod_tfrecord(val_dir / "part-00000.tfrecord")
+        _write_synthetic_wod_tfrecord(val_dir / "part-00001.tfrecord")
+
+        source = WODSource(
+            WODSourceConfig(
+                wod_path=str(tmp_path),
+                split="val",
+                mode=DatasetMode.STREAMING,
+                max_agents=4,
+                max_num_rg_points=16,
+            )
+        )
+        store = source._stream.tfrecord_store  # pyright: ignore[reportPrivateUsage]
+        assert store is not None
+
+        # element_spec() probes shard 0 once and caches the result.
+        read_calls = 0
+        orig_read_payloads = type(store).read_payloads
+
+        def spy_read_payloads(self_store: Any, rows: np.ndarray) -> list[bytes]:
+            nonlocal read_calls
+            read_calls += 1
+            return orig_read_payloads(self_store, rows)
+
+        monkeypatch.setattr(type(store), "read_payloads", spy_read_payloads)
+        spec_1 = source.element_spec()
+        spec_2 = source.element_spec()
+        spec_3 = source.element_spec()
+        assert spec_1 is spec_2 is spec_3
+        assert read_calls == 1
+        monkeypatch.undo()
+
+        # order_working_bytes matches datarax buffer_bytes exactly.
+        order = BlockOrder(block_size=2, blocks_per_buffer=2)
+        expected_rec_bytes = sum(
+            int(np.prod(leaf.shape)) * np.dtype(leaf.dtype).itemsize for leaf in spec_1.values()
+        )
+        assert source.order_working_bytes(order) == buffer_bytes(
+            order, len(source), expected_rec_bytes
+        )
+        assert source.order_working_bytes(order) > 0
+
+        # Traced get_records and get_batch_at work under jax.jit with stop_gradient.
+        words = to_words(np.array([3, 1], dtype=np.int64))
+        jitted_records = jax.jit(source.get_records)(jnp.asarray(words))
+        eager_batch = source.get_batch(words)
+        np.testing.assert_allclose(
+            np.asarray(jitted_records["state/all/x"]),
+            eager_batch.data["state/all/x"],
+        )
+        jitted_window = jax.jit(lambda start: source.get_batch_at(start, 2))(jnp.int32(1))
+        assert jitted_window["state/all/x"].shape[0] == 2
+
+        # Multi-process materialize(..., host_resources=...) exercises source pickling.
+        copy_dir = tmp_path / "worker_copy"
+        resources = HostResources(
+            ram_budget_bytes=4 * 1024**3,
+            max_workers=2,
+            worker_bytes=256 * 1024**2,
+        )
+        disk_source = materialize(
+            source,
+            directory=copy_dir,
+            host_resources=resources,
+            unit_records=2,
+        )
+        assert isinstance(disk_source, StreamingDiskSource)
+        assert len(disk_source) == 4

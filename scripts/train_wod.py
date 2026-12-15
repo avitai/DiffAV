@@ -34,6 +34,10 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
+from datarax.core.data_source import RecordIdentity
+from datarax.core.element_batch import Element
+from datarax.core.index_words import to_words
+from datarax.pipeline import materialize
 from dotenv import load_dotenv
 from flax import nnx
 
@@ -96,15 +100,41 @@ def _build_model(args: argparse.Namespace, rngs: nnx.Rngs) -> MapConditionedTraj
     return build_map_conditioned_model(spec, rngs=rngs)
 
 
+def _flatten_nested_dict(mapping: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+    """Flatten ``datarax`` decoded-copy nested dicts back to ``'/'``-delimited WOD keys."""
+    flat: dict[str, Any] = {}
+    for key, value in mapping.items():
+        full_key = f"{prefix}/{key}" if prefix else key
+        if isinstance(value, dict):
+            flat.update(_flatten_nested_dict(value, full_key))
+        else:
+            flat[full_key] = value
+    return flat
+
+
+def _iter_source_elements(source: WODSource, cache_dir: Path | None) -> Iterator[Element]:
+    """Yield WOD ``Element``s directly or from an optional ``datarax`` decoded disk copy."""
+    if cache_dir is not None and source.record_identity is RecordIdentity.INDEXED:
+        disk_source = materialize(source, directory=cache_dir)
+        for idx in range(len(disk_source)):
+            words = to_words(np.asarray([idx], dtype=np.int64))
+            batch = disk_source.get_batch(words)
+            flat = {k: v[0] for k, v in _flatten_nested_dict(dict(batch.data)).items()}
+            yield Element(data=flat, state={}, index=words[0])
+        return
+    yield from source
+
+
 def _load_scenarios(
     source: WODSource, norm: AgentNormalizationOperator, args: argparse.Namespace
 ) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Stream, ego-normalize, and extract usable scenarios into host arrays.
 
-    WOD scenes are roadgraph-heavy (~1.5 MB each), so they are streamed from
-    the TFRecords and kept as host ``numpy`` — never pre-stacked onto the
-    device — and each training batch is moved to the GPU per step. The scenario
-    count is capped by ``--max-scenarios`` to bound host memory.
+    WOD scenes are roadgraph-heavy (~1.5 MB each), so they are decoded one at a
+    time on host (or read from a ``--cache-dir`` memory-mapped decoded copy via
+    :func:`datarax.pipeline.materialize`) and stacked into host ``numpy`` arrays
+    bounded by ``--max-scenarios``. The caller then moves that bounded working
+    set onto the device once so per-step batching is an on-device gather.
 
     Returns ``(batched_scene, trajectories, validity, reference_pose, agent_rows)``
     stacked along a leading scenario axis.
@@ -115,7 +145,7 @@ def _load_scenarios(
     validities: list[np.ndarray] = []
     reference_poses: list[np.ndarray] = []
     rows: list[np.ndarray] = []
-    for index, element in enumerate(source):
+    for index, element in enumerate(_iter_source_elements(source, args.cache_dir)):
         if 0 < limit <= index:
             break
         normalized = dict(norm.apply(element).data)
@@ -240,7 +270,13 @@ def main(argv: list[str] | None = None) -> int:
         "--max-scenarios",
         type=int,
         default=8_000,
-        help="host-RAM cap on streamed scenarios (0 = all; bounded by RAM)",
+        help="working-set cap on streamed scenarios before device staging (0 = all)",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="optional directory for a datarax.pipeline.materialize() decoded disk copy",
     )
     parser.add_argument(
         "--val-scenes", type=int, default=32, help="held-out validation scenes (0 disables)"
