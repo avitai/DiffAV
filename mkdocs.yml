@@ -225,6 +225,7 @@ nav:
       - Models:
           - factorized_backbone: api/models/factorized_backbone.md
           - trajectory_diffusion: api/models/trajectory_diffusion.md
+          - trajectory_flow: api/models/trajectory_flow.md
           - checkpointing: api/models/checkpointing.md
           - trainer: api/models/trainer.md
       - Planners:
@@ -240,6 +241,7 @@ nav:
           - rewards: api/alignment/rewards.md
           - preferences: api/alignment/preferences.md
           - dpo_trainer: api/alignment/dpo_trainer.md
+          - flow_grpo_steering: api/alignment/flow_grpo_steering.md
           - scenario_steering: api/alignment/scenario_steering.md
           - steering_spine: api/alignment/steering_spine.md
           - weight_soup: api/alignment/weight_soup.md
