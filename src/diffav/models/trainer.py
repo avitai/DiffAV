@@ -184,15 +184,81 @@ class TrainingMetrics:
     profile: StepProfile = field(default_factory=StepProfile)
 
 
+def _make_scanned_epoch_runner(
+    step_fn: Callable[..., tuple[jax.Array, dict[str, jax.Array]]],
+) -> Callable[..., dict[str, jax.Array]]:
+    """Build a cached ``@nnx.jit`` scanned-epoch runner over ``(model, optimizer)`` state."""
+
+    @nnx.jit
+    def _run_scanned_epoch(
+        model: TrajectoryDiffusionModel,
+        optimizer: nnx.Optimizer[Any],
+        trajectories_batches: jax.Array,
+        scene_context_batches: jax.Array,
+        key: jax.Array,
+        epoch: jax.Array,
+        road_edges: RoadEdges | None,
+        valid_mask_batches: jax.Array | None,
+    ) -> dict[str, jax.Array]:
+        graphdef, variables, static = nnx.split((model, optimizer), nnx.Variable, ...)
+        step_indices = jnp.arange(trajectories_batches.shape[0], dtype=jnp.int32)
+
+        def _scan_body(
+            curr_vars: nnx.State[Any, Any],
+            inputs: tuple[jax.Array, jax.Array, jax.Array, jax.Array | None],
+        ) -> tuple[
+            nnx.State[Any, Any],
+            tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+        ]:
+            idx, traj_b, ctx_b, mask_b = inputs
+            step_model, step_opt = nnx.merge(graphdef, curr_vars, static)
+            step_key = jax.random.fold_in(key, idx)
+            loss, aux = step_fn(
+                step_model,
+                step_opt,
+                traj_b,
+                ctx_b,
+                step_key,
+                epoch,
+                road_edges,
+                mask_b,
+            )
+            _, next_vars, _ = nnx.split((step_model, step_opt), nnx.Variable, ...)
+            return next_vars, (
+                loss,
+                aux["diffusion_loss"],
+                aux["physics_loss"],
+                aux["grad_norm"],
+                aux["has_nan"],
+            )
+
+        final_vars, (losses, diff_losses, phys_losses, grad_norms, nans) = jax.lax.scan(
+            _scan_body,
+            variables,
+            (step_indices, trajectories_batches, scene_context_batches, valid_mask_batches),
+        )
+        nnx.update((model, optimizer), final_vars)
+        return {
+            "total_loss": jnp.mean(losses),
+            "diffusion_loss": jnp.mean(diff_losses),
+            "physics_loss": jnp.mean(phys_losses),
+            "grad_norm": jnp.mean(grad_norms),
+            "any_nan": jnp.any(nans),
+        }
+
+    return _run_scanned_epoch
+
+
 class _TrainerCounters:
-    """Mutable step, epoch, and cached FLOP bookkeeping for TrajectoryTrainer."""
+    """Mutable step, epoch, cached FLOP, and compiled scan bookkeeping for TrajectoryTrainer."""
 
-    __slots__ = ("epoch", "flops_per_step", "step")
+    __slots__ = ("epoch", "flops_per_step", "scanned_epoch_fn", "step")
 
-    def __init__(self) -> None:
+    def __init__(self, scanned_epoch_fn: Callable[..., dict[str, jax.Array]]) -> None:
         self.step: int = 0
         self.epoch: int = 0
         self.flops_per_step: float | None = None
+        self.scanned_epoch_fn = scanned_epoch_fn
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -301,8 +367,8 @@ class TrajectoryTrainer:
         self._jitted_step = nnx.jit(self.compute_train_step)
         self._sharded_mesh: jax.sharding.Mesh | None = None
 
-        # Internal step/epoch/FLOP counters
-        self._counters = _TrainerCounters()
+        # Internal step/epoch/FLOP counters and cached compiled scanned-epoch runner
+        self._counters = _TrainerCounters(_make_scanned_epoch_runner(self.compute_train_step))
 
     def __enter__(self) -> Self:
         """Enter the trainer context manager."""
@@ -837,62 +903,20 @@ class TrajectoryTrainer:
                 "any_nan": jnp.asarray(False),
             }
 
-        epoch = self._counters.epoch
-        graphdef, variables, static = nnx.split((self.model, self.optimizer), nnx.Variable, ...)
-        step_indices = jnp.arange(num_batches, dtype=jnp.int32)
-
-        def _scan_body(
-            curr_vars: nnx.State[Any, Any],
-            inputs: tuple[jax.Array, jax.Array, jax.Array, jax.Array | None],
-        ) -> tuple[
-            nnx.State[Any, Any], tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]
-        ]:
-            idx, traj_b, ctx_b, mask_b = inputs
-            step_model, step_opt = nnx.merge(graphdef, curr_vars, static)
-            step_key = jax.random.fold_in(key, idx)
-            loss, aux = self.compute_train_step(
-                step_model,
-                step_opt,
-                traj_b,
-                ctx_b,
-                step_key,
-                epoch,
-                road_edges,
-                mask_b,
-            )
-            _, next_vars, _ = nnx.split((step_model, step_opt), nnx.Variable, ...)
-            return next_vars, (
-                loss,
-                aux["diffusion_loss"],
-                aux["physics_loss"],
-                aux["grad_norm"],
-                aux["has_nan"],
-            )
-
-        @jax.jit
-        def _run_scan(
-            init_vars: nnx.State[Any, Any],
-            trajs: jax.Array,
-            ctxs: jax.Array,
-            masks: jax.Array | None,
-        ) -> tuple[
-            nnx.State[Any, Any], tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]
-        ]:
-            return jax.lax.scan(_scan_body, init_vars, (step_indices, trajs, ctxs, masks))
-
-        final_vars, (losses, diff_losses, phys_losses, grad_norms, nans) = _run_scan(
-            variables, trajectories_batches, scene_context_batches, valid_mask_batches
+        epoch_arr = jnp.asarray(self._counters.epoch, dtype=jnp.int32)
+        summary = self._counters.scanned_epoch_fn(
+            self.model,
+            self.optimizer,
+            trajectories_batches,
+            scene_context_batches,
+            key,
+            epoch_arr,
+            road_edges,
+            valid_mask_batches,
         )
-        nnx.update((self.model, self.optimizer), final_vars)
         self._counters.step += num_batches
         self._counters.epoch += 1
-        return {
-            "total_loss": jnp.mean(losses),
-            "diffusion_loss": jnp.mean(diff_losses),
-            "physics_loss": jnp.mean(phys_losses),
-            "grad_norm": jnp.mean(grad_norms),
-            "any_nan": jnp.any(nans),
-        }
+        return summary
 
     def train(
         self,

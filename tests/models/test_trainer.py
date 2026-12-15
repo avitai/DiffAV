@@ -1009,3 +1009,32 @@ class TestPhysicsAlphaBarAnnealing:
         empty = t_scan.train_epoch_scanned(traj_batches[:0], ctx_batches[:0], key=key)
         assert float(empty["total_loss"]) == 0.0
         assert not bool(empty["any_nan"])
+
+    def test_train_epoch_scanned_compiles_once_across_epochs(self) -> None:
+        """Repeated train_epoch_scanned calls reuse one compiled XLA executable."""
+        traj, ctx = _sample_data()
+        traj_batches = jnp.stack([traj, traj + 0.1], axis=0)
+        ctx_batches = jnp.stack([ctx, ctx], axis=0)
+
+        trainer = TrajectoryTrainer(_make_model(), TrainerConfig())
+        trace_count = 0
+        orig_step = trainer.compute_train_step
+
+        def counting_step(*args: Any, **kwargs: Any) -> tuple[jax.Array, dict[str, jax.Array]]:
+            nonlocal trace_count
+            trace_count += 1
+            return orig_step(*args, **kwargs)
+
+        from diffav.models.trainer import (
+            _make_scanned_epoch_runner,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        trainer._counters.scanned_epoch_fn = _make_scanned_epoch_runner(counting_step)  # pyright: ignore[reportPrivateUsage]
+        s1 = trainer.train_epoch_scanned(traj_batches, ctx_batches, key=jax.random.key(1))
+        traces_after_epoch_1 = trace_count
+        s2 = trainer.train_epoch_scanned(traj_batches, ctx_batches, key=jax.random.key(2))
+
+        assert bool(jnp.isfinite(s1["total_loss"]))
+        assert bool(jnp.isfinite(s2["total_loss"]))
+        assert traces_after_epoch_1 == 1
+        assert trace_count == 1
