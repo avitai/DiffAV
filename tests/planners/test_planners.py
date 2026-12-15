@@ -644,3 +644,59 @@ class TestCBFQPAndPiecewiseJerkAndMRM:
         assert (
             float(action.acceleration) < 0.0 or abs(float(action.planned_trajectory[-1, 1])) > 0.5
         )
+
+    def test_planner_primitives_double_where_block_masked_nan_gradients(self) -> None:
+        """IDM, CBF-QP, and Pure Pursuit must keep ego gradients finite with masked NaN inputs."""
+        from diffav.planners.idm import idm_acceleration
+        from diffav.planners.protocol import pure_pursuit_steering
+
+        ego = jnp.array([0.0, 0.0, 0.0, 10.0], dtype=jnp.float32)
+        nan_agents = jnp.array([[jnp.nan, jnp.nan, jnp.nan, jnp.nan]], dtype=jnp.float32)
+        agent_invalid = jnp.array([False])
+
+        g_idm = jax.grad(
+            lambda e: idm_acceleration(e, nan_agents, agent_invalid, config=IDMConfig())
+        )(ego)
+        assert bool(jnp.all(jnp.isfinite(g_idm)))
+
+        g_cbf = jax.grad(
+            lambda e: sum(
+                cbf_qp_safety_filter(
+                    jnp.asarray(0.5, dtype=jnp.float32),
+                    jnp.asarray(0.0, dtype=jnp.float32),
+                    e,
+                    nan_agents,
+                    agent_invalid,
+                    config=CBFShieldConfig(),
+                )[:2]
+            )
+        )(ego)
+        assert bool(jnp.all(jnp.isfinite(g_cbf)))
+
+        wps = jnp.array([[jnp.nan, jnp.nan], [10.0, 1.0], [20.0, 1.0]], dtype=jnp.float32)
+        wmask = jnp.array([False, True, True])
+        g_pp = jax.grad(
+            lambda e: pure_pursuit_steering(
+                e,
+                wps,
+                wmask,
+                wheelbase=2.8,
+                lookahead_distance=8.0,
+                max_steering_angle=0.5,
+                lateral_offset=1.0,
+            )
+        )(ego)
+        assert bool(jnp.all(jnp.isfinite(g_pp)))
+
+        # All-invalid waypoints also preserve finite zero gradients.
+        g_pp_empty = jax.grad(
+            lambda e: pure_pursuit_steering(
+                e,
+                jnp.full((3, 2), jnp.nan, dtype=jnp.float32),
+                jnp.zeros((3,), dtype=bool),
+                wheelbase=2.8,
+                lookahead_distance=8.0,
+                max_steering_angle=0.5,
+            )
+        )(ego)
+        assert bool(jnp.all(jnp.isfinite(g_pp_empty)))

@@ -590,3 +590,36 @@ class TestRoundedBoxDistancesCore:
             centers[:1], headings[:1], rect_dims[:1], valid[:1], corner_rounding_factor=crf
         )
         assert float(solo[0]) > 1e5
+
+    def test_pairwise_collision_penalty_double_where_blocks_nan_gradients(self) -> None:
+        """Masked NaN rows must not leak NaN gradients into valid agents or global norm."""
+        from diffav.core.geometry import pairwise_collision_penalty
+
+        traj = jnp.zeros((3, 4, 4), dtype=jnp.float32)
+        traj = traj.at[1, :, 0].set(1.5).at[2, :, :].set(jnp.nan)
+        valid_mask = jnp.array(
+            [
+                [True, True, True, True],
+                [True, True, True, True],
+                [False, False, False, False],
+            ]
+        )
+
+        # Centre-distance mode
+        grad_centre = jax.grad(lambda t: pairwise_collision_penalty(t, 2.5, valid_mask=valid_mask))(
+            traj
+        )
+        assert bool(jnp.all(jnp.isfinite(grad_centre)))
+        np.testing.assert_array_equal(np.asarray(grad_centre[2]), np.zeros((4, 4)))
+        assert float(jnp.linalg.norm(grad_centre[0])) > 0.0
+
+        # Rounded-OBB mode (including NaN box dimensions on masked agent)
+        box_dims = jnp.array([[4.5, 2.0], [4.5, 2.0], [jnp.nan, jnp.nan]], dtype=jnp.float32)
+        grad_obb = jax.grad(
+            lambda t: pairwise_collision_penalty(
+                t, 2.5, valid_mask=valid_mask, box_dimensions=box_dims
+            )
+        )(traj)
+        assert bool(jnp.all(jnp.isfinite(grad_obb)))
+        np.testing.assert_array_equal(np.asarray(grad_obb[2]), np.zeros((4, 4)))
+        assert float(jnp.linalg.norm(grad_obb[0])) > 0.0

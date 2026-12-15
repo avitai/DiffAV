@@ -115,16 +115,19 @@ def _select_top_k_obstacles(
             jnp.zeros((1,), dtype=bool),
         )
 
+    valid = agent_valid.astype(bool)
+    zero = jnp.asarray(0.0, dtype=dtype)
+    safe_agents = jnp.where(valid[:, None], agent_states, zero)
     ego_p = ego_state[:2]
     ego_v = jnp.stack(
         [ego_state[3] * jnp.cos(ego_state[2]), ego_state[3] * jnp.sin(ego_state[2])],
         axis=0,
     )
-    obs_p = agent_states[:, :2]
+    obs_p = safe_agents[:, :2]
     obs_v = jnp.stack(
         [
-            agent_states[:, 3] * jnp.cos(agent_states[:, 2]),
-            agent_states[:, 3] * jnp.sin(agent_states[:, 2]),
+            safe_agents[:, 3] * jnp.cos(safe_agents[:, 2]),
+            safe_agents[:, 3] * jnp.sin(safe_agents[:, 2]),
         ],
         axis=-1,
     )
@@ -133,11 +136,15 @@ def _select_top_k_obstacles(
     h = jnp.sum(dp**2, axis=-1) - jnp.asarray(safe_distance_m**2, dtype=dtype)
     h_dot = 2.0 * jnp.sum(dp * dv, axis=-1)
 
-    valid = agent_valid.astype(bool)
     scores = jnp.where(valid, h + h_dot / k1, jnp.asarray(_INACTIVE_AGENT_SCORE, dtype=dtype))
     k = min(num_agents, max_constraints)
     _, top_idx = jax.lax.top_k(-scores, k)
-    return dp[top_idx], dv[top_idx], valid[top_idx]
+    active_k = valid[top_idx]
+    return (
+        jnp.where(active_k[:, None], dp[top_idx], zero),
+        jnp.where(active_k[:, None], dv[top_idx], zero),
+        active_k,
+    )
 
 
 def cbf_qp_safety_filter(

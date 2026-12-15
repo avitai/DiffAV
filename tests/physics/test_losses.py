@@ -409,3 +409,38 @@ class TestValidityAwarePhysics:
             traj
         )
         assert bool(jnp.all(jnp.isfinite(grad)))
+
+    def test_combined_physics_loss_double_where_blocks_masked_nan_gradients(self) -> None:
+        """All physics loss terms keep gradients finite and zero on masked NaN rows."""
+        from diffav.core.geometry import RoadEdges
+
+        loss_fn = DiffAVPhysicsLoss(
+            DiffAVPhysicsConfig(
+                kinematic_weight=1.0,
+                collision_weight=1.0,
+                road_boundary_weight=1.0,
+                momentum_variation_weight=1.0,
+                collision_threshold=3.0,
+            )
+        )
+        t = jnp.arange(6, dtype=jnp.float32) * 0.1
+        a0 = jnp.stack([5.0 * t, jnp.zeros_like(t), jnp.zeros_like(t), jnp.full_like(t, 5.0)], -1)
+        a1 = jnp.stack(
+            [1.5 + 5.0 * t, jnp.zeros_like(t), jnp.zeros_like(t), jnp.full_like(t, 5.0)], -1
+        )
+        a2 = jnp.full((6, 4), jnp.nan, dtype=jnp.float32)
+        traj = jnp.stack([a0, a1, a2], axis=0)
+        valid_mask = jnp.array([[True] * 6, [True] * 6, [False] * 6])
+        road_edges = RoadEdges(
+            polylines=jnp.array([[[0.0, -5.0, 0.0], [50.0, -5.0, 0.0]]], dtype=jnp.float32),
+            is_cyclic=jnp.array([False]),
+        )
+
+        grad = jax.grad(
+            lambda tr: loss_fn.compute_loss(
+                tr, epoch=0, road_edges=road_edges, valid_mask=valid_mask
+            )[0]
+        )(traj)
+        assert bool(jnp.all(jnp.isfinite(grad)))
+        np.testing.assert_array_equal(np.asarray(grad[2]), np.zeros((6, 4)))
+        assert float(jnp.linalg.norm(grad[:2])) > 0.0

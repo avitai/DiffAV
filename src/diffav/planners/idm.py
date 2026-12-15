@@ -97,24 +97,29 @@ def closest_lead_gap_and_speed(
             jnp.asarray(0.0, dtype=dtype),
             jnp.asarray(False),
         )
+    valid = agent_valid.astype(bool)
+    safe_agents = jnp.where(valid[:, None], agent_states, jnp.asarray(0.0, dtype=dtype))
     cos_h = jnp.cos(ego_state[2])
     sin_h = jnp.sin(ego_state[2])
-    dx = agent_states[:, 0] - ego_state[0]
-    dy = agent_states[:, 1] - ego_state[1]
+    dx = safe_agents[:, 0] - ego_state[0]
+    dy = safe_agents[:, 1] - ego_state[1]
     longitudinal = dx * cos_h + dy * sin_h
     lateral = -dx * sin_h + dy * cos_h
 
-    in_corridor = (
-        agent_valid.astype(bool) & (longitudinal > 0.0) & (jnp.abs(lateral) <= lateral_corridor_m)
-    )
+    in_corridor = valid & (longitudinal > 0.0) & (jnp.abs(lateral) <= lateral_corridor_m)
     has_lead = jnp.any(in_corridor)
-    masked_long = jnp.where(in_corridor, longitudinal, jnp.asarray(_NO_LEAD_GAP_M, dtype=dtype))
+    no_lead_gap = jnp.asarray(_NO_LEAD_GAP_M, dtype=dtype)
+    masked_long = jnp.where(in_corridor, longitudinal, no_lead_gap)
     lead_idx = jnp.argmin(masked_long)
 
     raw_gap = masked_long[lead_idx] - jnp.asarray(vehicle_length_m, dtype=dtype)
-    gap = jnp.maximum(raw_gap, jnp.asarray(0.25, dtype=dtype))
-    lead_heading = agent_states[lead_idx, 2]
-    lead_speed_along_ego = agent_states[lead_idx, 3] * jnp.cos(lead_heading - ego_state[2])
+    gap = jnp.where(has_lead, jnp.maximum(raw_gap, jnp.asarray(0.25, dtype=dtype)), no_lead_gap)
+    lead_heading = safe_agents[lead_idx, 2]
+    lead_speed_along_ego = jnp.where(
+        has_lead,
+        safe_agents[lead_idx, 3] * jnp.cos(lead_heading - ego_state[2]),
+        jnp.asarray(0.0, dtype=dtype),
+    )
     return gap, lead_speed_along_ego, has_lead
 
 

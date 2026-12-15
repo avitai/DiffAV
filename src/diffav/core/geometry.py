@@ -879,17 +879,27 @@ def pairwise_collision_penalty(
     Returns:
         Scalar non-negative collision penalty.
     """
-    positions = trajectories[:, :, :2]
-    num_agents = positions.shape[0]
+    num_agents = trajectories.shape[0]
     if num_agents < 2:
         return jnp.asarray(0.0, dtype=trajectories.dtype)
+
+    step_bool = valid_mask.astype(bool) if valid_mask is not None else None
+    safe_trajectories = (
+        jnp.where(step_bool[:, :, jnp.newaxis], trajectories, 0.0)
+        if step_bool is not None
+        else trajectories
+    )
+    positions = safe_trajectories[:, :, :2]
 
     if box_dimensions is None:
         diff = positions[:, jnp.newaxis, :, :] - positions[jnp.newaxis, :, :, :]
         dist = safe_norm(diff, axis=-1)
     else:
-        headings = trajectories[:, :, 2]
+        headings = safe_trajectories[:, :, 2]
         dims = jnp.asarray(box_dimensions, dtype=trajectories.dtype)
+        if step_bool is not None:
+            agent_valid = jnp.any(step_bool, axis=-1)
+            dims = jnp.where(agent_valid[:, jnp.newaxis], dims, jnp.asarray(1.0, dtype=dims.dtype))
         # vmap over time axis T: (T, N, 2) & (T, N) -> (T, N, N) -> (N, N, T).
         dist_t = jax.vmap(
             lambda pos_t, head_t: pairwise_rounded_box_distances(
@@ -905,11 +915,10 @@ def pairwise_collision_penalty(
     not_self = ~jnp.eye(num_agents, dtype=bool)[:, :, jnp.newaxis]
     penalty = jnp.where(not_self, penalty, 0.0)
 
-    if valid_mask is None:
+    if step_bool is None:
         denom = float(num_agents * (num_agents - 1) * positions.shape[1])
         return jnp.sum(penalty) / max(denom, 1.0)
 
-    step_bool = valid_mask.astype(bool)
     pair_bool = step_bool[:, jnp.newaxis, :] & step_bool[jnp.newaxis, :, :] & not_self
     pair_count = jnp.sum(pair_bool.astype(penalty.dtype))
     return safe_divide(jnp.sum(jnp.where(pair_bool, penalty, 0.0)), pair_count)

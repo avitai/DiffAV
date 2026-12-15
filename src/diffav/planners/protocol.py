@@ -214,23 +214,26 @@ def pure_pursuit_steering(
     ego_xy = ego_state[:2]
     heading = ego_state[2]
     valid = route_valid.astype(bool)
+    safe_waypoints = jnp.where(valid[:, None], route_waypoints, zero)
 
     if num_waypoints >= 2:
-        diffs = jnp.diff(route_waypoints, axis=0, append=route_waypoints[-1:])
-        last_diff = route_waypoints[-1:] - route_waypoints[-2:-1]
+        fwd_diffs = jnp.diff(safe_waypoints, axis=0, append=safe_waypoints[-1:])
+        fwd_valid = jnp.concatenate([valid[:-1] & valid[1:], jnp.array([False])])
+        bwd_diffs = jnp.diff(safe_waypoints, axis=0, prepend=safe_waypoints[:1])
+        bwd_valid = jnp.concatenate([jnp.array([False]), valid[:-1] & valid[1:]])
         tangents = jnp.where(
-            jnp.arange(num_waypoints)[:, None] == num_waypoints - 1,
-            last_diff,
-            diffs,
+            fwd_valid[:, None],
+            fwd_diffs,
+            jnp.where(bwd_valid[:, None], bwd_diffs, zero),
         )
         seg_norm = safe_norm(tangents, axis=-1, keepdims=True)
         unit_t = safe_divide(tangents, seg_norm, fill_value=0.0)
         left_normal = jnp.stack([-unit_t[:, 1], unit_t[:, 0]], axis=-1)
-        shifted_route = route_waypoints + jnp.asarray(lateral_offset, dtype=dtype) * left_normal
+        shifted_route = safe_waypoints + jnp.asarray(lateral_offset, dtype=dtype) * left_normal
     else:
-        shifted_route = route_waypoints
+        shifted_route = safe_waypoints
 
-    rel = shifted_route - ego_xy[None, :]
+    rel = jnp.where(valid[:, None], shifted_route - ego_xy[None, :], zero)
     cos_h = jnp.cos(heading)
     sin_h = jnp.sin(heading)
     local_x = rel[:, 0] * cos_h + rel[:, 1] * sin_h
@@ -244,10 +247,11 @@ def pure_pursuit_steering(
     use_ahead = jnp.any(ahead)
     idx = jnp.argmin(jnp.where(use_ahead, score, fallback_score))
 
-    target_x = local_x[idx]
-    target_y = local_y[idx]
+    has_valid = jnp.any(valid)
+    target_x = jnp.where(has_valid, local_x[idx], jnp.asarray(1.0, dtype=dtype))
+    target_y = jnp.where(has_valid, local_y[idx], zero)
     target_dist = jnp.maximum(safe_norm(jnp.stack([target_x, target_y])), 1.0)
     alpha = safe_atan2(target_y, target_x)
     steer = jnp.arctan(2.0 * wheelbase * jnp.sin(alpha) / target_dist)
     clipped = jnp.clip(steer, -max_steering_angle, max_steering_angle)
-    return jnp.where(jnp.any(valid), clipped, zero)
+    return jnp.where(has_valid, clipped, zero)
