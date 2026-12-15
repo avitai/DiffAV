@@ -25,6 +25,7 @@ from diffav.core.constants import WOD_STEP_DURATION_SECONDS
 from diffav.core.geometry import (
     mean_offroad_penalty,
     pairwise_collision_penalty,
+    pairwise_rounded_box_distances,
     wrap_angle,
 )
 from diffav.core.stl import Always, And, ApproxMethod, Eventually, minish, Predicate, STLFormula
@@ -321,6 +322,7 @@ def _build_stl_signal(
     *,
     approx_method: ApproxMethod = "true",
     temperature: float = _STL_SMOOTH_TEMP,
+    box_dimensions: jax.Array | None = None,
 ) -> jax.Array:
     """Assemble ``(num_agents, T, 6)`` STL trace ``[dx, dy, dh, speed, y, min_dist]``."""
     x = trajectories[..., 0]
@@ -333,8 +335,17 @@ def _build_stl_signal(
 
     num_agents = trajectories.shape[0]
     if num_agents >= 2:
-        xy = trajectories[..., :2]
-        pairwise = safe_norm(xy[:, None, :, :] - xy[None, :, :, :], axis=-1)
+        if box_dimensions is not None:
+            # Evaluate rounded-OBB signed clearances per timestep, then transpose to (A, A, T).
+            centers_t = jnp.swapaxes(trajectories[..., :2], 0, 1)  # (T, A, 2)
+            headings_t = jnp.swapaxes(heading, 0, 1)  # (T, A)
+            pairwise_t = jax.vmap(
+                lambda c_t, h_t: pairwise_rounded_box_distances(c_t, h_t, box_dimensions)
+            )(centers_t, headings_t)
+            pairwise = jnp.moveaxis(pairwise_t, 0, -1)
+        else:
+            xy = trajectories[..., :2]
+            pairwise = safe_norm(xy[:, None, :, :] - xy[None, :, :, :], axis=-1)
         not_self = ~jnp.eye(num_agents, dtype=bool)[:, :, None]
         min_dist = minish(
             pairwise,
@@ -420,6 +431,7 @@ def compute_scenario_reward(
     reference_speed: float,
     approx_method: ApproxMethod = "true",
     temperature: float = _STL_SMOOTH_TEMP,
+    box_dimensions: jax.Array | None = None,
 ) -> jax.Array:
     """Compute STL quantitative robustness reward in ``[-1.0, 1.0]``.
 
@@ -440,6 +452,9 @@ def compute_scenario_reward(
         reference_speed: Reference speed in m/s used to normalise progress and speed.
         approx_method: STL reduction mode (``"true"``, ``"softmax"``, or ``"logsumexp"``).
         temperature: Positive smoothing scale used when ``approx_method != "true"``.
+        box_dimensions: Optional per-agent ``[length, width]`` in metres
+            ``(num_agents, 2)`` enabling rounded-OBB clearance predicates instead
+            of centre-to-centre distances.
 
     Returns:
         Scalar reward in ``[-1.0, 1.0]``; higher indicates stronger STL satisfaction.
@@ -455,7 +470,12 @@ def compute_scenario_reward(
     num_steps = trajectories.shape[-2]
     horizon_progress = jnp.maximum(speed_ref * num_steps * WOD_STEP_DURATION_SECONDS, 1.0)
 
-    signal = _build_stl_signal(trajectories, approx_method=approx_method, temperature=temperature)
+    signal = _build_stl_signal(
+        trajectories,
+        approx_method=approx_method,
+        temperature=temperature,
+        box_dimensions=box_dimensions,
+    )
     formula = _scenario_stl_formula(scenario_enum, speed_ref, horizon_progress)
     trace_rob = formula.robustness(
         signal,

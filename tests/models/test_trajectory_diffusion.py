@@ -819,6 +819,23 @@ class TestGuidance:
         assert bool(jnp.all(jnp.isfinite(smooth_jvp)))
         assert not bool(jnp.allclose(smooth_jvp, plain_jvp))
 
+        # Mixed-batch vmap(grad) and grad(vmap) parity with one finite and one non-finite lane.
+        x_pos = jnp.full_like(x0, 2.0)
+        x_batch = jnp.stack([x_pos, x0])
+        guided_scalar = lambda x_in: jnp.sum(
+            model.p_sample_step(x_in, 1, ctx, key=key, guidance=bad_guidance)
+        )
+        g_vmap = jax.vmap(jax.grad(guided_scalar))(x_batch)
+        g_sum = jax.grad(lambda b: jnp.sum(jax.vmap(guided_scalar)(b)))(x_batch)
+        assert bool(jnp.all(jnp.isfinite(g_vmap)))
+        assert bool(jnp.all(jnp.isfinite(g_sum)))
+        assert_forward_error(
+            g_sum,
+            g_vmap,
+            condition=10.0,
+            what="mixed-lane guidance grad(vmap) vs vmap(grad)",
+        )
+
         # Mixed finite/non-finite batch under vmap(jvp) and vmap(grad) keeps all lanes finite.
         x_batch = jnp.stack([jnp.full_like(x0, 2.0), x0], axis=0)
         vmap_jvp = jax.vmap(

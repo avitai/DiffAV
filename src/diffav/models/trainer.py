@@ -800,6 +800,100 @@ class TrajectoryTrainer:
         self._counters.epoch += 1
         return metrics_list
 
+    def train_epoch_scanned(
+        self,
+        trajectories_batches: jax.Array,
+        scene_context_batches: jax.Array,
+        *,
+        key: jax.Array,
+        road_edges: RoadEdges | None = None,
+        valid_mask_batches: jax.Array | None = None,
+    ) -> dict[str, jax.Array]:
+        """Run a full epoch inside a single compiled ``jax.lax.scan`` with zero per-step host syncs.
+
+        Splits ``(self.model, self.optimizer)`` into pure ``nnx.Variable`` state once,
+        executes all ``num_batches`` steps inside one compiled XLA scan loop, and updates
+        the live model and optimizer in place on exit.
+
+        Args:
+            trajectories_batches: Stacked trajectory batches ``(num_batches, B, A, T, 4)``.
+            scene_context_batches: Stacked scene-context batches ``(num_batches, B, A, D)``.
+            key: Epoch PRNG key (folded per batch index inside the scan).
+            road_edges: Optional shared road-edge geometry for boundary losses.
+            valid_mask_batches: Optional validity masks ``(num_batches, B, A, T)``.
+
+        Returns:
+            Dictionary of device-resident epoch-mean scalar arrays (``total_loss``,
+            ``diffusion_loss``, ``physics_loss``, ``grad_norm``, ``any_nan``).
+        """
+        num_batches = int(trajectories_batches.shape[0])
+        if num_batches == 0:
+            zero = jnp.asarray(0.0, dtype=trajectories_batches.dtype)
+            return {
+                "total_loss": zero,
+                "diffusion_loss": zero,
+                "physics_loss": zero,
+                "grad_norm": zero,
+                "any_nan": jnp.asarray(False),
+            }
+
+        epoch = self._counters.epoch
+        graphdef, variables, static = nnx.split((self.model, self.optimizer), nnx.Variable, ...)
+        step_indices = jnp.arange(num_batches, dtype=jnp.int32)
+
+        def _scan_body(
+            curr_vars: nnx.State[Any, Any],
+            inputs: tuple[jax.Array, jax.Array, jax.Array, jax.Array | None],
+        ) -> tuple[
+            nnx.State[Any, Any], tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]
+        ]:
+            idx, traj_b, ctx_b, mask_b = inputs
+            step_model, step_opt = nnx.merge(graphdef, curr_vars, static)
+            step_key = jax.random.fold_in(key, idx)
+            loss, aux = self.compute_train_step(
+                step_model,
+                step_opt,
+                traj_b,
+                ctx_b,
+                step_key,
+                epoch,
+                road_edges,
+                mask_b,
+            )
+            _, next_vars, _ = nnx.split((step_model, step_opt), nnx.Variable, ...)
+            return next_vars, (
+                loss,
+                aux["diffusion_loss"],
+                aux["physics_loss"],
+                aux["grad_norm"],
+                aux["has_nan"],
+            )
+
+        @jax.jit
+        def _run_scan(
+            init_vars: nnx.State[Any, Any],
+            trajs: jax.Array,
+            ctxs: jax.Array,
+            masks: jax.Array | None,
+        ) -> tuple[
+            nnx.State[Any, Any], tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]
+        ]:
+            return jax.lax.scan(_scan_body, init_vars, (step_indices, trajs, ctxs, masks))
+
+        final_vars, (losses, diff_losses, phys_losses, grad_norms, nans) = _run_scan(
+            variables, trajectories_batches, scene_context_batches, valid_mask_batches
+        )
+        nnx.update((self.model, self.optimizer), final_vars)
+        self._counters.step += num_batches
+        self._counters.epoch += 1
+        return {
+            "total_loss": jnp.mean(losses),
+            "diffusion_loss": jnp.mean(diff_losses),
+            "physics_loss": jnp.mean(phys_losses),
+            "grad_norm": jnp.mean(grad_norms),
+            "any_nan": jnp.any(nans),
+        }
+
     def train(
         self,
         data_fn: Callable[[], Iterator[tuple[jax.Array, jax.Array]]],

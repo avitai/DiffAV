@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -38,6 +39,80 @@ from diffav.models.factorized_backbone import (
     FactorizedSceneBackboneConfig,
 )
 from diffav.models.sampling_utils import stratified_timestep
+
+
+def _clipped_potential_grad(
+    x0: jax.Array,
+    *,
+    potential_fn: Callable[[jax.Array], jax.Array],
+    grad_clip: float | None,
+) -> jax.Array:
+    """Evaluate potential gradient with optional global L2 norm clipping."""
+    ext = PotentialGuidanceExtension(
+        PotentialGuidanceConfig(
+            name="trajectory_guidance",
+            guidance_scale=1.0,
+            gradient_clip=None,
+        ),
+        potential_fn=lambda x_in, _ctx: potential_fn(x_in),
+    )
+    grad = ext.potential_grad(x0, {"sample": x0})
+    if grad_clip is not None:
+        grad_norm = safe_norm(grad.reshape(-1))
+        clip_val = jnp.asarray(grad_clip, dtype=grad.dtype)
+        over = grad_norm > clip_val
+        safe_denom = jnp.where(over, grad_norm, clip_val)
+        scale = jnp.where(over, safe_divide(clip_val, safe_denom), jnp.ones_like(grad_norm))
+        grad = grad * scale
+    return grad
+
+
+@partial(jax.custom_jvp, nondiff_argnums=(2, 3))
+def _guided_update(
+    x0: jax.Array,
+    scale: jax.Array,
+    potential_fn: Callable[[jax.Array], jax.Array],
+    grad_clip: float | None,
+) -> jax.Array:
+    """Apply fail-safe gradient ascent step ``x0 + scale * grad`` with finite guard."""
+    grad = _clipped_potential_grad(x0, potential_fn=potential_fn, grad_clip=grad_clip)
+    safe_grad = jnp.where(jnp.isfinite(grad), grad, jnp.zeros_like(grad))
+    guided = x0 + scale * safe_grad
+    ok = jnp.all(jnp.isfinite(grad)) & jnp.all(jnp.isfinite(guided))
+    return jnp.where(ok, guided, x0)
+
+
+def _guided_update_jvp(
+    potential_fn: Callable[[jax.Array], jax.Array],
+    grad_clip: float | None,
+    primals: tuple[jax.Array, jax.Array],
+    tangents: tuple[jax.Array, jax.Array],
+) -> tuple[jax.Array, jax.Array]:
+    """Single-evaluation linearized JVP with residual sanitization for ``vmap``+``grad``."""
+    x0, scale = primals
+    t_x0, t_scale = tangents
+    grad, lin_fn = jax.linearize(
+        lambda x_in: _clipped_potential_grad(x_in, potential_fn=potential_fn, grad_clip=grad_clip),
+        x0,
+    )
+    safe_grad = jnp.where(jnp.isfinite(grad), grad, jnp.zeros_like(grad))
+    guided = x0 + scale * safe_grad
+    ok = jnp.all(jnp.isfinite(grad)) & jnp.all(jnp.isfinite(guided))
+    out = jnp.where(ok, guided, x0)
+    safe_lin = jax.tree.map(
+        lambda leaf: (
+            jnp.where(ok & jnp.isfinite(leaf), leaf, jnp.zeros_like(leaf))
+            if isinstance(leaf, jax.Array) and jnp.issubdtype(leaf.dtype, jnp.inexact)
+            else leaf
+        ),
+        lin_fn,
+    )
+    t_grad = safe_lin(jnp.where(ok, t_x0, jnp.zeros_like(t_x0)))
+    t_delta = jnp.where(ok, t_scale * safe_grad + scale * t_grad, jnp.zeros_like(t_x0))
+    return out, t_x0 + t_delta
+
+
+_guided_update.defjvp(_guided_update_jvp)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -289,59 +364,14 @@ class TrajectoryDiffusionModel(nnx.Module):
         guidance: GuidanceSpec,
     ) -> jax.Array:
         """Apply artifex ``PotentialGuidanceExtension`` with optional global L2 gradient clip."""
-        ext = PotentialGuidanceExtension(
-            PotentialGuidanceConfig(
-                name="trajectory_guidance",
-                guidance_scale=guidance.scale,
-                gradient_clip=None,
-            ),
-            potential_fn=lambda x0, _ctx: guidance.reward_fn(self._denormalize_states(x0)),
-        )
-
-        def _clipped_grad(x0: jax.Array) -> jax.Array:
-            grad = ext.potential_grad(x0, {"sample": x0})
-            if guidance.grad_clip is not None:
-                grad_norm = safe_norm(grad.reshape(-1))
-                clip_val = jnp.asarray(guidance.grad_clip, dtype=grad.dtype)
-                over = grad_norm > clip_val
-                safe_denom = jnp.where(over, grad_norm, clip_val)
-                scale = jnp.where(over, safe_divide(clip_val, safe_denom), jnp.ones_like(grad_norm))
-                grad = grad * scale
-            return grad
-
-        @jax.custom_jvp
-        def _guided_update(x0: jax.Array, scale: jax.Array) -> jax.Array:
-            grad = _clipped_grad(x0)
-            safe_grad = jnp.where(jnp.isfinite(grad), grad, jnp.zeros_like(grad))
-            guided = x0 + scale * safe_grad
-            ok = jnp.all(jnp.isfinite(grad)) & jnp.all(jnp.isfinite(guided))
-            return jnp.where(ok, guided, x0)
-
-        def _guided_update_jvp(
-            primals: tuple[jax.Array, jax.Array],
-            tangents: tuple[jax.Array, jax.Array],
-        ) -> tuple[jax.Array, jax.Array]:
-            x0, scale = primals
-            t_x0, t_scale = tangents
-            grad = _clipped_grad(x0)
-            safe_grad = jnp.where(jnp.isfinite(grad), grad, jnp.zeros_like(grad))
-            guided = x0 + scale * safe_grad
-            ok = jnp.all(jnp.isfinite(grad)) & jnp.all(jnp.isfinite(guided))
-            out = jnp.where(ok, guided, x0)
-            t_grad = jax.lax.cond(
-                ok,
-                lambda _: jax.jvp(_clipped_grad, (x0,), (t_x0,))[1],
-                lambda _: jnp.zeros_like(t_x0),
-                None,
-            )
-            t_delta = jnp.where(ok, t_scale * safe_grad + scale * t_grad, jnp.zeros_like(t_x0))
-            return out, t_x0 + t_delta
-
-        _guided_update.defjvp(_guided_update_jvp)
-
         annealing = self.noise_schedule.alphas_cumprod[jnp.asarray(t)]
         step_scale = jnp.asarray(guidance.scale, dtype=x_0_pred.dtype) * annealing
-        return _guided_update(x_0_pred, step_scale)
+        return _guided_update(
+            x_0_pred,
+            step_scale,
+            lambda x0: guidance.reward_fn(self._denormalize_states(x0)),
+            guidance.grad_clip,
+        )
 
     def p_sample_step(
         self,
