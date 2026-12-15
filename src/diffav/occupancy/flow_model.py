@@ -91,7 +91,14 @@ class OccupancyFlowConfig:
         """Grid cell size in metres along the primary height axis (``grid_size_m / H``)."""
         return self.grid_size_m / self.grid_shape[0]
 
+    @property
+    def cell_sizes_m(self) -> tuple[float, float]:
+        """Per-axis grid cell spacings ``(dx, dy)`` in metres for ``(H, W)`` grids."""
+        grid_h, grid_w = self.grid_shape
+        return (self.grid_size_m / grid_h, self.grid_size_m / grid_w)
 
+
+@jax.tree_util.register_dataclass
 @dataclass(frozen=True, slots=True, kw_only=True)
 class OccupancyGrid:
     """Rasterized top-down occupancy grid for a single scene snapshot.
@@ -107,6 +114,7 @@ class OccupancyGrid:
     map_features: jax.Array
 
 
+@jax.tree_util.register_dataclass
 @dataclass(frozen=True, slots=True, kw_only=True)
 class OccupancyGridPrediction:
     """Predicted future occupancy grids and flow vectors.
