@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -63,6 +64,75 @@ from diffav.physics.losses import DiffAVPhysicsLoss
 
 
 logger = logging.getLogger(__name__)
+
+
+@partial(nnx.jit, static_argnames=("perturbation_steps", "context_dim"))
+def _run_adversarial_perturbation(
+    model: TrajectoryDiffusionModel,
+    base_phys: jax.Array,
+    sample_key: jax.Array,
+    step_size: jax.Array,
+    *,
+    perturbation_steps: int,
+    context_dim: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Run scanned Adam ascent on physical initial states with zero per-step host syncs."""
+    graphdef, model_state = nnx.split(model)
+    physics = DiffAVPhysicsLoss()
+    tx = optax.adam(step_size)
+    pad_cols = max(context_dim - 4, 0)
+
+    def _embed_physical(phys_state: jax.Array) -> jax.Array:
+        """Zero-pad physical ``[x, y, vx, vy]`` state to ``context_dim``."""
+        return jnp.pad(phys_state, ((0, 0), (0, pad_cols)))[:, :context_dim]
+
+    def _adversarial_objective(delta_phys: jax.Array) -> jax.Array:
+        """Physically regularised adversarial criticality objective."""
+        frozen_model = nnx.merge(graphdef, model_state)
+        pred = frozen_model.sample(_embed_physical(base_phys + delta_phys), key=sample_key)
+        _, components = physics.compute_loss(pred.trajectories, epoch=0)
+        stl_risk = compute_scenario_reward(
+            pred.trajectories,
+            ScenarioType.ADVERSARIAL,
+            reference_speed=10.0,
+            approx_method="softmax",
+        )
+        criticality = components["collision_loss"] + stl_risk
+        plausibility_penalty = 0.1 * components["kinematic_loss"] + 0.01 * jnp.mean(delta_phys**2)
+        return criticality - plausibility_penalty
+
+    val_and_grad = jax.value_and_grad(_adversarial_objective)
+
+    def _step(
+        carry: tuple[jax.Array, Any, jax.Array],
+        _: None,
+    ) -> tuple[tuple[jax.Array, Any, jax.Array], None]:
+        delta_phys, opt_state, halted = carry
+        loss_val, grad = val_and_grad(delta_phys)
+        safe_grad, has_nan = nan_safe_gradients(loss_val, grad)
+        new_halted = halted | has_nan
+        updates, next_opt_state = tx.update(-safe_grad, opt_state)
+        next_delta = cast(jax.Array, optax.apply_updates(delta_phys, updates))
+        kept_delta = jnp.where(new_halted, delta_phys, next_delta)
+        kept_opt = jax.tree.map(
+            lambda prev, nxt: (
+                jnp.where(new_halted, prev, nxt) if isinstance(prev, jax.Array) else prev
+            ),
+            opt_state,
+            next_opt_state,
+        )
+        return (kept_delta, kept_opt, new_halted), None
+
+    init_delta = jnp.zeros_like(base_phys)
+    init_opt = tx.init(init_delta)
+    (final_delta, _, halted), _ = jax.lax.scan(
+        _step,
+        (init_delta, init_opt, jnp.asarray(False)),
+        None,
+        length=perturbation_steps,
+    )
+    return final_delta, halted
+
 
 # ── density → agent count ──────────────────────────────────────────────────
 _DENSITY_AGENTS: dict[Density, int] = {Density.LOW: 2, Density.MEDIUM: 8, Density.HIGH: 16}
@@ -573,10 +643,6 @@ class ScenarioMiner:
         candidate_key, perturb_key = jax.random.split(key)
 
         physics = DiffAVPhysicsLoss()
-        # Plain Adam over the scenario perturbation ``delta``, not over model
-        # parameters, so no model-shaped builder applies.
-        tx = optax.adam(step_size)
-
         candidates = self.generate(
             scenario_type=ScenarioType.ADVERSARIAL,
             density=Density.MEDIUM,
@@ -584,56 +650,24 @@ class ScenarioMiner:
             key=candidate_key,
         )
         failure_cases: list[FailureCase] = []
-
-        graphdef, model_state = nnx.split(self.model)
         context_dim = self.config.context_dim
-
-        def _embed_physical(phys_state: jax.Array) -> jax.Array:
-            """Zero-pad physical ``[x, y, vx, vy]`` state to ``context_dim``."""
-            pad_cols = max(context_dim - 4, 0)
-            return jnp.pad(phys_state, ((0, 0), (0, pad_cols)))[:, :context_dim]
-
-        def _adversarial_objective(
-            delta_phys: jax.Array, base_phys: jax.Array, sample_key: jax.Array
-        ) -> jax.Array:
-            """Physically regularised adversarial criticality objective.
-
-            Maximises inter-agent collision risk and smooth STL adversarial
-            proximity while penalising world-model kinematic infeasibility and
-            large perturbations so mined scenes stay physically plausible.
-            """
-            frozen_model = nnx.merge(graphdef, model_state)
-            pred = frozen_model.sample(_embed_physical(base_phys + delta_phys), key=sample_key)
-            _, components = physics.compute_loss(pred.trajectories, epoch=0)
-            stl_risk = compute_scenario_reward(
-                pred.trajectories,
-                ScenarioType.ADVERSARIAL,
-                reference_speed=10.0,
-                approx_method="softmax",
-            )
-            criticality = components["collision_loss"] + stl_risk
-            plausibility_penalty = 0.1 * components["kinematic_loss"] + 0.01 * jnp.mean(
-                delta_phys**2
-            )
-            return criticality - plausibility_penalty
-
-        grad_fn = jax.jit(jax.value_and_grad(_adversarial_objective, argnums=0))
+        step_size_arr = jnp.asarray(step_size, dtype=jnp.float32)
 
         for index, candidate in enumerate(candidates):
             sample_key = jax.random.fold_in(perturb_key, index)
             base_ctx = _scene_to_context_array(candidate.context, context_dim)
             base_phys = base_ctx[:, :4]
-            delta_phys = jnp.zeros_like(base_phys)
-            opt_state = tx.init(delta_phys)
-
-            for _ in range(perturbation_steps):
-                loss_val, grad = grad_fn(delta_phys, base_phys, sample_key)
-                safe_grad, has_nan = nan_safe_gradients(loss_val, grad)
-                if bool(has_nan):
-                    logger.debug("NaN gradient in adversarial search — skipping step")
-                    break
-                updates, opt_state = tx.update(-safe_grad, opt_state)
-                delta_phys = cast(jax.Array, optax.apply_updates(delta_phys, updates))
+            if perturbation_steps > 0:
+                delta_phys, _ = _run_adversarial_perturbation(
+                    self.model,
+                    base_phys,
+                    sample_key,
+                    step_size_arr,
+                    perturbation_steps=perturbation_steps,
+                    context_dim=context_dim,
+                )
+            else:
+                delta_phys = jnp.zeros_like(base_phys)
 
             adv_phys = base_phys + delta_phys
             adv_states = tuple(
