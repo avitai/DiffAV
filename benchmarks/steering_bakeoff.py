@@ -39,7 +39,12 @@ from diffav.alignment.steering_spine import candidate_offroad_fractions
 from diffav.api.config import MinerConfig, Scenario
 from diffav.api.scenario_miner import create_scenario_miner
 from diffav.core.geometry import RoadEdges
-from diffav.evaluation.promotion import pareto_nondominated_indices
+from diffav.evaluation.promotion import (
+    CandidatePromotionReport,
+    ContinuousMetricSpec,
+    evaluate_candidate_promotion,
+    pareto_nondominated_indices,
+)
 from diffav.evaluation.wosac_metametric import (
     compute_metametric_features,
     sim_validity_from_log,
@@ -251,6 +256,70 @@ def pareto_front_cells(cells: list[BakeoffCell]) -> list[BakeoffCell]:
         higher_is_better=(True, True, False),
     )
     return [cells[idx] for idx in front_indices]
+
+
+def evaluate_bakeoff_promotion(
+    baseline_scores: dict[str, np.ndarray],
+    candidate_scores: dict[str, np.ndarray],
+    *,
+    adversariality_margin: float = 0.05,
+    realism_margin: float = 0.05,
+    feasibility_margin: float = 0.02,
+    num_resamples: int = 500,
+    seed: int = 0,
+) -> CandidatePromotionReport:
+    """Gate a steered candidate against an unsteered baseline on paired rollout scores.
+
+    Args:
+        baseline_scores: Paired per-rollout baseline arrays for ``"adversariality"``,
+            ``"realism"``, and ``"feasibility"``.
+        candidate_scores: Paired per-rollout candidate arrays matching ``baseline_scores``.
+        adversariality_margin: Non-inferiority margin on adversariality (higher is better).
+        realism_margin: Non-inferiority margin on WOSAC realism (higher is better).
+        feasibility_margin: Non-inferiority margin on off-road fraction (lower is better).
+        num_resamples: Number of bootstrap resamples for continuous promotion intervals.
+        seed: Deterministic seed for bootstrap key generation.
+
+    Returns:
+        Paired :class:`CandidatePromotionReport` with IUT promotion and Holm rollback decisions.
+    """
+    continuous_metrics = {
+        "adversariality": (
+            ContinuousMetricSpec(
+                name="adversariality",
+                margin=adversariality_margin,
+                higher_is_better=True,
+                num_resamples=num_resamples,
+            ),
+            candidate_scores["adversariality"],
+            baseline_scores["adversariality"],
+        ),
+        "realism": (
+            ContinuousMetricSpec(
+                name="realism",
+                margin=realism_margin,
+                higher_is_better=True,
+                num_resamples=num_resamples,
+            ),
+            candidate_scores["realism"],
+            baseline_scores["realism"],
+        ),
+        "feasibility": (
+            ContinuousMetricSpec(
+                name="feasibility",
+                margin=feasibility_margin,
+                higher_is_better=False,
+                num_resamples=num_resamples,
+            ),
+            candidate_scores["feasibility"],
+            baseline_scores["feasibility"],
+        ),
+    }
+    return evaluate_candidate_promotion(
+        binary_metrics={},
+        continuous_metrics=continuous_metrics,
+        key=jax.random.key(seed),
+    )
 
 
 def write_report(cells: list[BakeoffCell], output_dir: Path) -> Path:

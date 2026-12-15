@@ -181,6 +181,7 @@ nav:
           - Evaluation Pipeline: examples/evaluation/evaluation_pipeline.md
       - Advanced:
           - Occupancy Flow: examples/advanced/occupancy_flow.md
+          - Planners and Safety: examples/advanced/planners_and_safety.md
           - ScenarioMiner SDK: examples/advanced/scenario_miner.md
           - Sensor Simulation: examples/advanced/sensor_simulation.md
   - User Guide:

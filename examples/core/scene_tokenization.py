@@ -19,7 +19,7 @@ verifies end-to-end gradient flow and `nnx.jit` compilation.
 
 ## Learning Goals
 
-1. Run preprocessing operators on real WOD `Element` records using datarax 0.1.18
+1. Run preprocessing operators on real WOD `Element` records using datarax
 2. Encode agent, ego, map, LiDAR, and camera modalities into fixed-width tokens
 3. Compare `cross_attention`, `early`, and `additive` fusion strategies
 4. Verify end-to-end gradients and deterministic `nnx.jit` execution

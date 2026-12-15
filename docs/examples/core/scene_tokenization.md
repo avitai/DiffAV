@@ -1,6 +1,6 @@
 # Scene Tokenization
 
-> Ran in 24.7 s on 1 cpu (python 3.12.14, jax 0.11.1, substrax 0.1.45, diffav 0.1.2), from [`examples/core/scene_tokenization.py`](https://github.com/avitai/DiffAV/blob/main/examples/core/scene_tokenization.py) ([notebook](https://github.com/avitai/DiffAV/blob/main/examples/core/scene_tokenization.ipynb)). Run it from the repository root:
+> Ran in 26.0 s on 1 cpu (python 3.12.14, jax 0.11.1, substrax 0.1.45, diffav 0.1.2), from [`examples/core/scene_tokenization.py`](https://github.com/avitai/DiffAV/blob/main/examples/core/scene_tokenization.py) ([notebook](https://github.com/avitai/DiffAV/blob/main/examples/core/scene_tokenization.ipynb)). Run it from the repository root:
 
 ```bash
 source ./activate.sh
@@ -24,7 +24,7 @@ verifies end-to-end gradient flow and `nnx.jit` compilation.
 
 ## Learning Goals
 
-1. Run preprocessing operators on real WOD `Element` records using datarax 0.1.18
+1. Run preprocessing operators on real WOD `Element` records using datarax
 2. Encode agent, ego, map, LiDAR, and camera modalities into fixed-width tokens
 3. Compare `cross_attention`, `early`, and `additive` fusion strategies
 4. Verify end-to-end gradients and deterministic `nnx.jit` execution
@@ -262,12 +262,6 @@ if __name__ == "__main__":
 ```
 
     SDC x before/after norm: 2720.50 m -> 0.000000 m
-
-
-    <env>/lib/python3.12/site-packages/jax/_src/numpy/array_methods.py:125: UserWarning: Explicitly requested dtype int64 requested in astype is not available, and will be truncated to dtype int32. To enable more dtypes, set the jax_enable_x64 configuration option or the JAX_ENABLE_X64 shell environment variable. See https://github.com/jax-ml/jax#current-gotchas for more.
-      return lax_numpy.astype(self, dtype, copy=copy, device=device)
-
-
     Valid roadgraph points before/after 150 m crop: 9505 -> 9272 / 30000
     stacked_history: (32, 22), future_x: (32, 80)
     agent_emb:  (32, 64)
@@ -289,4 +283,4 @@ if __name__ == "__main__":
 - [Trajectory Diffusion](../models/trajectory_diffusion.md): condition diffusion on scene tokens
 - [Tokenization User Guide](../../user-guide/tokenization.md): modality negotiation reference
 
-<!-- substrax-notebooks: {"page": {"body": "aa4f29be60e1c889989d25804f736b1a46849fd1ae32d82e6d36377e6c5200fd", "figures": {}, "record": "db83af43cae0e1dd57f395b5d993c1e689746f8a69b1657ed10946b756742b1a"}, "provenance": {"device": "1 cpu", "outputs": [[], [], [], [], ["text"]], "seconds": 24.7, "sha256": "8cf5445bd043dbfd32c273a1e3754941f0de498f556ea01bc176d3ffdc21d65b", "source": "examples/core/scene_tokenization.py", "versions": {"diffav": "0.1.2", "jax": "0.11.1", "python": "3.12.14", "substrax": "0.1.45"}}} -->
+<!-- substrax-notebooks: {"page": {"body": "cf232b2eaafc79842a2545f1a2d9e824d3022f432ad29083f92fbafd14d9fc8f", "figures": {}, "record": "f9e0368b3dea30c61ec09cd621a0f6463fcbd1e8ccf820c6cc029e74d053b180"}, "provenance": {"device": "1 cpu", "outputs": [[], [], [], [], ["text"]], "seconds": 26.0, "sha256": "ac100aa3b81ad1ef61d396f6dfe31ab1a098369c6ddf87af30431c1611202a39", "source": "examples/core/scene_tokenization.py", "versions": {"diffav": "0.1.2", "jax": "0.11.1", "python": "3.12.14", "substrax": "0.1.45"}}} -->

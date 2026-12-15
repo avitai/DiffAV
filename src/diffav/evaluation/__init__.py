@@ -58,7 +58,6 @@ from diffav.evaluation.runner import EvaluationRunner, TrajectorySampler
 from diffav.evaluation.wosac_metametric import (
     compute_metametric_features,
     compute_red_light_violation,
-    compute_rounded_box_distances,
     compute_time_to_collision,
     MetametricFeatures,
     OBJECT_TYPE_VEHICLE,
@@ -84,7 +83,6 @@ __all__ = [
     "build_oracle_command",
     "compute_metametric_features",
     "compute_red_light_violation",
-    "compute_rounded_box_distances",
     "compute_time_to_collision",
     "default_oracle_runner",
     "fde",

@@ -160,6 +160,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fail closed into controlled MRM braking when `cbf_qp_safety_filter` does not converge in
+  `DifferentiableMPCShieldPlanner.plan`, eliminate duplicate `idm_acceleration` calls inside
+  `PDMClosedPlanner` proposal rollouts, and support optional rounded-OBB `box_dimensions`
+  clearances in `PlannerObservation` / `PDMClosedPlanner` and STL `compute_scenario_reward`.
+- Hoist `TrajectoryDiffusionModel._apply_guidance` `@jax.custom_jvp` onto single-evaluation
+  `jax.linearize` with finite residual sanitization so `grad(vmap)` and `vmap(grad)` stay
+  finite across mixed finite/non-finite lanes, route `ScenarioSteeringTrainer.steer_step`
+  through the compiled DPO step, avoid duplicate host score copies in `build_steering_pairs`,
+  JIT-compile post-accumulation updates in `map_conditioned_dpo_step`, and add a compiled
+  zero-host-sync `TrajectoryTrainer.train_epoch_scanned` (`jax.lax.scan`) epoch loop.
+- **Breaking**: Remove the backward-compatibility re-export of `compute_rounded_box_distances`
+  from `diffav.evaluation` (import from `diffav.core.geometry`), add paired
+  `evaluate_bakeoff_promotion` to `benchmarks/steering_bakeoff.py`, synchronize installation
+  and alignment docs, and add `examples/advanced/planners_and_safety.py`.
 - Fix degenerate zero-area core polygon sign inversion at `corner_rounding_factor = 1.0`
   (exact analytic capsule geometry) in `compute_rounded_box_distances`, move the unified
   Minkowski rounded-OBB/capsule distance and `pairwise_collision_penalty` primitives into
