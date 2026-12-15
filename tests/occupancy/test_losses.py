@@ -213,3 +213,44 @@ class TestLossTransformCompatibility:
         first = loss_fn.compute(pred)
         second = loss_fn.compute(pred)
         assert jnp.array_equal(first, second)
+
+    def test_rectangular_cell_sizes_and_pytree_jit_direct(self) -> None:
+        """Supports per-axis (dx, dy) spacings and direct JAX PyTree jit on predictions."""
+        from diffav.occupancy.flow_model import OccupancyFlowConfig, OccupancyGrid
+
+        cfg = OccupancyFlowConfig(
+            grid_resolution=(16, 32), grid_size_m=32.0, modes_per_scale=(4, 2, 1)
+        )
+        assert cfg.cell_sizes_m == (2.0, 1.0)
+
+        # Rectangular grid: vx = x along H (dx=2.0), vy = 2*y along W (dy=1.0)
+        # => div = 1 + 2 = 3 -> residual^2 = 9.0.
+        B, T, H, W = 1, 2, 16, 32
+        dx, dy = cfg.cell_sizes_m
+        rho = jnp.ones((B, T, 1, H, W), dtype=jnp.float32)
+        x_coords = -jnp.arange(H, dtype=jnp.float32) * dx
+        y_coords = -jnp.arange(W, dtype=jnp.float32) * dy
+        vx = jnp.broadcast_to(x_coords[None, None, :, None], (B, T, H, W))
+        vy = jnp.broadcast_to((2.0 * y_coords)[None, None, None, :], (B, T, H, W))
+        pred = _make_pred(rho, jnp.stack([vx, vy], axis=-1))
+
+        loss_fn = FlowConsistencyLoss(
+            FlowConsistencyLossConfig(weight=1.0, dt=0.5, cell_size_m=cfg.cell_sizes_m)
+        )
+        # Direct jit over OccupancyGridPrediction PyTree (no manual field unpacking).
+        jitted_loss = jax.jit(loss_fn.compute)(pred)
+        assert float(jitted_loss) == pytest.approx(9.0, rel=1e-5)
+
+        # OccupancyGrid is also a registered JAX PyTree.
+        grid = OccupancyGrid(
+            occupancy=jnp.ones((4, 4, 3)),
+            flow=jnp.zeros((4, 4, 2)),
+            map_features=jnp.zeros((4, 4, 3)),
+        )
+        leaves, treedef = jax.tree.flatten(grid)
+        rebuilt = jax.tree.unflatten(treedef, leaves)
+        assert isinstance(rebuilt, OccupancyGrid)
+        assert jnp.array_equal(rebuilt.occupancy, grid.occupancy)
+
+        with pytest.raises(ValueError, match="cell_size_m must be positive"):
+            FlowConsistencyLossConfig(cell_size_m=(1.0, 0.0))
