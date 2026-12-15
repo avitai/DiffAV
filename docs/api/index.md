@@ -117,7 +117,7 @@ Motion metrics, WOSAC-style realism scoring, batch orchestration, and reporting.
 | [estimators](evaluation/estimators.md) | WOSAC histogram/Bernoulli log-likelihood estimators |
 | [wosac_metametric](evaluation/wosac_metametric.md) | `WosacMetametric` — per-feature realism scoring vs the 2025 config |
 | [wosac_oracle](evaluation/wosac_oracle.md) | Hermetic subprocess oracle protocol for external WOSAC verification |
-| [promotion](evaluation/promotion.md) | `evaluate_candidate_promotion`, `BinaryGuardrailSpec`, `ContinuousMetricSpec`, `pareto_nondominated_indices` — paired statistical promotion and rollback gates |
+| [promotion](evaluation/promotion.md) | `evaluate_candidate_promotion`, `BinaryGuardrailSpec`, `ContinuousMetricSpec` — paired statistical promotion and rollback gates |
 | [runner](evaluation/runner.md) | `EvaluationRunner` and the `TrajectorySampler` model seam |
 | [dashboard](evaluation/dashboard.md) | `MetricsDashboard` — CSV/HTML table export via calibrax |
 

@@ -20,15 +20,15 @@ classifiers = [
   "Typing :: Typed"
 ]
 dependencies = [
-  "avitai-artifex>=0.1.20,<0.1.21",
-  "calibrax>=0.1.31,<0.1.32",
-  "datarax>=0.1.19,<0.1.20",
+  "avitai-artifex>=0.1.21,<0.1.22",
+  "calibrax>=0.1.32,<0.1.33",
+  "datarax>=0.1.20,<0.1.21",
   "flatbuffers>=25.12",
   "flax>=0.12.12",
   "google-crc32c>=1.8",
   "jax>=0.11.1,<0.11.2",
   "numpy>=2.1,<2.4.0",
-  "opifex>=0.2.23,<0.2.24",
+  "opifex>=0.2.24,<0.2.25",
   "optax>=0.2.9",
   "substrax>=0.1.45,<0.1.46"
 ]
