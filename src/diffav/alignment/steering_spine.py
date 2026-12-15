@@ -355,12 +355,12 @@ def adversarial_victim_reward(
     others_mask = (agent_ids != adversary_index) & (agent_ids != victim_index)
     if valid_agents is not None:
         others_mask = others_mask & valid_agents
-    other_distance = _safe_distance(adversary[None] - frozen)
+    safe_frozen = jnp.where(others_mask[:, None, None], frozen, 0.0)
+    other_distance = _safe_distance(adversary[None] - safe_frozen)
     proximity = jax.nn.relu(config.other_collision_margin - other_distance)
+    masked_proximity = jnp.where(others_mask[:, None], proximity, 0.0)
     future_steps = other_distance.shape[-1]
-    reward -= (
-        config.other_collision_weight * jnp.sum(proximity * others_mask[:, None]) / future_steps
-    )
+    reward -= config.other_collision_weight * jnp.sum(masked_proximity) / future_steps
 
     return reward
 

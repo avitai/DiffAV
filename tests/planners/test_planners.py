@@ -700,3 +700,40 @@ class TestCBFQPAndPiecewiseJerkAndMRM:
             )
         )(ego)
         assert bool(jnp.all(jnp.isfinite(g_pp_empty)))
+
+        # PDMClosed _proposal_collision_penalty keeps trajectory gradients finite with masked NaNs.
+        from diffav.planners.pdm_closed import (
+            _proposal_collision_penalty,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        pdm_cfg = PDMClosedConfig(horizon_steps=5)
+        ego_traj = jnp.zeros((5, 4), dtype=jnp.float32)
+        nan_agent_states = jnp.array(
+            [[20.0, 0.0, 0.0, 5.0], [jnp.nan, jnp.nan, jnp.nan, jnp.nan]], dtype=jnp.float32
+        )
+        agent_fc = jnp.broadcast_to(nan_agent_states[None, :, :], (5, 2, 4))
+        obs_centre = PlannerObservation(
+            ego_state=ego,
+            agent_states=nan_agent_states,
+            agent_valid=jnp.array([True, False]),
+            route_waypoints=jnp.array([[0.0, 0.0], [50.0, 0.0]], dtype=jnp.float32),
+            route_valid=jnp.array([True, True]),
+        )
+        g_pdm_centre = jax.grad(
+            lambda t: _proposal_collision_penalty(t, agent_fc, obs_centre, config=pdm_cfg)
+        )(ego_traj)
+        assert bool(jnp.all(jnp.isfinite(g_pdm_centre)))
+
+        obs_obb = PlannerObservation(
+            ego_state=ego,
+            agent_states=nan_agent_states,
+            agent_valid=jnp.array([True, False]),
+            route_waypoints=jnp.array([[0.0, 0.0], [50.0, 0.0]], dtype=jnp.float32),
+            route_valid=jnp.array([True, True]),
+            ego_box_dimensions=jnp.array([4.5, 2.0], dtype=jnp.float32),
+            agent_box_dimensions=jnp.array([[4.5, 2.0], [jnp.nan, jnp.nan]], dtype=jnp.float32),
+        )
+        g_pdm_obb = jax.grad(
+            lambda t: _proposal_collision_penalty(t, agent_fc, obs_obb, config=pdm_cfg)
+        )(ego_traj)
+        assert bool(jnp.all(jnp.isfinite(g_pdm_obb)))

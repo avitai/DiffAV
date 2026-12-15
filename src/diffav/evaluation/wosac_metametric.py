@@ -373,14 +373,20 @@ def _nearest_lane_for_points(
 
     Returns ``(nearest_lane_idx, nearest_distance)`` each shaped ``(...)``.
     """
-    p0 = lane_polylines[:, :-1, :]  # (L, P-1, 2)
-    p1 = lane_polylines[:, 1:, :]  # (L, P-1, 2)
-    seg_vec = p1 - p0
-    seg_len_sq = jnp.sum(seg_vec**2, axis=-1)  # (L, P-1)
     if lane_valid is None:
+        safe_polylines = lane_polylines
+        p0 = safe_polylines[:, :-1, :]  # (L, P-1, 2)
+        p1 = safe_polylines[:, 1:, :]  # (L, P-1, 2)
+        seg_vec = p1 - p0
+        seg_len_sq = jnp.sum(seg_vec**2, axis=-1)  # (L, P-1)
         seg_valid = seg_len_sq > 0.0
     else:
         lv = jnp.asarray(lane_valid).astype(bool)
+        safe_polylines = jnp.where(lv[..., jnp.newaxis], lane_polylines, 0.0)
+        p0 = safe_polylines[:, :-1, :]  # (L, P-1, 2)
+        p1 = safe_polylines[:, 1:, :]  # (L, P-1, 2)
+        seg_vec = p1 - p0
+        seg_len_sq = jnp.sum(seg_vec**2, axis=-1)  # (L, P-1)
         seg_valid = lv[:, :-1] & lv[:, 1:]
 
     flat_pts = points.reshape(-1, 2)  # (M, 2)

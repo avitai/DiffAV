@@ -13,7 +13,9 @@ from diffav.core.types import TrajectoryPrediction
 from diffav.models.sampling_utils import stratified_timestep
 from diffav.models.trajectory_diffusion import (
     create_trajectory_model,
+    DiffusionScheduleConfig,
     GuidanceSpec,
+    PredictionType,
     TrajectoryDiffusionConfig,
     TrajectoryDiffusionModel,
 )
@@ -1270,4 +1272,31 @@ class TestDDIMSampling:
             ddpm_mean,
             condition=1e2,
             what="DDIM(eta=1, temp=0, t_prev=t-1) vs DDPM(temp=0) posterior mean",
+        )
+
+    @pytest.mark.parametrize(
+        "prediction_type",
+        [PredictionType.EPSILON, PredictionType.X0, PredictionType.V],
+    )
+    def test_compute_loss_outputs_double_where_blocks_masked_nan_for_all_parameterizations(
+        self, prediction_type: PredictionType
+    ) -> None:
+        """Masked NaN entries in trajectories keep loss and parameter gradients finite."""
+        cfg = _small_config(
+            schedule=DiffusionScheduleConfig(num_timesteps=4, prediction_type=prediction_type)
+        )
+        model = TrajectoryDiffusionModel(cfg, rngs=nnx.Rngs(0))
+        traj, ctx = _sample_data()
+        traj_with_nan = traj.at[1, :, :].set(jnp.nan)
+        valid_mask = jnp.ones((traj.shape[0], traj.shape[1]), dtype=bool).at[1, :].set(False)
+
+        def loss_fn(traced_model: TrajectoryDiffusionModel) -> jax.Array:
+            return traced_model.compute_loss_outputs(
+                traj_with_nan, ctx, key=jax.random.key(0), valid_mask=valid_mask
+            ).loss
+
+        loss_val, grads = nnx.value_and_grad(loss_fn)(model)
+        assert bool(jnp.isfinite(loss_val)), f"{prediction_type} produced non-finite loss"
+        assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree.leaves(grads)), (
+            f"{prediction_type} leaked NaN parameter gradients"
         )
