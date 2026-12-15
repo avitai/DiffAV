@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -419,3 +421,63 @@ class TestSafetyReward:
         obb_score = reward(batch, box_dimensions=box_dims)
         assert float(centre_score[0]) == 0.0
         assert float(obb_score[0]) < 0.0
+
+    @pytest.mark.parametrize("batched_mask", [False, True])
+    def test_all_safety_components_mask_invalid_nan_entries_and_gradients(
+        self, batched_mask: bool
+    ) -> None:
+        """All four SafetyReward components honor (A, T) and (B, A, T) masks without NaN grad."""
+        edges = _square_road_edges()
+        t = jnp.arange(6, dtype=jnp.float32) * 0.1
+        a0 = jnp.stack(
+            [10.0 + 5.0 * t, jnp.full_like(t, 20.0), jnp.zeros_like(t), jnp.full_like(t, 5.0)], -1
+        )
+        a1 = jnp.stack(
+            [10.0 + 5.0 * t, jnp.full_like(t, 30.0), jnp.zeros_like(t), jnp.full_like(t, 5.0)], -1
+        )
+        a2_nan = jnp.full((6, 4), jnp.nan, dtype=jnp.float32)
+        scene0 = jnp.stack([a0, a1, a2_nan], axis=0)
+        # Second scene puts agent 0 off-road on step 0-5 and marks agent 2 invalid.
+        a0_off = a0.at[:, 1].set(-3.0)
+        scene1 = jnp.stack([a0_off, a1, a2_nan], axis=0)
+        batch = jnp.stack([scene0, scene1], axis=0)  # (2, 3, 6, 4)
+
+        mask_2d = jnp.array(
+            [
+                [True, True, True, True, True, True],
+                [True, True, True, True, True, True],
+                [False, False, False, False, False, False],
+            ],
+            dtype=bool,
+        )
+        valid_mask = jnp.stack([mask_2d, mask_2d], axis=0) if batched_mask else mask_2d
+        # Put NaN inside a masked-out tail step of agent 1 in scene 1 when batched.
+        if batched_mask:
+            valid_mask = valid_mask.at[1, 1, -1].set(False)
+            batch = batch.at[1, 1, -1, :].set(jnp.nan)
+
+        reward = SafetyReward()
+        for name, component in [
+            *reward.component_rewards.items(),
+            ("composite", reward),
+        ]:
+
+            def sum_score(
+                traj: jax.Array,
+                fn: Any = component,
+            ) -> jax.Array:
+                return jnp.sum(fn(traj, road_edges=edges, valid_mask=valid_mask))
+
+            scores = component(batch, road_edges=edges, valid_mask=valid_mask)
+            grads = jax.grad(sum_score)(batch)
+            assert scores.shape == (2,), name
+            assert bool(jnp.all(jnp.isfinite(scores))), f"{name} produced non-finite score"
+            assert bool(jnp.all(jnp.isfinite(grads))), f"{name} leaked NaN gradient"
+            # Masked-out agent 2 must receive strictly zero gradient.
+            assert bool(jnp.all(grads[:, 2, :, :] == 0.0)), f"{name} leaked grad to masked agent"
+        # Scene 1 has off-road agent 0 while scene 0 is fully on-road.
+        boundary_scores = reward.component_rewards["boundary"](
+            batch, road_edges=edges, valid_mask=valid_mask
+        )
+        assert float(boundary_scores[0]) == 0.0
+        assert float(boundary_scores[1]) < 0.0

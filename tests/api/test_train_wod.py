@@ -56,3 +56,81 @@ def test_checkpoints_are_labelled_with_the_updates_they_hold(
     ]
 
     assert [*periodic, total_steps] == saved
+
+
+def test_flatten_nested_dict_restores_slash_delimited_keys() -> None:
+    """Nested materialized datarax dict trees flatten back to slash-delimited WOD keys."""
+    nested = {
+        "state": {"all": {"x": 1, "y": 2}, "id": 3},
+        "roadgraph_samples": {"xyz": 4},
+        "top": 5,
+    }
+    assert train_wod._flatten_nested_dict(nested) == {  # pyright: ignore[reportPrivateUsage]
+        "state/all/x": 1,
+        "state/all/y": 2,
+        "state/id": 3,
+        "roadgraph_samples/xyz": 4,
+        "top": 5,
+    }
+
+
+def test_iter_source_elements_materializes_indexed_and_warns_for_stream(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Indexed WODSource materializes under --cache-dir; GZIP stream logs a warning and yields."""
+    import gzip
+    import logging
+
+    from diffav.core.types import DatasetMode
+    from diffav.data.wod_source import WODSource, WODSourceConfig
+    from tests.adapters.test_wod_decoupling import (
+        _write_synthetic_wod_tfrecord,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    indexed_root = tmp_path / "indexed"
+    val_dir = indexed_root / "validation"
+    val_dir.mkdir(parents=True, exist_ok=True)
+    tfrecord_path = val_dir / "part-00000.tfrecord"
+    _write_synthetic_wod_tfrecord(tfrecord_path)
+
+    indexed_source = WODSource(
+        WODSourceConfig(
+            wod_path=str(indexed_root),
+            split="val",
+            mode=DatasetMode.STREAMING,
+            max_agents=4,
+            max_num_rg_points=16,
+        )
+    )
+    cache_dir = tmp_path / "cache"
+    materialized = list(
+        train_wod._iter_source_elements(indexed_source, cache_dir)  # pyright: ignore[reportPrivateUsage]
+    )
+    assert len(materialized) == 2
+    assert "state/all/x" in materialized[0].data
+    assert cache_dir.exists()
+
+    stream_root = tmp_path / "gzip_stream"
+    stream_val = stream_root / "validation"
+    stream_val.mkdir(parents=True, exist_ok=True)
+    with gzip.open(stream_val / "part-00000.tfrecord.gz", "wb") as gz_out:
+        gz_out.write(tfrecord_path.read_bytes())
+
+    stream_source = WODSource(
+        WODSourceConfig(
+            wod_path=str(stream_root),
+            split="val",
+            mode=DatasetMode.STREAMING,
+            max_agents=4,
+            max_num_rg_points=16,
+        )
+    )
+    with caplog.at_level(logging.WARNING, logger="train_wod"):
+        streamed = list(
+            train_wod._iter_source_elements(  # pyright: ignore[reportPrivateUsage]
+                stream_source, tmp_path / "ignored_cache"
+            )
+        )
+    assert len(streamed) == 2
+    assert any("--cache-dir" in rec.message and "ignored" in rec.message for rec in caplog.records)

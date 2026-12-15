@@ -114,14 +114,22 @@ def _flatten_nested_dict(mapping: dict[str, Any], prefix: str = "") -> dict[str,
 
 def _iter_source_elements(source: WODSource, cache_dir: Path | None) -> Iterator[Element]:
     """Yield WOD ``Element``s directly or from an optional ``datarax`` decoded disk copy."""
-    if cache_dir is not None and source.record_identity is RecordIdentity.INDEXED:
-        disk_source = materialize(source, directory=cache_dir)
-        for idx in range(len(disk_source)):
-            words = to_words(np.asarray([idx], dtype=np.int64))
-            batch = disk_source.get_batch(words)
-            flat = {k: v[0] for k, v in _flatten_nested_dict(dict(batch.data)).items()}
-            yield Element(data=flat, state={}, index=words[0])
-        return
+    if cache_dir is not None:
+        if source.record_identity is RecordIdentity.INDEXED:
+            disk_source = materialize(source, directory=cache_dir)
+            for idx in range(len(disk_source)):
+                words = to_words(np.asarray([idx], dtype=np.int64))
+                batch = disk_source.get_batch(words)
+                flat = {k: v[0] for k, v in _flatten_nested_dict(dict(batch.data)).items()}
+                yield Element(data=flat, state={}, index=words[0])
+            return
+        logger.warning(
+            "--cache-dir %s ignored: source record identity is %s (materialization requires %s); "
+            "streaming directly instead.",
+            cache_dir,
+            source.record_identity.name,
+            RecordIdentity.INDEXED.name,
+        )
     yield from source
 
 

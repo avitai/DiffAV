@@ -794,6 +794,16 @@ class TestWODSourceDataraxMaterialization:
         jitted_window = jax.jit(lambda start: source.get_batch_at(start, 2))(jnp.int32(1))
         assert jitted_window["state/all/x"].shape[0] == 2
 
+        # jax.grad through get_records succeeds because io_callback is stop_gradient-wrapped.
+        def weighted_sum(scale: jax.Array, idx_words: jax.Array) -> jax.Array:
+            recs = source.get_records(idx_words)
+            return jnp.sum(scale * recs["state/all/x"])
+
+        grad_scale = jax.grad(weighted_sum)(jnp.float32(2.0), jnp.asarray(words))
+        expected_grad = jnp.sum(jnp.asarray(eager_batch.data["state/all/x"]))
+        assert bool(jnp.isfinite(grad_scale))
+        np.testing.assert_allclose(float(grad_scale), float(expected_grad), rtol=1e-5)
+
         # Verify pickling directly (for worker processes) and end-to-end
         # materialize(..., host_resources=...) using datarax's virtual budget idiom.
         unpickled = pickle.loads(pickle.dumps(source))  # noqa: S301  # nosec B301
