@@ -32,17 +32,17 @@ jobs:
 
       - id: compare
         if: github.event_name == 'push'
-        uses: avitai/substrax/.github/actions/already-tested@5032724ca223e7a5a35c6ac2a35c17f6871dbb47
+        uses: avitai/substrax/.github/actions/already-tested@7e4073fad0d00b5db71aae2d39a81c83f8e80727
 
   gates:
     name: Gates
     needs: already_tested
-    uses: avitai/substrax/.github/workflows/python-gates.yml@5032724ca223e7a5a35c6ac2a35c17f6871dbb47
+    uses: avitai/substrax/.github/workflows/python-gates.yml@7e4073fad0d00b5db71aae2d39a81c83f8e80727
     with:
       package: diffav
       sync-args: --extra dev --extra test --extra wod
       docs-sync-args: --extra docs
-      import-modules: diffav diffav.core diffav.data diffav.models diffav.physics diffav.occupancy diffav.sensor diffav.alignment diffav.evaluation diffav.adapters diffav.adapters.wod diffav.api
+      import-modules: diffav diffav.core diffav.data diffav.models diffav.planners diffav.physics diffav.occupancy diffav.sensor diffav.alignment diffav.evaluation diffav.adapters diffav.adapters.wod diffav.api
       python-versions: '["3.12", "3.13"]'
       test-shards: "[1, 2, 3, 4]"
       min-collected-tests: "500"
@@ -53,7 +53,7 @@ jobs:
     name: Examples
     needs: already_tested
     if: github.event_name != 'schedule'
-    uses: avitai/substrax/.github/workflows/examples.yml@5032724ca223e7a5a35c6ac2a35c17f6871dbb47
+    uses: avitai/substrax/.github/workflows/examples.yml@7e4073fad0d00b5db71aae2d39a81c83f8e80727
     with:
       sync-args: --extra dev --extra test
       already-tested: ${{ needs.already_tested.outputs.skip }}

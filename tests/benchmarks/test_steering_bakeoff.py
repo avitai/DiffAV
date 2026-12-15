@@ -9,6 +9,7 @@ import pytest
 from benchmarks.steering_bakeoff import (
     BakeoffCell,
     BakeoffConfig,
+    evaluate_bakeoff_ladder,
     evaluate_bakeoff_promotion,
     pareto_front_cells,
     run_steering_bakeoff,
@@ -107,3 +108,17 @@ class TestSteeringBakeoff:
         report = evaluate_bakeoff_promotion(baseline, strong_candidate, num_resamples=200, seed=0)
         assert set(report.continuous_results.keys()) == {"adversariality", "realism", "feasibility"}
         assert report.policy.decision.value == "promote"
+
+    def test_evaluate_bakeoff_ladder_ranks_steering_strategies(self) -> None:
+        import numpy as np
+
+        scores = {
+            "unsteered": np.array([0.50, 0.52, 0.49, 0.51, 0.50], dtype=np.float64),
+            "guidance": np.array([0.62, 0.64, 0.61, 0.63, 0.62], dtype=np.float64),
+            "flow_grpo": np.array([0.78, 0.80, 0.77, 0.79, 0.78], dtype=np.float64),
+        }
+        report = evaluate_bakeoff_ladder(scores, n_folds=5, higher_is_better=True)
+        assert report.model_names == ("unsteered", "guidance", "flow_grpo")
+        assert report.mean_scores["flow_grpo"] > report.mean_scores["guidance"]
+        assert ("flow_grpo", "unsteered") in report.pairwise_nadeau_bengio
+        assert report.pairwise_nadeau_bengio[("flow_grpo", "unsteered")].p_value < 0.05

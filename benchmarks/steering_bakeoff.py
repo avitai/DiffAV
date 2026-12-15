@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,6 +34,7 @@ import numpy as np
 from calibrax.analysis import pareto_nondominated_indices
 from calibrax.core.models import Metric, Point, Run
 from calibrax.exporters import PublicationGenerator
+from calibrax.statistics.ladder import evaluate_baseline_ladder, LadderComparisonReport
 from flax import nnx
 
 from diffav.alignment.scenario_steering import ScenarioSteeringConfig, SteeringStrategy
@@ -320,6 +322,45 @@ def evaluate_bakeoff_promotion(
         binary_metrics={},
         continuous_metrics=continuous_metrics,
         key=jax.random.key(seed),
+    )
+
+
+def evaluate_bakeoff_ladder(
+    fold_scores_by_strategy: Mapping[str, np.ndarray],
+    *,
+    n_folds: int | None = None,
+    test_fraction: float | None = None,
+    higher_is_better: bool = True,
+    alpha: float = 0.05,
+    rope: float = 0.0,
+) -> LadderComparisonReport:
+    """Rank multiple steering strategies across paired folds via Tukey HSD and Nadeau-Bengio.
+
+    Composes :func:`calibrax.statistics.ladder.evaluate_baseline_ladder` so
+    multi-strategy steering bake-offs share the same repeated-measures tiering
+    and correlated cross-validation inference as sibling Avitai benchmarks.
+
+    Args:
+        fold_scores_by_strategy: Ordered mapping from strategy name to 1D array
+            of per-fold metric scores (identical split ordering across rungs).
+        n_folds: Optional fold count ``K`` for Nadeau-Bengio variance correction.
+        test_fraction: Optional held-out fraction per split (mutually exclusive
+            with ``n_folds``).
+        higher_is_better: Whether larger metric values are preferred.
+        alpha: Family-wise and pairwise significance level.
+        rope: Practical equivalence half-width.
+
+    Returns:
+        :class:`LadderComparisonReport` with Tukey HSD tiers and ordered
+        pairwise Nadeau-Bengio t-tests.
+    """
+    return evaluate_baseline_ladder(
+        fold_scores_by_strategy,
+        n_folds=n_folds,
+        test_fraction=test_fraction,
+        higher_is_better=higher_is_better,
+        alpha=alpha,
+        rope=rope,
     )
 
 

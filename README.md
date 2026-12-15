@@ -38,7 +38,7 @@ DiffAV is a working research scaffold: every pillar (diffusion world model, DPO/
 
 - **Trajectory prediction.** A map-conditioned diffusion baseline trained on real WOD reaches **minADE₆ ≈ 5.6 m** on held-out validation (`tracks_to_predict`, WOMD 2 Hz). It is scored with the JAX-native proxies above, so it is not comparable with the official WOSAC leaderboard. The model is **over-dispersed** (best-of-64 ≈ 2.5 m) and **under-fit**, trained on ~1.6% of WOMD. The map is load-bearing: zeroing the scene tokens degrades minADE ~8.6× (4.4 → 38 m).
 - **Adversarial steering (the differentiator).** Test-time reward guidance on the frozen baseline steers a real scene's adversary from **7.30 m → 2.88 m** from its victim while *improving* off-road feasibility (0.21 → 0.08) and holding WOSAC realism (0.673 → 0.653). A map-conditioned Diffusion-DPO fine-tune reproduces this at training time.
-- **Roadmap.** Close the trajectory-quality gap (scale up, fix over-dispersion), then a persistent-WOSAC leaderboard submission and GRPO/R1-style RL fine-tuning (now standard in the winning recipe).
+- **Roadmap.** Close the trajectory-quality gap (scale up training on full WOMD, fix over-dispersion), then prepare a persistent-WOSAC leaderboard submission combining flow-matching generation with Flow-GRPO / Diffusion-DPO alignment.
 
 The map-conditioned model (`MapConditionedTrajectoryModel`) and its trainer are driven end-to-end by [`scripts/train_wod.py`](https://github.com/avitai/DiffAV/blob/main/scripts/train_wod.py), with a warmup-cosine schedule, EMA, and held-out validation.
 
@@ -46,11 +46,10 @@ The map-conditioned model (`MapConditionedTrajectoryModel`) and its trainer are 
 
 ### Generative Trajectory Prediction
 
-DiffAV models multi-agent future trajectories conditioned on scene context (ego state, surrounding agents, HD map features). The generative backbone is a diffusion model:
+DiffAV models multi-agent future trajectories conditioned on scene context (ego state, surrounding agents, HD map features) across two generative families:
 
-- **Diffusion Models**: iterative denoising for high-quality multi-modal trajectory distributions
-
-The protocol-based design leaves room for other families (normalizing flows, score-based models); those are not yet implemented.
+- **Diffusion Models (`TrajectoryDiffusionModel`, `MapConditionedTrajectoryModel`)**: iterative denoising for multi-modal trajectory distributions
+- **Flow Matching Models (`TrajectoryFlowModel`)**: conditional optimal-transport flow matching with analytical SDE windows for online Flow-GRPO steering
 
 All models predict in the WOSAC state space: 11 history steps (1.1s) conditioning 80 future steps (8.0s) at 10Hz, with state dimension (x, y, heading, velocity).
 
@@ -60,7 +59,7 @@ Generated trajectories pass through a differentiable physics validation layer ba
 
 ### Adversarial Alignment
 
-An RL fine-tuning stage (DPO) optimizes the generator to produce scenarios that are simultaneously realistic (high WOSAC scores) and challenging (expose planning failures). This closes the loop between generation quality and safety-critical scenario discovery.
+An RL fine-tuning stage (Diffusion-DPO via `DPOAlignmentTrainer` and online Flow-GRPO via `FlowGRPOSteeringTrainer`) optimizes the generator to produce scenarios that are simultaneously realistic (high WOSAC scores) and challenging (expose planning failures). This closes the loop between generation quality and safety-critical scenario discovery.
 
 ## Architecture
 
@@ -68,10 +67,10 @@ An RL fine-tuning stage (DPO) optimizes the generator to produce scenarios that 
 src/diffav/
   core/         # Domain types, 3D FLU DrivingSceneBatch IR, Frenet math, masks, STL
   data/         # Datarax CRC32C TFRecord streaming and multi-modal scene tokenization
-  models/       # Trajectory prediction model wrappers (diffusion)
+  models/       # Trajectory prediction models (diffusion, flow matching), trainers, and checkpointing
   planners/     # Closed-loop ego planners (IDM, PDM-Closed, differentiable MPC/CBF safety shield)
   physics/      # Multi-class kinematics and constraint validation
-  alignment/    # RL fine-tuning and STL rewards for scenario generation
+  alignment/    # RL fine-tuning (DPO, Flow-GRPO) and STL rewards for scenario generation
   evaluation/   # 10-feature WOSAC metrics, subprocess oracle, promotion.py statistical gates, and orchestration
   occupancy/    # Fourier Neural Operator occupancy flow prediction
   sensor/       # NeRF/LiDAR sensor simulation for perception testing
@@ -85,7 +84,7 @@ DiffAV builds on five companion libraries in the Avitai JAX ecosystem:
 
 | Repository | Role | Key Components Used |
 |---|---|---|
-| [Substrax](https://github.com/avitai/substrax) | JAX runtime, numerics & checkpoints | Singularity-safe math (`substrax.math`), SPMD sharding, Orbax format-3 checkpoints, optimizers, managed environments, notebook tooling |
+| [Substrax](https://github.com/avitai/substrax) | JAX runtime, numerics & checkpoints | Singularity-safe math (`substrax.math`), SPMD sharding, `substrax` format-3 checkpoints, optimizers, managed environments, notebook tooling |
 | [Calibrax](https://github.com/avitai/calibrax) | Profiling, statistics & benchmarking | Roofline/FLOPs analysis, Pareto fronts, statistical verification |
 | [Datarax](https://github.com/avitai/datarax) | Data pipelines | Operators, cross-modal fusion operators, streaming sources |
 | [Artifex](https://github.com/avitai/artifex) | Generative models & RL | Diffusion schedules, DiT layers, EGNN, DPO/RL alignment trainers and constraint extensions |

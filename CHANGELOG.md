@@ -14,6 +14,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Cache the compiled `nnx.jit` scan runner in `TrajectoryTrainer.train_epoch_scanned`
+  (passing traced epoch, key, road edges, and validity masks) and fuse
+  `ScenarioMiner.adversarial_search` perturbation steps inside a cached `@nnx.jit`
+  `jax.lax.scan` loop with zero per-step host syncs.
+- Compile `FlowGRPOSteeringTrainer` rollout, reward scoring, and Dr.GRPO updates into
+  cached `@nnx.jit` runners with non-mutating deterministic `nnx.view` evaluation (safe
+  for `dropout_rate > 0` in train mode) and a device-resident `steer_step_device`
+  entrypoint. Delegate `DPOAlignmentTrainer.compute_dpo_loss` directly to
+  `artifex.generative_models.training.rl.DPOTrainer.create_loss_fn()` on shared-key
+  `PreferenceBatch` inputs, aligning `DPOAlignmentMetrics` with `chosen_log_ratio` and
+  `rejected_log_ratio` (**Breaking**).
+- Complete `datarax` source protocols on `WODSource`: cache `element_spec()`, implement
+  resumable `StreamHostRead.iter_batches` for GZIP `STREAM_IDS` shards, implement
+  `order_working_bytes` via `datarax.core.block_order.buffer_bytes`, and support traced
+  `get_records`/`get_batch_at` on indexed TFRecord shards via `jax.experimental.io_callback`
+  with `stop_gradient`. Add optional `--cache-dir` `datarax.pipeline.materialize()`
+  support to `scripts/train_wod.py`.
+- Wire `evaluate_bakeoff_ladder` (`calibrax.statistics.ladder.evaluate_baseline_ladder`)
+  into `benchmarks/steering_bakeoff.py`, include `diffav.planners` in CI wheel import
+  smoke checks, pin the resilient `substrax` `audit-lock` workflow revision, and update
+  `README.md` and `docs/api/index.md` to reflect flow matching, Flow-GRPO, map-conditioned
+  models, and `substrax` format-3 checkpointing.
 - Upgrade Avitai sibling dependencies to closed minor ranges: `substrax>=0.1.45,<0.1.46`,
   `calibrax>=0.1.32,<0.1.33`, `datarax>=0.1.20,<0.1.21`,
   `avitai-artifex>=0.1.21,<0.1.22`, and `opifex>=0.2.24,<0.2.25`, with `flax>=0.12.12`,
