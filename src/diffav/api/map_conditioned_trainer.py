@@ -166,7 +166,7 @@ class MapConditionedTrainer:
         self._config = config
         self.optimizer = nnx.Optimizer(model, build_optimizer(config), wrt=nnx.Param)
         self._ema = nnx.EMA(model, decay=config.ema_decay, only=nnx.Param)
-        self._jit_step = nnx.jit(_train_step)
+        self._jit_step = nnx.jit(_train_step, donate_argnames=("model", "optimizer", "ema"))
         self._step = 0
 
     @property

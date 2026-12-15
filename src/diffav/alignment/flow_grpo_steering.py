@@ -252,7 +252,9 @@ def _make_flow_grpo_runners(
         optimizer.update(model.flow_model, grads)
         return loss, {**raw_metrics, "mean_reward": jnp.mean(rewards)}
 
-    return nnx.jit(rollout_and_score_impl), nnx.jit(steer_step_impl)
+    return nnx.jit(rollout_and_score_impl), nnx.jit(
+        steer_step_impl, donate_argnames=("model", "optimizer")
+    )
 
 
 class FlowGRPOSteeringTrainer:
