@@ -26,6 +26,12 @@ from diffav.models.trajectory_diffusion import (
     TrajectoryDiffusionConfig,
     TrajectoryDiffusionModel,
 )
+from diffav.models.trajectory_flow import (
+    _BatchedSceneVelocityAdapter,  # pyright: ignore[reportPrivateUsage]
+    FlowScheduleConfig,
+    TrajectoryFlowConfig,
+    TrajectoryFlowModel,
+)
 from diffav.occupancy.flow_model import (
     OccupancyFlowConfig,
     OccupancyFlowModel,
@@ -105,6 +111,30 @@ def _build_diffusion(rngs: nnx.Rngs) -> TrajectoryDiffusionModel:
             state_dim=4,
             context_dim=8,
             schedule=DiffusionScheduleConfig(num_timesteps=8),
+        ),
+        rngs=rngs,
+    )
+    for block in model.backbone.blocks:
+        _open_adaln_gates(block, rngs)
+    out_bias = model.backbone.output_adaln.bias
+    assert out_bias is not None
+    out_bias[...] = jax.random.normal(rngs.params(), out_bias.shape, dtype=out_bias[...].dtype)
+    return model
+
+
+def _build_flow(rngs: nnx.Rngs) -> TrajectoryFlowModel:
+    model = TrajectoryFlowModel(
+        TrajectoryFlowConfig(
+            hidden_dim=8,
+            num_heads=2,
+            num_blocks=1,
+            mlp_ratio=2.0,
+            dropout_rate=0.2,
+            future_steps=3,
+            num_agents_max=2,
+            state_dim=4,
+            context_dim=8,
+            schedule=FlowScheduleConfig(num_steps=4),
         ),
         rngs=rngs,
     )
@@ -219,6 +249,39 @@ def _conformance_cases() -> dict[str, nnx_conformance.Case]:
             ),
             call=lambda mod, traj, t, ctx, rngs=None: jnp.stack(
                 [mod.predict_noise(traj[i], t[i], ctx[i], rngs=rngs) for i in range(traj.shape[0])]
+            ),
+            has_dropout=True,
+            rng_streams=("dropout",),
+        ),
+        "diffav.models.trajectory_flow._BatchedSceneVelocityAdapter": nnx_conformance.Case(
+            build=lambda rngs: _BatchedSceneVelocityAdapter(_build_backbone(rngs)),
+            inputs=lambda key: (
+                jax.random.normal(key, (2, 2, 3, 4)),
+                jnp.array([0.25, 0.75], dtype=jnp.float32),
+                jax.random.normal(jax.random.fold_in(key, 1), (2, 2, 8)),
+                jax.random.normal(jax.random.fold_in(key, 2), (2, 4, 8)),
+            ),
+            call=lambda mod, traj, t, ctx, st, rngs=None: mod(
+                traj,
+                t,
+                conditioning={"scene_context": ctx, "scene_tokens": st},
+                rngs=rngs,
+            ),
+            has_dropout=True,
+            rng_streams=("dropout",),
+        ),
+        "diffav.models.trajectory_flow.TrajectoryFlowModel": nnx_conformance.Case(
+            build=_build_flow,
+            inputs=lambda key: (
+                jax.random.normal(key, (2, 2, 3, 4)),
+                jnp.array([0.25, 0.75], dtype=jnp.float32),
+                jax.random.normal(jax.random.fold_in(key, 1), (2, 2, 8)),
+            ),
+            call=lambda mod, traj, t, ctx, rngs=None: mod.velocity(
+                traj,
+                t,
+                ctx,
+                rngs=rngs,
             ),
             has_dropout=True,
             rng_streams=("dropout",),
@@ -373,6 +436,12 @@ from diffav.models.trajectory_diffusion import (
     DiffusionScheduleConfig,
     TrajectoryDiffusionConfig,
     TrajectoryDiffusionModel,
+)
+from diffav.models.trajectory_flow import (
+    _BatchedSceneVelocityAdapter,  # pyright: ignore[reportPrivateUsage]
+    FlowScheduleConfig,
+    TrajectoryFlowConfig,
+    TrajectoryFlowModel,
 )
 
 assert flax.config.nnx_graph_mode is False, f"expected tree mode, got {flax.config.nnx_graph_mode}"

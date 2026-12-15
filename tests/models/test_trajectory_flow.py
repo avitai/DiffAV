@@ -166,3 +166,29 @@ class TestTrajectoryFlowModel:
 
         first_loss = float(step(model, optimizer, jax.random.key(10)))
         assert jnp.isfinite(first_loss)
+
+    def test_train_mode_dropout_compute_loss_and_velocity_rngs(self) -> None:
+        cfg = _small_flow_config(dropout_rate=0.2)
+        model = create_trajectory_flow_model(cfg, rngs=nnx.Rngs(3))
+        model.train()
+        traj, ctx = _make_scene_data()
+        traj_b = jnp.stack([traj, traj + 0.2], axis=0)
+        ctx_b = jnp.stack([ctx, ctx], axis=0)
+
+        @nnx.jit
+        def train_loss(m: TrajectoryFlowModel, k: jax.Array) -> jax.Array:
+            val, _ = m.compute_loss(traj_b, ctx_b, key=k)
+            return val
+
+        loss_val, grads = nnx.value_and_grad(train_loss)(model, jax.random.key(12))
+        assert bool(jnp.isfinite(loss_val))
+        assert any(bool(jnp.any(g != 0)) for g in jax.tree.leaves(grads))
+
+        vel = model.velocity(
+            traj_b,
+            jnp.array([0.25, 0.75], dtype=jnp.float32),
+            ctx_b,
+            rngs=nnx.Rngs(dropout=jax.random.key(13)),
+        )
+        assert vel.shape == traj_b.shape
+        assert bool(jnp.all(jnp.isfinite(vel)))
