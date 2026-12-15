@@ -1300,3 +1300,35 @@ class TestDDIMSampling:
         assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree.leaves(grads)), (
             f"{prediction_type} leaked NaN parameter gradients"
         )
+
+    def test_guidance_spec_pytree_supports_vmap_and_grad_with_filter_custom_jvp(self) -> None:
+        """PyTree-registered GuidanceSpec traces dynamic reward leaves across jit/vmap/grad."""
+        from diffav.alignment.steering_spine import make_adversarial_guidance
+
+        model = _make_model()
+        _, ctx = _sample_data()
+        poses = jnp.zeros((ctx.shape[0], 3), dtype=jnp.float32)
+
+        def guided_sum(ref_pose: jax.Array, scale: jax.Array) -> jax.Array:
+            guidance = GuidanceSpec(
+                reward_fn=make_adversarial_guidance(
+                    adversary_index=0,
+                    victim_index=1,
+                    reference_pose=ref_pose,
+                ),
+                scale=scale,
+                grad_clip=1.0,
+            )
+            return jnp.sum(model.sample(ctx, key=jax.random.key(3), guidance=guidance).trajectories)
+
+        grad_pose, grad_scale = jax.jit(jax.grad(guided_sum, argnums=(0, 1)))(
+            poses, jnp.asarray(0.2, dtype=jnp.float32)
+        )
+        assert bool(jnp.all(jnp.isfinite(grad_pose)))
+        assert bool(jnp.isfinite(grad_scale))
+
+        batched_poses = jnp.stack([poses, poses + 0.5], axis=0)
+        batched_scales = jnp.array([0.1, 0.3], dtype=jnp.float32)
+        batched_vals = jax.jit(jax.vmap(guided_sum))(batched_poses, batched_scales)
+        assert batched_vals.shape == (2,)
+        assert bool(jnp.all(jnp.isfinite(batched_vals)))

@@ -260,7 +260,7 @@ def _classify_failure_mode(loss_components: dict[str, jax.Array]) -> str:
     return "kinematics_violation" if kin >= col else "collision_risk"
 
 
-@partial(nnx.jit, static_argnames=("guidance",))
+@nnx.jit
 def _jit_batched_sample(
     model: TrajectoryDiffusionModel | TrajectoryFlowModel,
     context_stack: jax.Array,

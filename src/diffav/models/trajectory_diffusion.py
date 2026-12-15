@@ -8,8 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from functools import partial
-from typing import Literal
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -21,6 +20,8 @@ from artifex.generative_models.core.noise_schedule import (
 )
 from artifex.generative_models.extensions.base.constraints import PotentialGuidanceExtension
 from flax import nnx
+from substrax.control_flow.ad import filter_custom_jvp
+from substrax.control_flow.trees import combine, is_inexact_array, partition
 from substrax.math import safe_divide, safe_norm, safe_sqrt
 
 from diffav.core.config import (
@@ -68,15 +69,37 @@ def _clipped_potential_grad(
     return grad
 
 
-@partial(jax.custom_jvp, nondiff_argnums=(2, 3))
+def _denormalize_with_config(
+    states: jax.Array,
+    state_normalizer: StateNormalizationConfig | None,
+) -> jax.Array:
+    """Map diffusion-space states back to raw data units using ``state_normalizer``."""
+    if state_normalizer is None:
+        return states
+    offsets = jnp.asarray(state_normalizer.offsets, dtype=states.dtype)
+    scales = jnp.asarray(state_normalizer.scales, dtype=states.dtype)
+    return states * scales - offsets
+
+
+@filter_custom_jvp
 def _guided_update(
     x0: jax.Array,
     scale: jax.Array,
-    potential_fn: Callable[[jax.Array], jax.Array],
+    reward_fn: Callable[[jax.Array], jax.Array],
     grad_clip: float | None,
+    state_normalizer: StateNormalizationConfig | None,
 ) -> jax.Array:
-    """Apply fail-safe gradient ascent step ``x0 + scale * grad`` with finite guard."""
-    grad = _clipped_potential_grad(x0, potential_fn=potential_fn, grad_clip=grad_clip)
+    """Apply fail-safe gradient ascent step ``x0 + scale * grad`` with finite guard.
+
+    Uses :class:`substrax.control_flow.ad.filter_custom_jvp` so PyTree-registered
+    ``reward_fn`` callables pass their dynamic per-scene arrays as traced operands
+    across ``jit``/``vmap``/``grad`` without static-argument recompilation.
+    """
+    grad = _clipped_potential_grad(
+        x0,
+        potential_fn=lambda x_in: reward_fn(_denormalize_with_config(x_in, state_normalizer)),
+        grad_clip=grad_clip,
+    )
     safe_grad = jnp.where(jnp.isfinite(grad), grad, jnp.zeros_like(grad))
     guided = x0 + scale * safe_grad
     ok = jnp.all(jnp.isfinite(grad)) & jnp.all(jnp.isfinite(guided))
@@ -84,18 +107,39 @@ def _guided_update(
 
 
 def _guided_update_jvp(
-    potential_fn: Callable[[jax.Array], jax.Array],
-    grad_clip: float | None,
-    primals: tuple[jax.Array, jax.Array],
-    tangents: tuple[jax.Array, jax.Array],
+    primals: tuple[Any, ...],
+    tangents: tuple[Any, ...],
 ) -> tuple[jax.Array, jax.Array]:
     """Single-evaluation linearized JVP with residual sanitization for ``vmap``+``grad``."""
-    x0, scale = primals
-    t_x0, t_scale = tangents
-    grad, lin_fn = jax.linearize(
-        lambda x_in: _clipped_potential_grad(x_in, potential_fn=potential_fn, grad_clip=grad_clip),
-        x0,
-    )
+    x0, scale, reward_fn, grad_clip, state_normalizer = primals
+    t_x0_raw, t_scale_raw, t_reward_fn, _, _ = tangents
+    t_x0 = jnp.zeros_like(x0) if t_x0_raw is None else t_x0_raw
+    t_scale = jnp.zeros_like(scale) if t_scale_raw is None else t_scale_raw
+
+    has_reward_tangent = len(jax.tree.leaves(t_reward_fn)) > 0
+    reward_dyn: Any = None
+    if has_reward_tangent:
+        reward_dyn, reward_static = partition(reward_fn, is_inexact_array)
+
+        def _grad_of_inputs(x_in: jax.Array, r_dyn: Any) -> jax.Array:
+            r_fn = combine(r_dyn, reward_static)
+            return _clipped_potential_grad(
+                x_in,
+                potential_fn=lambda u: r_fn(_denormalize_with_config(u, state_normalizer)),
+                grad_clip=grad_clip,
+            )
+
+        grad, lin_fn = jax.linearize(_grad_of_inputs, x0, reward_dyn)
+    else:
+        grad, lin_fn = jax.linearize(
+            lambda x_in: _clipped_potential_grad(
+                x_in,
+                potential_fn=lambda u: reward_fn(_denormalize_with_config(u, state_normalizer)),
+                grad_clip=grad_clip,
+            ),
+            x0,
+        )
+
     safe_grad = jnp.where(jnp.isfinite(grad), grad, jnp.zeros_like(grad))
     guided = x0 + scale * safe_grad
     ok = jnp.all(jnp.isfinite(grad)) & jnp.all(jnp.isfinite(guided))
@@ -108,17 +152,41 @@ def _guided_update_jvp(
         ),
         lin_fn,
     )
-    t_grad = safe_lin(jnp.where(ok, t_x0, jnp.zeros_like(t_x0)))
+    safe_t_x0 = jnp.where(ok, t_x0, jnp.zeros_like(t_x0))
+    if has_reward_tangent:
+        safe_t_reward = jax.tree.map(
+            lambda t_leaf, p_leaf: (
+                None
+                if p_leaf is None
+                else (
+                    jnp.zeros_like(p_leaf)
+                    if t_leaf is None
+                    else jnp.where(ok, t_leaf, jnp.zeros_like(t_leaf))
+                )
+            ),
+            t_reward_fn,
+            reward_dyn,
+            is_leaf=lambda node: node is None,
+        )
+        t_grad = safe_lin(safe_t_x0, safe_t_reward)
+    else:
+        t_grad = safe_lin(safe_t_x0)
     t_delta = jnp.where(ok, t_scale * safe_grad + scale * t_grad, jnp.zeros_like(t_x0))
     return out, t_x0 + t_delta
 
 
-_guided_update.defjvp(_guided_update_jvp)
+_guided_update.def_jvp(_guided_update_jvp)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class GuidanceSpec:
     """Test-time clean-estimate guidance configuration for reverse-diffusion sampling.
+
+    Registered as a JAX PyTree: when ``reward_fn`` is itself a registered JAX
+    PyTree (such as :class:`~diffav.alignment.steering_spine.AdversarialGuidance`
+    or :class:`~diffav.alignment.steering_spine.SteeringGuidance`), its array
+    fields and ``scale`` are traced without triggering per-scene recompilation;
+    plain Python callables remain static auxiliary metadata.
 
     Attributes:
         reward_fn: Differentiable scalar reward of the clean estimate in raw units.
@@ -127,8 +195,37 @@ class GuidanceSpec:
     """
 
     reward_fn: Callable[[jax.Array], jax.Array]
-    scale: float = 0.0
+    scale: float | jax.Array = 0.0
     grad_clip: float | None = None
+
+
+def _flatten_guidance_spec(spec: GuidanceSpec) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    """Flatten ``GuidanceSpec`` into traced dynamic children and static aux metadata."""
+    if callable(spec.reward_fn) and jax.tree_util.treedef_is_leaf(
+        jax.tree_util.tree_structure(spec.reward_fn)
+    ):
+        return (spec.scale,), (True, spec.reward_fn, spec.grad_clip)
+    return (spec.reward_fn, spec.scale), (False, None, spec.grad_clip)
+
+
+def _unflatten_guidance_spec(
+    aux: tuple[Any, ...],
+    children: tuple[Any, ...],
+) -> GuidanceSpec:
+    """Reconstruct ``GuidanceSpec`` from PyTree metadata and children."""
+    is_leaf_fn, static_fn, grad_clip = aux
+    if is_leaf_fn:
+        (scale_child,) = children
+        return GuidanceSpec(reward_fn=static_fn, scale=scale_child, grad_clip=grad_clip)
+    reward_fn, scale_child = children
+    return GuidanceSpec(reward_fn=reward_fn, scale=scale_child, grad_clip=grad_clip)
+
+
+jax.tree_util.register_pytree_node(
+    GuidanceSpec,
+    _flatten_guidance_spec,
+    _unflatten_guidance_spec,
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -347,11 +444,7 @@ class TrajectoryDiffusionModel(nnx.Module):
 
     def _denormalize_states(self, states: jax.Array) -> jax.Array:
         """Map diffusion-space states back to raw data units."""
-        if self.config.state_normalizer is None:
-            return states
-        offsets = jnp.asarray(self.config.state_normalizer.offsets)
-        scales = jnp.asarray(self.config.state_normalizer.scales)
-        return states * scales - offsets
+        return _denormalize_with_config(states, self.config.state_normalizer)
 
     def _prediction_target(self, x_0: jax.Array, noise: jax.Array, t: int | jax.Array) -> jax.Array:
         """Return the regression target for the configured parameterization."""
@@ -387,8 +480,9 @@ class TrajectoryDiffusionModel(nnx.Module):
         return _guided_update(
             x_0_pred,
             step_scale,
-            lambda x0: guidance.reward_fn(self._denormalize_states(x0)),
+            guidance.reward_fn,
             guidance.grad_clip,
+            self.config.state_normalizer,
         )
 
     def _predict_guided_x0(
@@ -425,7 +519,9 @@ class TrajectoryDiffusionModel(nnx.Module):
             bound = self.config.x0_clip_bound
             x_0_pred = jnp.clip(x_0_pred, -bound, bound)
 
-        if guidance is not None and guidance.scale != 0.0:
+        if guidance is not None:
+            if isinstance(guidance.scale, int | float) and guidance.scale == 0.0:
+                return x_0_pred
             x_0_pred = self._apply_guidance(x_0_pred, t, guidance)
         return x_0_pred
 

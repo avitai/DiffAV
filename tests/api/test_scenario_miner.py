@@ -419,6 +419,35 @@ class TestBatchedGeneration:
         batched_miner.generate("forward", "low", count=8, key=jax.random.key(1))
         assert calls["n"] == 1
 
+    def test_guided_steer_reuses_compiled_graph_across_calls_and_strengths(
+        self, miner: ScenarioMiner, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Repeated GUIDANCE steer() calls with different strengths compile once."""
+        jax.clear_caches()
+        calls = {"n": 0}
+        original = TrajectoryDiffusionModel.sample
+
+        def spy(self: TrajectoryDiffusionModel, *args: Any, **kwargs: Any) -> Any:
+            calls["n"] += 1
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(TrajectoryDiffusionModel, "sample", spy)
+        batched_miner = self._with_batch_size(miner, 2)
+        cfg_weak = ScenarioSteeringConfig(
+            target_scenario="merging", strategy=SteeringStrategy.GUIDANCE, steering_strength=0.4
+        )
+        cfg_strong = ScenarioSteeringConfig(
+            target_scenario="merging", strategy=SteeringStrategy.GUIDANCE, steering_strength=0.9
+        )
+        batched_miner.steer(
+            "merging", "low", steering_config=cfg_weak, count=2, key=jax.random.key(0)
+        )
+        assert calls["n"] == 1
+        batched_miner.steer(
+            "merging", "low", steering_config=cfg_strong, count=2, key=jax.random.key(1)
+        )
+        assert calls["n"] == 1
+
     def test_results_independent_of_chunk_layout(self, miner: ScenarioMiner) -> None:
         """Per-scenario keys make predictions invariant to batch_size.
 
