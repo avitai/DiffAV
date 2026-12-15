@@ -14,6 +14,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Sanitize masked trajectory, history, and obstacle inputs before arithmetic and
+  projections across `FactorizedSceneBackbone`, `TemporalStackingOperator`,
+  `AgentEncoder`, `PDMClosedPlanner`, and `IDMRoutePlanner`; emit exact
+  fallback-branch reverse- and forward-mode derivatives on unconverged internal QPs
+  in `DifferentiableMPCShieldPlanner` via `substrax.control_flow.ad.filter_custom_jvp`
+  (while preserving fail-closed `NaN` tangents on standalone QP calls) and mark
+  `SelectiveMRMGuard.mrm_deceleration` static; zero `LiDARRayCaster` intensities on
+  non-hit beams and validate cubic voxel grids, positive `NeRFRendererConfig`
+  dimensions, `RainConfig.streak_length` in `(0, 1]`, non-empty `measurement_steps`
+  in `benchmark_min_ade`, and positive `num_modes`/`nms_radius` in
+  `select_representative_modes`.
+- Report `NaN` (instead of fabricating `0.0`) from `MapConditionedEvaluator` when
+  a scene has zero `tracks_to_predict` agents, exclude empty scenes from aggregate
+  `min_ade`, and weight `EvaluationRunner` multi-batch motion metrics by per-type
+  agent counts via `MotionMetrics.compute_with_counts`.
 - Apply double-where `NaN`-gradient guards before masked arithmetic across
   `TrajectoryDiffusionModel.compute_loss_outputs` (`EPSILON`, `X0`, `V`),
   `adversarial_victim_reward` in `steering_spine`, `_proposal_collision_penalty`
@@ -48,6 +63,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Register `GuidanceSpec`, `AdversarialGuidance`, and `SteeringGuidance` as JAX
+  PyTrees and migrate `_guided_update` to `substrax.control_flow.ad.filter_custom_jvp`,
+  removing `static_argnames=("guidance",)` from `_jit_sample_candidates` and
+  `_jit_batched_sample` so guided sampling compiles once across distinct scenes,
+  agent pairs, and guidance scales; batch `_host_pool_scores` into a single
+  `jax.device_get`; replace closure-captured `jax.vmap` in `CameraEncoder` with
+  native batched `nnx.Conv`.
+- Add pure-JAX static-shape `prepare_padded_scene_jax` and chain flattening,
+  `AgentNormalizationOperator`, and target extraction as compiled `datarax.Pipeline`
+  stages in `scripts/train_wod.py` under deterministic `with closing(pipeline):`
+  (eliminating Device-to-Host-to-Device round-trips), compile `MapConditionedEvaluator`
+  mode selection and scene scoring with single-transfer `jax.device_get`.
 - Compile `steering_spine.sample_and_score` and `draw_candidates` with deterministic
   `nnx.view` and replace per-call `@nnx.jit` closures in `map_conditioned_steering`
   and `scenario_miner` with a single module-level `@partial(nnx.jit, static_argnames=("guidance",))`

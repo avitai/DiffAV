@@ -94,14 +94,18 @@ class EvaluationRunner:
         Returns:
             ``MetricsReport`` with aggregated motion and sim-agent metrics.
         """
-        accumulated: dict[str, list[float]] = {}
+        weighted_sums: dict[str, float] = {}
+        weight_totals: dict[str, float] = {}
         kinematic_summary: dict[str, list[float]] = {}
         n_batches = 0
 
         for batch in batches:
-            motion, kinematic = self._process_batch(model, batch)
+            motion, type_counts, kinematic = self._process_batch(model, batch)
             for key, val in motion.items():
-                accumulated.setdefault(key, []).append(val)
+                type_name = key.split("/", 1)[0]
+                weight = type_counts.get(type_name, 1.0)
+                weighted_sums[key] = weighted_sums.get(key, 0.0) + val * weight
+                weight_totals[key] = weight_totals.get(key, 0.0) + weight
             for key, val in kinematic.items():
                 kinematic_summary.setdefault(key, []).append(val)
             n_batches += 1
@@ -109,7 +113,7 @@ class EvaluationRunner:
         if n_batches == 0:
             logger.warning("EvaluationRunner received empty batches; returning empty report.")
 
-        metric_values = {k: sum(vs) / len(vs) for k, vs in accumulated.items()}
+        metric_values = {k: weighted_sums[k] / weight_totals[k] for k in weighted_sums}
         kin_summary = {k: sum(vs) / len(vs) for k, vs in kinematic_summary.items()}
 
         return MetricsReport(
@@ -119,15 +123,15 @@ class EvaluationRunner:
 
     def _process_batch(
         self, model: TrajectorySampler, batch: dict[str, Any]
-    ) -> tuple[dict[str, float], dict[str, float]]:
-        """Sample from model and compute metrics for one batch.
+    ) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
+        """Sample from model and compute metrics and per-type counts for one batch.
 
         Args:
             model: Model with a ``.sample()`` method.
             batch: Batch dict with required keys.
 
         Returns:
-            Tuple of (motion_metrics_dict, kinematic_summary_dict).
+            Tuple of ``(motion_metrics, type_counts, kinematic_summary)``.
         """
         prediction = model.sample(
             batch[SCENE_CONTEXT],
@@ -145,7 +149,7 @@ class EvaluationRunner:
         valid: Any = batch["ground_truth_is_valid"]
         obj_type: Any = batch["object_type"]
 
-        motion = self.motion_metrics.compute(
+        motion, type_counts = self.motion_metrics.compute_with_counts(
             predictions_wod,
             scores_wod,
             gt[jnp.newaxis],
@@ -164,4 +168,4 @@ class EvaluationRunner:
                 "collision_rate": 1.0 - result.per_feature["collision_free"],
             }
 
-        return motion, kinematic
+        return motion, type_counts, kinematic
