@@ -16,7 +16,6 @@ from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
-import optax
 from artifex.generative_models.training.rl.adapters import FlowGRPOPolicyAdapter
 from artifex.generative_models.training.rl.configs import GRPOConfig
 from artifex.generative_models.training.rl.flow_rollout import (
@@ -30,10 +29,12 @@ from artifex.generative_models.training.rl.types import (
     IterativeGenerationBatch,
 )
 from flax import nnx
+from substrax.optim import OptimizerConfig
 
 from diffav.alignment.rewards import compute_scenario_reward, SafetyReward
 from diffav.core.config import validate_positive
 from diffav.core.geometry import RoadEdges
+from diffav.core.training_utils import create_finite_guarded_optimizer
 from diffav.models.trajectory_flow import TrajectoryFlowModel
 
 
@@ -283,10 +284,9 @@ class FlowGRPOSteeringTrainer:
             nnx.clone(model, arrays=True) if reference_model is None else reference_model
         )
         self.safety_reward = SafetyReward() if safety_reward is None else safety_reward
-        self.optimizer = nnx.Optimizer(
+        self.optimizer = create_finite_guarded_optimizer(
             self.model.flow_model,
-            optax.adam(config.learning_rate),
-            wrt=nnx.Param,
+            OptimizerConfig(optimizer_type="adam", learning_rate=config.learning_rate),
         )
         self.policy_adapter = FlowGRPOPolicyAdapter(
             self.model.flow_model,

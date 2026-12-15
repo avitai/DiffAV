@@ -64,6 +64,16 @@ class SafetyRewardConfig:
                 raise ValueError(msg)
 
 
+def _resolve_optional_batch_arg(
+    value: Any, *, batched_ndim: int
+) -> tuple[jax.Array | None, int | None]:
+    """Normalize an optional reward kwarg and return its ``jax.vmap`` ``in_axes`` entry."""
+    if value is None:
+        return None, None
+    arr = jnp.asarray(value)
+    return arr, (0 if arr.ndim == batched_ndim else None)
+
+
 class CollisionReward:
     """Pairwise agent distance penalty, negated (higher = safer).
 
@@ -95,31 +105,27 @@ class CollisionReward:
             samples: Trajectories ``(batch, num_agents, future_steps, 4)``.
             conditions: Unused, present for protocol compatibility.
             **kwargs: Optional ``box_dimensions`` ``(num_agents, 2)`` or
-                ``(batch, num_agents, 2)`` and ``valid_mask``.
+                ``(batch, num_agents, 2)`` and ``valid_mask``
+                ``(num_agents, future_steps)`` or
+                ``(batch, num_agents, future_steps)``.
 
         Returns:
             Collision rewards ``(batch,)``, non-positive.
         """
         del conditions
-        box_dimensions = kwargs.get("box_dimensions")
-        valid_mask = kwargs.get("valid_mask")
-        if box_dimensions is not None and jnp.asarray(box_dimensions).ndim == 3:
-            return -jax.vmap(
-                lambda traj, dims: pairwise_collision_penalty(
-                    traj,
-                    self.threshold,
-                    valid_mask=valid_mask,
-                    box_dimensions=dims,
-                )
-            )(samples, box_dimensions)
+        dims_arr, dims_axis = _resolve_optional_batch_arg(
+            kwargs.get("box_dimensions"), batched_ndim=3
+        )
+        mask_arr, mask_axis = _resolve_optional_batch_arg(kwargs.get("valid_mask"), batched_ndim=3)
         return -jax.vmap(
-            lambda traj: pairwise_collision_penalty(
+            lambda traj, dims, mask: pairwise_collision_penalty(
                 traj,
                 self.threshold,
-                valid_mask=valid_mask,
-                box_dimensions=box_dimensions,
-            )
-        )(samples)
+                valid_mask=mask,
+                box_dimensions=dims,
+            ),
+            in_axes=(0, dims_axis, mask_axis),
+        )(samples, dims_arr, mask_arr)
 
 
 class KinematicReward:
@@ -151,13 +157,18 @@ class KinematicReward:
         Args:
             samples: Trajectories ``(batch, num_agents, future_steps, 4)``.
             conditions: Unused, present for protocol compatibility.
-            **kwargs: Unused.
+            **kwargs: Optional ``valid_mask`` ``(num_agents, future_steps)`` or
+                ``(batch, num_agents, future_steps)``.
 
         Returns:
             Kinematic rewards ``(batch,)``, non-positive.
         """
-        del conditions, kwargs
-        return -jax.vmap(self._constraint.compute_residuals)(samples)
+        del conditions
+        mask_arr, mask_axis = _resolve_optional_batch_arg(kwargs.get("valid_mask"), batched_ndim=3)
+        return -jax.vmap(
+            lambda traj, mask: self._constraint.compute_residuals(traj, valid_mask=mask),
+            in_axes=(0, mask_axis),
+        )(samples, mask_arr)
 
 
 class BoundaryReward:
@@ -185,7 +196,9 @@ class BoundaryReward:
             samples: Trajectories ``(batch, num_agents, future_steps, 4)``.
             conditions: Unused, present for protocol compatibility.
             **kwargs: Must include ``road_edges`` (a :class:`RoadEdges`)
-                or omit for zero.
+                or omit for zero. Accepts optional ``valid_mask``
+                ``(num_agents, future_steps)`` or
+                ``(batch, num_agents, future_steps)``.
 
         Returns:
             Boundary rewards ``(batch,)``, non-positive.
@@ -194,7 +207,11 @@ class BoundaryReward:
         road_edges = kwargs.get("road_edges")
         if road_edges is None:
             return jnp.zeros(samples.shape[0])
-        return -jax.vmap(lambda traj: mean_offroad_penalty(traj[:, :, :2], road_edges))(samples)
+        mask_arr, mask_axis = _resolve_optional_batch_arg(kwargs.get("valid_mask"), batched_ndim=3)
+        return -jax.vmap(
+            lambda traj, mask: mean_offroad_penalty(traj[:, :, :2], road_edges, valid_mask=mask),
+            in_axes=(0, mask_axis),
+        )(samples, mask_arr)
 
 
 class ComfortReward:
@@ -226,27 +243,42 @@ class ComfortReward:
         Args:
             samples: Trajectories ``(batch, num_agents, future_steps, 4)``.
             conditions: Unused, present for protocol compatibility.
-            **kwargs: Unused.
+            **kwargs: Optional ``valid_mask`` ``(num_agents, future_steps)`` or
+                ``(batch, num_agents, future_steps)``.
 
         Returns:
             Comfort rewards ``(batch,)``, non-positive.
         """
-        del conditions, kwargs
-        return jax.vmap(self._compute_single)(samples)
+        del conditions
+        mask_arr, mask_axis = _resolve_optional_batch_arg(kwargs.get("valid_mask"), batched_ndim=3)
+        return jax.vmap(self._compute_single, in_axes=(0, mask_axis))(samples, mask_arr)
 
-    def _compute_single(self, trajectories: jax.Array) -> jax.Array:
+    def _compute_single(
+        self,
+        trajectories: jax.Array,
+        valid_mask: jax.Array | None = None,
+    ) -> jax.Array:
         """Compute comfort reward for a single scene.
 
         Args:
             trajectories: Shape ``(num_agents, future_steps, 4)``.
+            valid_mask: Optional boolean mask ``(num_agents, future_steps)``.
 
         Returns:
             Scalar comfort reward.
         """
         velocity = trajectories[:, :, 3]
-        # Second finite difference of velocity = jerk * dt^2
-        jerk = jnp.diff(velocity, n=2, axis=-1) / (self.dt**2)
-        return -jnp.mean(jnp.abs(jerk))
+        if valid_mask is None:
+            # Second finite difference of velocity = jerk * dt^2
+            jerk = jnp.diff(velocity, n=2, axis=-1) / (self.dt**2)
+            return -jnp.mean(jnp.abs(jerk))
+        valid = valid_mask.astype(bool)
+        safe_velocity = jnp.where(valid, velocity, 0.0)
+        jerk = jnp.diff(safe_velocity, n=2, axis=-1) / (self.dt**2)
+        triple_valid = valid[:, :-2] & valid[:, 1:-1] & valid[:, 2:]
+        safe_abs_jerk = jnp.where(triple_valid, jnp.abs(jerk), 0.0)
+        denom = jnp.maximum(jnp.sum(triple_valid.astype(jerk.dtype)), 1.0)
+        return -jnp.sum(safe_abs_jerk) / denom
 
 
 type _RewardComponent = CollisionReward | KinematicReward | BoundaryReward | ComfortReward

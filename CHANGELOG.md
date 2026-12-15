@@ -37,6 +37,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Delegate `FlowConsistencyLoss` in `diffav.occupancy.losses` to
+  `opifex.core.physics.continuity.continuity_residual_loss` (midpoint
+  time discretization on interior cells with physical `cell_sizes_m`), and
+  register `OccupancyGrid` and `OccupancyGridPrediction` as JAX PyTrees.
+- Add `MapConditionedTrajectoryModel.sample_given_conditioning` so
+  `MapConditionedEvaluator` and `map_conditioned_steering` encode each scene
+  once across all rollouts under `nnx.jit`, compile `ScenarioMiner` rollout
+  and adversarial sampling loops with batched device transfers and
+  `steer_step_device`, and eliminate `DifferentiableMPCShieldPlanner`'s
+  redundant 20-step IDM scan and duplicate `pure_pursuit_steering` pass.
+- Replace quadratic/cubic memory hotspots with bounded-memory JAX primitives:
+  `one_to_many_rounded_box_distances` (`O(N)`) in `pdm_closed`, online-softmax
+  `jax.lax.associative_scan` (`O(T^2)`) in `Until.robustness`, `jax.ops.segment_sum`
+  with double-where masking in `MapEncoder`, `jax.lax.map` chunked nearest-lane
+  search in `WosacMetametric`, and `jax.lax.scan` chunked rasterization in
+  `OccupancyRasterizer`.
+- Propagate optional `(A, T)` and `(B, A, T)` `valid_mask` with double-where
+  NaN-gradient protection across `mean_offroad_penalty` and all four
+  `SafetyReward` components (`CollisionReward`, `KinematicReward`,
+  `BoundaryReward`, `ComfortReward`), guard `FlowGRPOSteeringTrainer`'s
+  optimizer with `create_finite_guarded_optimizer`, and log a warning in
+  `scripts/train_wod.py` when `--cache-dir` is ignored on non-indexed streams.
 - Cache the compiled `nnx.jit` scan runner in `TrajectoryTrainer.train_epoch_scanned`
   (passing traced epoch, key, road edges, and validity masks) and fuse
   `ScenarioMiner.adversarial_search` perturbation steps inside a cached `@nnx.jit`
