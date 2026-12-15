@@ -16,9 +16,13 @@ concurrency:
 
 jobs:
   full-suite:
-    name: Full Suite + Coverage Gate
+    name: Full Suite (shard ${{ matrix.group }}/4)
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [1, 2, 3, 4]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -31,15 +35,62 @@ jobs:
           cache-suffix: "extended"
 
       - name: Install dependencies
-        run: uv sync --locked --extra dev --extra test
+        run: uv sync --locked --extra dev --extra test --extra wod
 
-      - name: Run full test suite with the coverage gate
+      - name: Run full test suite shard
         env:
           JAX_PLATFORMS: cpu
+          XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+          TF_CPP_MIN_LOG_LEVEL: "1"
+          GROUP: ${{ matrix.group }}
+          SEED: ${{ github.run_id }}
         run: |
           uv run --no-sync pytest -m "" \
-            --cov=diffav --cov-report=term-missing --cov-report=html \
-            --cov-fail-under=94
+            --splits 4 --group "$GROUP" --splitting-algorithm least_duration \
+            --randomly-seed="$SEED" \
+            --cov=diffav --cov-fail-under=0
+          mv .coverage ".coverage.shard-$GROUP"
+
+      - name: Upload shard coverage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: extended-coverage-${{ matrix.group }}
+          path: .coverage.shard-${{ matrix.group }}
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  coverage:
+    name: Combined Coverage Gate
+    needs: full-suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          prune-cache: true
+          enable-cache: true
+          cache-suffix: "extended"
+
+      - name: Install dependencies
+        run: uv sync --locked --extra dev --extra test --extra wod
+
+      - name: Download shard coverage files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: extended-coverage-*
+          path: shards
+          merge-multiple: true
+
+      - name: Combine coverage and enforce floor
+        run: |
+          uv run --no-sync coverage combine shards
+          uv run --no-sync coverage html
+          uv run --no-sync coverage report --show-missing --fail-under=94
 
       - name: Upload coverage report
         if: always()
