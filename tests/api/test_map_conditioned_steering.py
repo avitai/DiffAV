@@ -87,6 +87,35 @@ class TestSampleSceneCandidates:
         second = sample_scene_candidates(_model(), scene, num_candidates=4, key=jax.random.key(3))
         np.testing.assert_array_equal(np.asarray(second), np.asarray(first))
 
+    def test_guided_sampling_reuses_compiled_graph_across_calls(self) -> None:
+        """Repeated guided sample_scene_candidates calls compile once instead of per-call."""
+        from diffav.models.trajectory_diffusion import GuidanceSpec
+
+        model = _model()
+        scene = _validation_scene(road_half=5.0)
+        trace_count = 0
+        orig_encode = model.encode_conditioning
+
+        def counting_encode(*args: object, **kwargs: object) -> object:
+            nonlocal trace_count
+            trace_count += 1
+            return orig_encode(*args, **kwargs)  # type: ignore[arg-type]
+
+        guidance = GuidanceSpec(reward_fn=lambda x: jnp.mean(x[..., 0]), scale=1.0)
+        model.encode_conditioning = counting_encode  # type: ignore[method-assign]
+        try:
+            first = sample_scene_candidates(
+                model, scene, num_candidates=3, guidance=guidance, key=jax.random.key(1)
+            )
+            second = sample_scene_candidates(
+                model, scene, num_candidates=3, guidance=guidance, key=jax.random.key(2)
+            )
+        finally:
+            model.encode_conditioning = orig_encode  # type: ignore[method-assign]
+        assert first.shape == (3, _SELECTED, _FUTURE, 4)
+        assert second.shape == (3, _SELECTED, _FUTURE, 4)
+        assert trace_count == 1
+
 
 class TestScoreSceneCandidates:
     def test_gate_reads_real_road_edges(self) -> None:

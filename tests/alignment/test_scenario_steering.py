@@ -297,12 +297,19 @@ class TestScenarioSteeringTrainer:
         assert any_different
 
     def test_steer_step_nan_safe(self, small_diffusion_model: TrajectoryDiffusionModel) -> None:
-        """NaN contexts do not raise; the NaN-safe path returns metrics."""
+        """All-NaN contexts fail closed with RuntimeError and leave model parameters unchanged."""
         dpo_trainer = _make_dpo_trainer(small_diffusion_model)
         config = ScenarioSteeringConfig(
             target_scenario="forward", steering_strength=0.5, num_candidates=4
         )
         trainer = ScenarioSteeringTrainer(dpo_trainer=dpo_trainer, config=config)
+        params_before = [
+            p.copy() for p in jax.tree_util.tree_leaves(nnx.state(dpo_trainer.model, nnx.Param))
+        ]
         nan_contexts = jnp.full((2, NUM_AGENTS, CONTEXT_DIM), float("nan"))
-        metrics = trainer.steer_step(nan_contexts, jax.random.key(0), num_agents=NUM_AGENTS)
-        assert isinstance(metrics, DPOAlignmentMetrics)
+        with pytest.raises(RuntimeError, match="No scene yielded a valid preference pair"):
+            trainer.steer_step(nan_contexts, jax.random.key(0), num_agents=NUM_AGENTS)
+        params_after = jax.tree_util.tree_leaves(nnx.state(dpo_trainer.model, nnx.Param))
+        for before, after in zip(params_before, params_after, strict=True):
+            assert bool(jnp.all(jnp.isfinite(after)))
+            assert bool(jnp.array_equal(after, before))

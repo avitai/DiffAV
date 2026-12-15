@@ -15,6 +15,8 @@ pairs stay world-frame here.
 
 from __future__ import annotations
 
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 from flax import nnx
@@ -27,19 +29,22 @@ from diffav.alignment.steering_spine import (
     CandidatePool,
 )
 from diffav.api.map_conditioned import MapConditionedTrajectoryModel
+from diffav.core.geometry import RoadEdges
 from diffav.evaluation.map_conditioned_evaluator import ValidationScene
 from diffav.models.trajectory_diffusion import GuidanceSpec
 
 
-@nnx.jit
-def _jit_sample_candidates_unguided(
+@partial(nnx.jit, static_argnames=("guidance",))
+def _jit_sample_candidates(
     model: MapConditionedTrajectoryModel,
     scene: dict[str, jax.Array],
     agent_rows: jax.Array,
     reference_pose: jax.Array,
     keys: jax.Array,
+    *,
+    guidance: GuidanceSpec | None = None,
 ) -> jax.Array:
-    """Encode a scene once and draw K unguided candidates under one compiled graph."""
+    """Encode a scene once and draw K candidates under one cached compiled graph."""
     anchor, scene_tokens, scene_token_valid = model.encode_conditioning(
         scene, agent_rows, freeze_tokenizer=True
     )
@@ -52,10 +57,46 @@ def _jit_sample_candidates_unguided(
                     scene_token_valid,
                     reference_pose=reference_pose,
                     key=sample_key,
+                    guidance=guidance,
                 ).trajectories
             )
         )(keys)
     )
+
+
+@partial(
+    jax.jit,
+    static_argnames=("adversary_index", "victim_index", "config", "feasibility_threshold"),
+)
+def _jit_score_scene_candidates(
+    candidates: jax.Array,
+    valid: jax.Array,
+    road_edges: RoadEdges,
+    *,
+    adversary_index: int,
+    victim_index: int,
+    config: AdversarialRewardConfig,
+    feasibility_threshold: float,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Compiled candidate scoring and off-road feasibility gating."""
+    valid_agents = jnp.any(valid.astype(bool), axis=1)
+
+    def score_one(candidate: jax.Array) -> jax.Array:
+        return adversarial_victim_reward(
+            candidate[..., :2],
+            adversary_index=adversary_index,
+            victim_index=victim_index,
+            road_edges=road_edges,
+            valid_agents=valid_agents,
+            config=config,
+        )
+
+    rewards = jax.vmap(score_one)(candidates)
+    adversary = candidates[:, adversary_index : adversary_index + 1]
+    offroad_fraction = candidate_offroad_fractions(adversary, road_edges)
+    finite = jnp.all(jnp.isfinite(candidates), axis=(-3, -2, -1)) & jnp.isfinite(rewards)
+    feasible = (offroad_fraction <= feasibility_threshold) & finite
+    return rewards, feasible, offroad_fraction
 
 
 def sample_scene_candidates(
@@ -92,39 +133,14 @@ def sample_scene_candidates(
         msg = f"num_candidates must be at least 2, got {num_candidates}"
         raise ValueError(msg)
     keys = jax.random.split(key, num_candidates)
-    if guidance is None:
-        return _jit_sample_candidates_unguided(
-            model, dict(scene.scene), scene.agent_rows, scene.reference_pose, keys
-        )
-
-    @nnx.jit
-    def _sample_guided(
-        traced_model: MapConditionedTrajectoryModel,
-        raw_scene: dict[str, jax.Array],
-        rows: jax.Array,
-        pose: jax.Array,
-        sample_keys: jax.Array,
-    ) -> jax.Array:
-        """Encode one scene once and draw K guided candidates under JIT."""
-        anchor, scene_tokens, scene_token_valid = traced_model.encode_conditioning(
-            raw_scene, rows, freeze_tokenizer=True
-        )
-        return jax.lax.stop_gradient(
-            jax.vmap(
-                lambda sample_key: (
-                    traced_model.sample_given_conditioning(
-                        anchor,
-                        scene_tokens,
-                        scene_token_valid,
-                        reference_pose=pose,
-                        key=sample_key,
-                        guidance=guidance,
-                    ).trajectories
-                )
-            )(sample_keys)
-        )
-
-    return _sample_guided(model, dict(scene.scene), scene.agent_rows, scene.reference_pose, keys)
+    return _jit_sample_candidates(
+        model,
+        dict(scene.scene),
+        scene.agent_rows,
+        scene.reference_pose,
+        keys,
+        guidance=guidance,
+    )
 
 
 def score_scene_candidates(
@@ -158,23 +174,15 @@ def score_scene_candidates(
     Returns:
         A scored, feasibility-gated :class:`CandidatePool`.
     """
-    valid_agents = jnp.any(scene.valid.astype(bool), axis=1)
-
-    def score_one(candidate: jax.Array) -> jax.Array:
-        return adversarial_victim_reward(
-            candidate[..., :2],
-            adversary_index=adversary_index,
-            victim_index=victim_index,
-            road_edges=scene.road_edges,
-            valid_agents=valid_agents,
-            config=config,
-        )
-
-    rewards = jax.vmap(score_one)(candidates)
-
-    adversary = candidates[:, adversary_index : adversary_index + 1]
-    offroad_fraction = candidate_offroad_fractions(adversary, scene.road_edges)
-    feasible = offroad_fraction <= feasibility_threshold
+    rewards, feasible, offroad_fraction = _jit_score_scene_candidates(
+        candidates,
+        scene.valid,
+        scene.road_edges,
+        adversary_index=adversary_index,
+        victim_index=victim_index,
+        config=config,
+        feasibility_threshold=feasibility_threshold,
+    )
 
     return CandidatePool(
         trajectories=candidates,

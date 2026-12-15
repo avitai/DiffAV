@@ -14,6 +14,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import partial
 from typing import Any
 
 import jax
@@ -21,6 +22,7 @@ import jax.numpy as jnp
 import numpy as np
 from calibrax.statistics.ranks import decimal_fraction, screening_cutoff_count
 from flax import nnx
+from jax import lax
 from substrax.math import safe_norm
 
 from diffav.alignment.rewards import compute_scenario_reward, SafetyReward
@@ -60,23 +62,52 @@ class CandidatePool:
     offroad_fraction: jax.Array
 
 
-def _rank01(values: jax.Array) -> jax.Array:
+def _rank01(values: jax.Array, *, mask: jax.Array | None = None) -> jax.Array:
     """Map values to tie-invariant normalized mid-ranks in [0, 1] (1 = highest value).
 
-    Uses ``jax.scipy.stats.rankdata(..., method="average")`` so tied values share
-    their average rank with zero index-order bias.
+    Uses the zero-weight sort-and-cumsum mid-rank kernel (matching
+    ``scipy.stats.rankdata(..., method="average", nan_policy="omit")`` and
+    ``calibrax.statistics.ranks.midranks``) so ``NaN`` and masked-out entries
+    carry zero weight, receive ``NaN`` in the output, and never perturb the
+    ranks of included entries (including genuine ``0.0`` or ``±inf`` values).
 
     Args:
         values: Scores, shape ``(num_candidates,)``.
+        mask: Optional boolean inclusion mask matching ``values.shape``.
 
     Returns:
-        Normalized ranks, shape ``(num_candidates,)``.
+        Normalized ranks in ``[0, 1]`` on included entries and ``NaN`` on
+        omitted/masked entries, shape ``(num_candidates,)``.
     """
     n = values.shape[0]
-    if n <= 1:
-        return jnp.full(values.shape, 0.5, dtype=values.dtype)
-    ranks = jax.scipy.stats.rankdata(values, method="average").astype(values.dtype) - 1.0
-    return ranks / (n - 1)
+    out_dtype = jnp.result_type(values.dtype, jnp.float32)
+    if n == 0:
+        return jnp.empty((0,), dtype=out_dtype)
+
+    included = ~jnp.isnan(values)
+    if mask is not None:
+        included = included & jnp.asarray(mask, dtype=bool)
+
+    zero = jnp.zeros((), dtype=out_dtype)
+    weights = jnp.where(included, jnp.ones((), dtype=out_dtype), zero)
+    safe_values = jnp.where(included, values.astype(out_dtype), zero)
+
+    ordered, sorter = lax.sort_key_val(safe_values, jnp.arange(n))
+    inverse = jnp.empty_like(sorter).at[sorter].set(jnp.arange(n, dtype=sorter.dtype))
+    obs = jnp.concatenate([jnp.array([True]), ordered[1:] != ordered[:-1]])
+    dense = obs.cumsum()[inverse]
+    boundaries = jnp.nonzero(obs, size=n + 1, fill_value=n)[0]
+    cumulative = jnp.concatenate([jnp.zeros(1, dtype=out_dtype), jnp.cumsum(weights[sorter])])
+    count = cumulative[boundaries]
+    ranks = 0.5 * (count[dense] + count[dense - 1] + 1.0)
+
+    n_valid = jnp.sum(weights)
+    normalized = jnp.where(
+        n_valid > 1.0,
+        (ranks - 1.0) / jnp.maximum(n_valid - 1.0, 1.0),
+        jnp.asarray(0.5, dtype=out_dtype),
+    )
+    return jnp.where(included, normalized, jnp.nan)
 
 
 def candidate_offroad_fractions(
@@ -137,13 +168,75 @@ def draw_candidates(
         msg = f"num_candidates must be at least 2, got {num_candidates}"
         raise ValueError(msg)
 
-    graphdef, state = nnx.split(model)
+    eval_model = nnx.view(
+        model,
+        deterministic=True,
+        use_running_average=True,
+        raise_if_not_found=False,
+    )
+    graphdef, state = nnx.split(eval_model)
 
     def sample_one(sample_key: jax.Array) -> jax.Array:
-        merged = nnx.merge(graphdef, state)
+        merged = nnx.merge(graphdef, state, copy=True)
         return sample_fn(merged, sample_key)
 
     return jax.lax.stop_gradient(jax.vmap(sample_one)(keys))
+
+
+@partial(
+    nnx.jit,
+    static_argnames=(
+        "target_scenario",
+        "feasibility_threshold",
+        "scenario_weight",
+        "safety_weight",
+        "safety_reward",
+    ),
+)
+def _jit_sample_and_score(
+    model: TrajectoryDiffusionModel,
+    context_arr: jax.Array,
+    keys: jax.Array,
+    reference_speed: jax.Array,
+    road_edges: RoadEdges | None,
+    *,
+    target_scenario: str,
+    feasibility_threshold: float,
+    scenario_weight: float,
+    safety_weight: float,
+    safety_reward: SafetyReward,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Compiled candidate sampling, rank-normalized scoring, and feasibility gating."""
+    trajectories = draw_candidates(
+        model,
+        lambda merged, sample_key: merged.sample(context_arr, key=sample_key).trajectories,
+        num_candidates=keys.shape[0],
+        keys=keys,
+    )
+    scenario_rewards = jax.vmap(
+        lambda t: compute_scenario_reward(t, target_scenario, reference_speed=reference_speed)
+    )(trajectories)
+    safety_rewards = safety_reward(trajectories)
+    finite_candidates = (
+        jnp.all(jnp.isfinite(trajectories), axis=(-3, -2, -1))
+        & jnp.isfinite(scenario_rewards)
+        & jnp.isfinite(safety_rewards)
+    )
+    rewards = scenario_weight * _rank01(
+        scenario_rewards, mask=finite_candidates
+    ) + safety_weight * _rank01(safety_rewards, mask=finite_candidates)
+
+    if road_edges is None:
+        offroad_fraction = jnp.zeros(keys.shape[0], dtype=trajectories.dtype)
+        feasible = finite_candidates
+    else:
+        offroad_fraction = candidate_offroad_fractions(trajectories, road_edges)
+        feasible = (offroad_fraction <= feasibility_threshold) & finite_candidates
+
+    return trajectories, rewards, feasible, offroad_fraction
+
+
+_DEFAULT_SAFETY_REWARD: SafetyReward = SafetyReward()
 
 
 def sample_and_score(
@@ -196,33 +289,27 @@ def sample_and_score(
     if context_arr.shape[0] != num_agents:
         msg = f"context_arr row count ({context_arr.shape[0]}) must equal num_agents ({num_agents})"
         raise ValueError(msg)
-
-    keys = jnp.stack([jax.random.fold_in(key, i) for i in range(num_candidates)])
-    trajectories = draw_candidates(
-        model,
-        lambda merged, sample_key: merged.sample(context_arr, key=sample_key).trajectories,
-        num_candidates=num_candidates,
-        keys=keys,
-    )
-
-    scenario_rewards = jax.vmap(
-        lambda t: compute_scenario_reward(t, target_scenario, reference_speed=reference_speed)
-    )(trajectories)
-    safety = safety_reward if safety_reward is not None else SafetyReward()
-    safety_rewards = safety(trajectories)
-    # Combine rank-normalized components: the scenario reward is bounded in
-    # [-1, 1] while the safety composite is unbounded (large negative on
-    # heavily violating samples), so raw addition lets safety drown the
-    # steering target. Ranks are scale-free.
-    rewards = scenario_weight * _rank01(scenario_rewards) + safety_weight * _rank01(safety_rewards)
-
+    if num_candidates < 2:
+        msg = f"num_candidates must be at least 2, got {num_candidates}"
+        raise ValueError(msg)
     if road_edges is None:
         logger.warning("sample_and_score called without road_edges; feasibility gate is inactive.")
-        offroad_fraction = jnp.zeros(num_candidates)
-        feasible = jnp.ones(num_candidates, dtype=bool)
-    else:
-        offroad_fraction = candidate_offroad_fractions(trajectories, road_edges)
-        feasible = offroad_fraction <= feasibility_threshold
+
+    keys = jnp.stack([jax.random.fold_in(key, i) for i in range(num_candidates)])
+    safety = safety_reward if safety_reward is not None else _DEFAULT_SAFETY_REWARD
+    speed_arr = jnp.asarray(reference_speed, dtype=context_arr.dtype)
+    trajectories, rewards, feasible, offroad_fraction = _jit_sample_and_score(
+        model,
+        context_arr,
+        keys,
+        speed_arr,
+        road_edges,
+        target_scenario=target_scenario,
+        feasibility_threshold=feasibility_threshold,
+        scenario_weight=scenario_weight,
+        safety_weight=safety_weight,
+        safety_reward=safety,
+    )
 
     return CandidatePool(
         trajectories=trajectories,

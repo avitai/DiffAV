@@ -401,6 +401,41 @@ class TestMakeAdversarialGuidance:
         singleton = _rank01(jnp.array([7.0], dtype=jnp.float32))
         np.testing.assert_allclose(np.asarray(singleton), np.array([0.5], dtype=np.float32))
 
+        # Partial NaN omits only NaN without poisoning remaining valid entries.
+        partial_nan = jax.jit(_rank01)(jnp.array([1.0, 2.0, jnp.nan, 3.0], dtype=jnp.float32))
+        np.testing.assert_allclose(
+            np.asarray(partial_nan),
+            np.array([0.0, 0.5, np.nan, 1.0], dtype=np.float32),
+            atol=1e-6,
+            equal_nan=True,
+        )
+        # Single valid element among NaNs maps to midpoint 0.5; all-NaN stays all-NaN.
+        single_valid = _rank01(jnp.array([jnp.nan, 42.0, jnp.nan], dtype=jnp.float32))
+        np.testing.assert_allclose(
+            np.asarray(single_valid),
+            np.array([np.nan, 0.5, np.nan], dtype=np.float32),
+            atol=1e-6,
+            equal_nan=True,
+        )
+        all_nan = _rank01(jnp.array([jnp.nan, jnp.nan], dtype=jnp.float32))
+        assert bool(jnp.all(jnp.isnan(all_nan)))
+
+        # IEEE-754 infinities remain ordered unless excluded by an explicit mask.
+        with_inf = _rank01(jnp.array([-jnp.inf, 0.0, jnp.inf], dtype=jnp.float32))
+        np.testing.assert_allclose(
+            np.asarray(with_inf), np.array([0.0, 0.5, 1.0], dtype=np.float32), atol=1e-6
+        )
+        masked_finite = _rank01(
+            jnp.array([0.0, jnp.inf, 2.0, 0.0, -jnp.inf], dtype=jnp.float32),
+            mask=jnp.array([True, False, True, True, False]),
+        )
+        np.testing.assert_allclose(
+            np.asarray(masked_finite),
+            np.array([0.25, np.nan, 1.0, 0.25, np.nan], dtype=np.float32),
+            atol=1e-6,
+            equal_nan=True,
+        )
+
     def test_adversarial_victim_reward_double_where_blocks_invalid_nan_agents(self) -> None:
         """NaN positions in invalid padded agents never poison reward or adversary gradients."""
         from diffav.alignment.steering_spine import (
