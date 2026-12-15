@@ -1038,3 +1038,30 @@ class TestPhysicsAlphaBarAnnealing:
         assert bool(jnp.isfinite(s2["total_loss"]))
         assert traces_after_epoch_1 == 1
         assert trace_count == 1
+
+    def test_trainer_has_no_jit_cycle_and_snapshot_copies_for_donation(self) -> None:
+        """Module-level @nnx.jit avoids self cycles and _snapshot owns distinct arrays."""
+        import gc
+        import weakref
+
+        traj, ctx = _sample_data()
+        trainer = TrajectoryTrainer(_make_model(), TrainerConfig())
+        snap = trainer._snapshot()  # pyright: ignore[reportPrivateUsage]
+        snap_leaves = [x for x in jax.tree.leaves(snap.model_state) if isinstance(x, jax.Array)]
+        live_leaves = [
+            x for x in jax.tree.leaves(nnx.state(trainer.model)) if isinstance(x, jax.Array)
+        ]
+        assert snap_leaves
+        assert all(s is not lv for s, lv in zip(snap_leaves, live_leaves, strict=True))
+
+        # Repeated compiled train steps + rollback must work safely with buffer donation.
+        trainer.train_step(traj, ctx, key=jax.random.key(1))
+        trainer.train_step(traj, ctx, key=jax.random.key(2))
+        trainer._restore(snap)  # pyright: ignore[reportPrivateUsage]
+        restored = trainer.train_step(traj, ctx, key=jax.random.key(3))
+        assert bool(jnp.isfinite(restored.total_loss))
+
+        trainer_ref = weakref.ref(trainer)
+        del trainer, snap, snap_leaves, live_leaves
+        gc.collect()
+        assert trainer_ref() is None

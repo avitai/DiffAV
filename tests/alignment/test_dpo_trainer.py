@@ -698,11 +698,12 @@ class TestReferenceAlignedBehaviour:
         def spy(
             model: TrajectoryDiffusionModel,
             optimizer: nnx.Optimizer[Any],
+            reference_model: TrajectoryDiffusionModel | None,
             batch: dict[str, jax.Array],
             key: jax.Array,
         ) -> tuple[jax.Array, dict[str, jax.Array]]:
             calls.append(True)
-            return original(model, optimizer, batch, key)
+            return original(model, optimizer, reference_model, batch, key)
 
         trainer._jitted_dpo_step = spy  # type: ignore[method-assign]  # pyright: ignore[reportPrivateUsage]
         metrics = trainer.train_step(dpo_batch, jax.random.key(0))
@@ -729,3 +730,86 @@ class TestReferenceAlignedBehaviour:
         """simpo_gamma must be non-negative."""
         with pytest.raises(ValueError, match="simpo_gamma"):
             DPOAlignmentConfig(simpo_gamma=-0.1)
+
+    def test_physics_weight_produces_nonzero_parameter_gradients(
+        self,
+        small_diffusion_model: TrajectoryDiffusionModel,
+        dpo_batch: dict[str, jax.Array],
+    ) -> None:
+        """physics_weight > 0 must score the model x0 reconstruction and change gradients."""
+        ref = create_reference_model(small_diffusion_model)
+        physics = DiffAVPhysicsLoss()
+        m_no = nnx.clone(small_diffusion_model, arrays=True)
+        m_yes = nnx.clone(small_diffusion_model, arrays=True)
+        trainer_no = DPOAlignmentTrainer(
+            model=m_no,
+            optimizer=_make_optimizer(m_no),
+            config=DPOAlignmentConfig(physics_weight=0.0),
+            reference_model=nnx.clone(ref, arrays=True),
+            physics=physics,
+        )
+        trainer_yes = DPOAlignmentTrainer(
+            model=m_yes,
+            optimizer=_make_optimizer(m_yes),
+            config=DPOAlignmentConfig(physics_weight=10.0),
+            reference_model=nnx.clone(ref, arrays=True),
+            physics=physics,
+        )
+
+        key = jax.random.key(7)
+        (_, _), grads_no = nnx.value_and_grad(
+            lambda m: trainer_no.compute_dpo_loss(dpo_batch, key, policy_model=m), has_aux=True
+        )(m_no)
+        (_, aux_yes), grads_yes = nnx.value_and_grad(
+            lambda m: trainer_yes.compute_dpo_loss(dpo_batch, key, policy_model=m), has_aux=True
+        )(m_yes)
+        assert float(aux_yes["physics_loss"]) > 0.0
+        max_grad_diff = max(
+            float(jnp.max(jnp.abs(a - b)))
+            for a, b in zip(
+                jax.tree_util.tree_leaves(grads_no),
+                jax.tree_util.tree_leaves(grads_yes),
+                strict=True,
+            )
+        )
+        assert max_grad_diff > 1e-6
+
+    def test_jitted_train_step_tracks_updated_reference_model(
+        self,
+        small_diffusion_model: TrajectoryDiffusionModel,
+        dpo_batch: dict[str, jax.Array],
+    ) -> None:
+        """Compiled train_step must read live reference_model weights, not frozen constants."""
+        import gc
+        import weakref
+
+        import optax
+
+        policy = nnx.clone(small_diffusion_model, arrays=True)
+        ref = create_reference_model(policy)
+        zero_lr_opt = nnx.Optimizer(policy, optax.sgd(0.0), wrt=nnx.Param)
+        trainer = DPOAlignmentTrainer(
+            model=policy,
+            optimizer=zero_lr_opt,
+            config=DPOAlignmentConfig(physics_weight=0.0),
+            reference_model=ref,
+        )
+        key = jax.random.key(19)
+        before = trainer.train_step(dpo_batch, key)
+        assert float(before.dpo_loss) == pytest.approx(float(jnp.log(2.0)), rel=1e-5)
+
+        scaled_ref = jax.tree.map(
+            lambda x: x * 5.0 if jnp.issubdtype(x.dtype, jnp.floating) else x,
+            nnx.state(ref),
+        )
+        nnx.update(ref, scaled_ref)
+        eager_after, _ = trainer.compute_dpo_loss(dpo_batch, key)
+        jit_after = trainer.train_step(dpo_batch, key)
+        assert abs(float(eager_after) - float(before.dpo_loss)) > 1e-3
+        assert float(jit_after.dpo_loss) == pytest.approx(float(eager_after), rel=1e-4, abs=1e-5)
+
+        # Ensure module-level @nnx.jit holds no reference cycle back to trainer.
+        trainer_ref = weakref.ref(trainer)
+        del trainer, zero_lr_opt, policy, ref
+        gc.collect()
+        assert trainer_ref() is None

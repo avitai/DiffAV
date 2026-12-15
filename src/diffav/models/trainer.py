@@ -30,6 +30,7 @@ import math
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from functools import partial
 from types import TracebackType
 from typing import Any, Self
 
@@ -184,12 +185,135 @@ class TrainingMetrics:
     profile: StepProfile = field(default_factory=StepProfile)
 
 
+def _copy_if_array(leaf: Any) -> Any:
+    """Copy JAX arrays so donated training buffers never invalidate rollback snapshots."""
+    return leaf.copy() if isinstance(leaf, jax.Array) else leaf
+
+
+def _compute_train_step_impl(
+    model: TrajectoryDiffusionModel,
+    optimizer: nnx.Optimizer[Any],
+    trajectories: jax.Array,
+    scene_context: jax.Array,
+    key: jax.Array,
+    epoch: jax.Array | int,
+    road_edges: RoadEdges | None,
+    valid_mask: jax.Array | None,
+    *,
+    physics: DiffAVPhysicsLoss | None,
+    config: TrainerConfig,
+    reports_learning_rate: bool,
+) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """Unbound JIT-compatible core of a diffusion training step."""
+
+    def loss_fn(
+        traced_model: TrajectoryDiffusionModel,
+    ) -> tuple[jax.Array, dict[str, jax.Array]]:
+        """Compute combined diffusion + physics loss for differentiation."""
+
+        def scene_losses(
+            scene_traj: jax.Array,
+            scene_ctx: jax.Array,
+            scene_key: jax.Array,
+            timestep_stratum: tuple[jax.Array, int] | None,
+            scene_valid: jax.Array | None,
+        ) -> tuple[jax.Array, jax.Array]:
+            outputs = traced_model.compute_loss_outputs(
+                scene_traj,
+                scene_ctx,
+                key=scene_key,
+                valid_mask=scene_valid,
+                timestep_stratum=timestep_stratum,
+            )
+            if physics is None:
+                return outputs.loss, jnp.array(0.0)
+            physics_total, _ = physics.compute_loss(
+                outputs.prediction, epoch, road_edges, scene_valid
+            )
+            if config.physics_x0_annealing:
+                physics_total = outputs.alpha_bar_t * physics_total
+            return outputs.loss, physics_total
+
+        if trajectories.ndim == 4:
+            batch_size = trajectories.shape[0]
+            scene_keys = jax.random.split(key, batch_size)
+            strata = jnp.arange(batch_size)
+            valid_axis = 0 if valid_mask is not None else None
+            diffusion_losses, physics_losses = jax.vmap(
+                scene_losses, in_axes=(0, 0, 0, (0, None), valid_axis)
+            )(trajectories, scene_context, scene_keys, (strata, batch_size), valid_mask)
+            diffusion_loss = jnp.mean(diffusion_losses)
+            physics_loss = jnp.mean(physics_losses)
+        else:
+            diffusion_loss, physics_loss = scene_losses(
+                trajectories, scene_context, key, None, valid_mask
+            )
+
+        physics_weight = (
+            physics.get_current_weight(epoch) if physics is not None else jnp.array(0.0)
+        )
+        total = diffusion_loss + physics_loss
+
+        aux = {
+            "diffusion_loss": diffusion_loss,
+            "physics_loss": physics_loss,
+            "physics_weight": physics_weight,
+        }
+        return total, aux
+
+    (total_loss, aux), grads = nnx.value_and_grad(loss_fn, has_aux=True)(model)
+
+    grad_norm = jnp.asarray(optax.tree.norm(grads))
+
+    safe_grads, has_nan = nan_safe_gradients(total_loss, grads)
+    grads_to_apply = safe_grads if config.stability.nan_detection else grads
+
+    optimizer.update(model, grads_to_apply)
+
+    aux["grad_norm"] = grad_norm
+    aux["has_nan"] = has_nan
+    if reports_learning_rate:
+        aux["learning_rate"] = current_learning_rate(optimizer)
+
+    return total_loss, aux
+
+
+def _make_train_step_runner(
+    step_fn: Callable[..., tuple[jax.Array, dict[str, jax.Array]]],
+) -> Callable[..., tuple[jax.Array, dict[str, jax.Array]]]:
+    """Build a module-level buffer-donating ``@nnx.jit`` step runner with no trainer cycle."""
+
+    @nnx.jit(donate_argnames=("model", "optimizer"))
+    def _run_step(
+        model: TrajectoryDiffusionModel,
+        optimizer: nnx.Optimizer[Any],
+        trajectories: jax.Array,
+        scene_context: jax.Array,
+        key: jax.Array,
+        epoch: jax.Array | int,
+        road_edges: RoadEdges | None = None,
+        valid_mask: jax.Array | None = None,
+    ) -> tuple[jax.Array, dict[str, jax.Array]]:
+        return step_fn(
+            model,
+            optimizer,
+            trajectories,
+            scene_context,
+            key,
+            epoch,
+            road_edges,
+            valid_mask,
+        )
+
+    return _run_step
+
+
 def _make_scanned_epoch_runner(
     step_fn: Callable[..., tuple[jax.Array, dict[str, jax.Array]]],
 ) -> Callable[..., dict[str, jax.Array]]:
     """Build a cached ``@nnx.jit`` scanned-epoch runner over ``(model, optimizer)`` state."""
 
-    @nnx.jit
+    @nnx.jit(donate_argnames=("model", "optimizer"))
     def _run_scanned_epoch(
         model: TrajectoryDiffusionModel,
         optimizer: nnx.Optimizer[Any],
@@ -363,12 +487,18 @@ class TrajectoryTrainer:
                 }
             )
 
-        # Compiled distributed step, built once
-        self._jitted_step = nnx.jit(self.compute_train_step)
+        # Unbound step callable capturing only static trainer config/physics (no self cycle)
+        step_impl = partial(
+            _compute_train_step_impl,
+            physics=self._physics,
+            config=self.config,
+            reports_learning_rate=self._reports_learning_rate,
+        )
+        self._jitted_step = _make_train_step_runner(step_impl)
         self._sharded_mesh: jax.sharding.Mesh | None = None
 
         # Internal step/epoch/FLOP counters and cached compiled scanned-epoch runner
-        self._counters = _TrainerCounters(_make_scanned_epoch_runner(self.compute_train_step))
+        self._counters = _TrainerCounters(_make_scanned_epoch_runner(step_impl))
 
     def __enter__(self) -> Self:
         """Enter the trainer context manager."""
@@ -485,97 +615,30 @@ class TrajectoryTrainer:
             ``physics_weight``, ``grad_norm``, ``has_nan`` and, when the optimizer
             carries one, the applied ``learning_rate``.
         """
-        # Physics config comes from self (static in JIT); epoch is traced.
-        physics = self._physics
-
-        def loss_fn(
-            model: TrajectoryDiffusionModel,
-        ) -> tuple[jax.Array, dict[str, jax.Array]]:
-            """Compute combined diffusion + physics loss for differentiation."""
-
-            def scene_losses(
-                scene_traj: jax.Array,
-                scene_ctx: jax.Array,
-                scene_key: jax.Array,
-                timestep_stratum: tuple[jax.Array, int] | None,
-                scene_valid: jax.Array | None,
-            ) -> tuple[jax.Array, jax.Array]:
-                outputs = model.compute_loss_outputs(
-                    scene_traj,
-                    scene_ctx,
-                    key=scene_key,
-                    valid_mask=scene_valid,
-                    timestep_stratum=timestep_stratum,
-                )
-                if physics is None:
-                    return outputs.loss, jnp.array(0.0)
-                physics_total, _ = physics.compute_loss(
-                    outputs.prediction, epoch, road_edges, scene_valid
-                )
-                if self.config.physics_x0_annealing:
-                    physics_total = outputs.alpha_bar_t * physics_total
-                return outputs.loss, physics_total
-
-            if trajectories.ndim == 4:
-                batch_size = trajectories.shape[0]
-                scene_keys = jax.random.split(key, batch_size)
-                strata = jnp.arange(batch_size)
-                valid_axis = 0 if valid_mask is not None else None
-                diffusion_losses, physics_losses = jax.vmap(
-                    scene_losses, in_axes=(0, 0, 0, (0, None), valid_axis)
-                )(trajectories, scene_context, scene_keys, (strata, batch_size), valid_mask)
-                diffusion_loss = jnp.mean(diffusion_losses)
-                physics_loss = jnp.mean(physics_losses)
-            else:
-                diffusion_loss, physics_loss = scene_losses(
-                    trajectories, scene_context, key, None, valid_mask
-                )
-
-            physics_weight = (
-                physics.get_current_weight(epoch) if physics is not None else jnp.array(0.0)
-            )
-            total = diffusion_loss + physics_loss
-
-            aux = {
-                "diffusion_loss": diffusion_loss,
-                "physics_loss": physics_loss,
-                "physics_weight": physics_weight,
-            }
-            return total, aux
-
-        (total_loss, aux), grads = nnx.value_and_grad(
-            loss_fn,
-            has_aux=True,
-        )(model)
-
-        grad_norm = jnp.asarray(optax.tree.norm(grads))
-
-        safe_grads, has_nan = nan_safe_gradients(total_loss, grads)
-        # Honest gating: zeroing only happens when stability.nan_detection is on
-        # (self.config is static under JIT, so this is a compile-time branch).
-        grads_to_apply = safe_grads if self.config.stability.nan_detection else grads
-
-        optimizer.update(model, grads_to_apply)
-
-        aux["grad_norm"] = grad_norm
-        aux["has_nan"] = has_nan
-        if self._reports_learning_rate:
-            # Static under JIT: read with the loss, no extra transfer per step.
-            aux["learning_rate"] = current_learning_rate(optimizer)
-
-        return total_loss, aux
+        return _compute_train_step_impl(
+            model,
+            optimizer,
+            trajectories,
+            scene_context,
+            key,
+            epoch,
+            road_edges,
+            valid_mask,
+            physics=self._physics,
+            config=self.config,
+            reports_learning_rate=self._reports_learning_rate,
+        )
 
     def _snapshot(self) -> _StableTrainingState:
-        """Capture the current model/optimizer state for rollback.
+        """Capture an owned copy of model/optimizer state for rollback.
 
-        ``nnx.state`` returns a live view that tracks later variable
-        updates; tree-mapping detaches it into a fixed snapshot (arrays
-        are immutable, so no device copy is needed).
+        ``nnx.state`` returns a live view, and ``donate_argnames`` may
+        recycle device buffers on subsequent compiled steps; copying each
+        array keeps the rollback snapshot valid after donation.
         """
-        detach = lambda leaf: leaf  # noqa: E731 - identity map detaches the live view
         return _StableTrainingState(
-            model_state=jax.tree.map(detach, nnx.state(self.model)),
-            optimizer_state=jax.tree.map(detach, nnx.state(self.optimizer)),
+            model_state=jax.tree.map(_copy_if_array, nnx.state(self.model)),
+            optimizer_state=jax.tree.map(_copy_if_array, nnx.state(self.optimizer)),
             step=self._counters.step,
             epoch=self._counters.epoch,
         )
