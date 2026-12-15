@@ -12,6 +12,11 @@ from diffav.alignment.dpo_trainer import (
     DPOAlignmentMetrics,
     DPOAlignmentTrainer,
 )
+from diffav.alignment.flow_grpo_steering import (
+    FlowGRPOSteeringConfig,
+    FlowGRPOSteeringMetrics,
+    FlowGRPOSteeringTrainer,
+)
 from diffav.alignment.preferences import (
     PreferenceBatch,
     PreferencePair,
@@ -50,6 +55,9 @@ __all__ = [
     "DPOAlignmentConfig",
     "DPOAlignmentMetrics",
     "DPOAlignmentTrainer",
+    "FlowGRPOSteeringConfig",
+    "FlowGRPOSteeringMetrics",
+    "FlowGRPOSteeringTrainer",
     "KinematicReward",
     "PreferenceBatch",
     "PreferencePair",

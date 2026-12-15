@@ -39,11 +39,14 @@ class SteeringStrategy(enum.StrEnum):
     interpolation weight λ — one expert run serves every strength.
     ``GUIDANCE`` trains nothing: sampling takes reward-gradient ascent steps
     in x̂₀-space with ``steering_strength`` as the guidance scale η.
+    ``FLOW_GRPO`` trains a continuous-time flow matching policy via partial
+    ODE-to-SDE window rollouts and Dr.GRPO updates.
     """
 
     RANKED_DPO = "ranked_dpo"
     WEIGHT_SOUP = "weight_soup"
     GUIDANCE = "guidance"
+    FLOW_GRPO = "flow_grpo"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
