@@ -61,17 +61,22 @@ class CandidatePool:
 
 
 def _rank01(values: jax.Array) -> jax.Array:
-    """Map values to their normalized ranks in [0, 1] (1 = highest value).
+    """Map values to tie-invariant normalized mid-ranks in [0, 1] (1 = highest value).
+
+    Uses ``jax.scipy.stats.rankdata(..., method="average")`` so tied values share
+    their average rank with zero index-order bias.
 
     Args:
-        values: Scores, shape ``(num_candidates,)`` with at least 2 entries.
+        values: Scores, shape ``(num_candidates,)``.
 
     Returns:
         Normalized ranks, shape ``(num_candidates,)``.
     """
-    order = jnp.argsort(values)
-    ranks = jnp.zeros_like(values).at[order].set(jnp.arange(values.shape[0], dtype=values.dtype))
-    return ranks / (values.shape[0] - 1)
+    n = values.shape[0]
+    if n <= 1:
+        return jnp.full(values.shape, 0.5, dtype=values.dtype)
+    ranks = jax.scipy.stats.rankdata(values, method="average").astype(values.dtype) - 1.0
+    return ranks / (n - 1)
 
 
 def candidate_offroad_fractions(

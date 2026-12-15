@@ -205,3 +205,56 @@ class TestWosacMetametric:
         assert float(primal) == 0.0
         assert bool(jnp.all(jnp.isfinite(grad)))
         assert bool(jnp.isfinite(tangent))
+
+    def test_empty_validity_excludes_vacuous_features_instead_of_fabricating_one(self) -> None:
+        """All-False validity returns NaN rather than fabricating exp(0.0) == 1.0."""
+        import math
+
+        edges = _road_edges()
+        log = _rollouts(1)
+        sim = _rollouts(4)
+        all_false = jnp.zeros((_AGENTS, _STEPS), dtype=bool)
+        result = WosacMetametric().compute(
+            compute_metametric_features(log, all_false, edges, collision_threshold=1.0),
+            compute_metametric_features(sim, all_false, edges, collision_threshold=1.0),
+        )
+        assert result.active_weight_sum == 0.0
+        assert math.isnan(result.normalized_metametric)
+        assert math.isnan(result.kinematic_score)
+        assert math.isnan(result.interactive_score)
+        assert math.isnan(result.map_score)
+        assert all(math.isnan(score) for score in result.per_feature.values())
+
+        # Pedestrian/cyclist-only scene (vehicle_mask all-False): TTC is vacuous (NaN)
+        # and must not inflate interactive_score or active_weight_sum.
+        valid_all = jnp.ones((_AGENTS, _STEPS), dtype=bool)
+        no_vehicles = jnp.zeros((_AGENTS,), dtype=bool)
+        lf = compute_metametric_features(log, valid_all, edges, collision_threshold=1.0)
+        sf = compute_metametric_features(sim, valid_all, edges, collision_threshold=1.0)
+        from dataclasses import replace
+
+        from diffav.evaluation.wosac_metametric import OptionalMetametricFeatures
+
+        ttc_dummy = jnp.ones((1, _AGENTS, _STEPS), dtype=jnp.float32)
+        ttc_sim = jnp.ones((4, _AGENTS, _STEPS), dtype=jnp.float32)
+        lf_ttc = replace(
+            lf,
+            optional=OptionalMetametricFeatures(
+                time_to_collision=ttc_dummy, vehicle_mask=no_vehicles
+            ),
+        )
+        sf_ttc = replace(
+            sf,
+            optional=OptionalMetametricFeatures(
+                time_to_collision=ttc_sim, vehicle_mask=no_vehicles
+            ),
+        )
+        ped_res = WosacMetametric().compute(lf_ttc, sf_ttc)
+        assert math.isnan(ped_res.per_feature["time_to_collision"])
+        assert math.isfinite(ped_res.interactive_score)
+        assert math.isfinite(ped_res.normalized_metametric)
+        base_res = WosacMetametric().compute(lf, sf)
+        assert ped_res.active_weight_sum == pytest.approx(base_res.active_weight_sum, rel=1e-6)
+        assert ped_res.normalized_metametric == pytest.approx(
+            base_res.normalized_metametric, rel=1e-6
+        )
