@@ -69,9 +69,10 @@ Trajectory generation models, physics-informed training loop, and checkpointing.
 | Module | Description |
 |--------|-------------|
 | [trajectory_diffusion](models/trajectory_diffusion.md) | `TrajectoryDiffusionModel` — DDPM with FactorizedSceneBackbone |
+| [trajectory_flow](models/trajectory_flow.md) | `TrajectoryFlowModel` — conditional flow matching with FactorizedSceneBackbone |
 | [factorized_backbone](models/factorized_backbone.md) | `FactorizedSceneBackbone` — factorized temporal + social backbone for trajectory diffusion |
 | [trainer](models/trainer.md) | `TrajectoryTrainer` — physics-informed training loop with adaptive weighting |
-| [checkpointing](models/checkpointing.md) | `DiffAVCheckpointManager` — Orbax-backed model state persistence |
+| [checkpointing](models/checkpointing.md) | `DiffAVCheckpointManager` — `substrax` format-3 model state persistence |
 
 ## Planners
 
@@ -103,6 +104,7 @@ Safety reward functions, DPO preference construction, and trajectory alignment t
 | [rewards](alignment/rewards.md) | `CollisionReward`, `KinematicReward`, `BoundaryReward`, `ComfortReward`, `SafetyReward` |
 | [preferences](alignment/preferences.md) | `PreferencePairBuilder`, `PreferenceBatch` — ranked pair construction for DPO |
 | [dpo_trainer](alignment/dpo_trainer.md) | `DPOAlignmentTrainer` — Diffusion-DPO with Monte Carlo log-probability estimation |
+| [flow_grpo_steering](alignment/flow_grpo_steering.md) | `FlowGRPOSteeringTrainer` — compiled online Flow-GRPO scenario steering |
 | [scenario_steering](alignment/scenario_steering.md) | `ScenarioSteeringTrainer` — ranked-DPO steering toward a target scenario type |
 | [steering_spine](alignment/steering_spine.md) | `sample_and_score`, `build_steering_pairs` — shared candidate scoring and gating |
 | [weight_soup](alignment/weight_soup.md) | `make_weight_soup`, `make_rewarded_soup`, `simplex_grid` — 2-way and N-model parameter interpolation |
@@ -156,4 +158,5 @@ The high-level public entry point.
 | Module | Description |
 |--------|-------------|
 | [scenario_miner](api/scenario_miner.md) | `ScenarioMiner` — generate, steer, evaluate, and adversarially search |
+| [map_conditioned](api/map_conditioned.md) | `MapConditionedTrajectoryModel` — end-to-end map tokenization and cross-attended diffusion |
 | [config](api/config.md) | `MinerConfig`, `Scenario`, `FailureCase` containers |

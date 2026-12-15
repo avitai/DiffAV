@@ -3,7 +3,9 @@
 Delegates all convex quadratic programming to ``opifex.solvers.qp.solve_qp``
 (Ruiz equilibration, restarted PDHG, OSQP §4.3 reduced KKT active-set polish,
 ``ImplicitAdjoint`` dual-mode AD, and ``guard_unconverged_tangents``) and
-selective MRM abstention to ``opifex.uncertainty.{selective,conformal}``
+selective MRM abstention and risk-coverage scoring to
+``opifex.uncertainty.{selective,conformal}`` and
+``calibrax.metrics.functional.uncertainty.area_under_risk_coverage``
 (Geifman & El-Yaniv 2017; Bates et al. 2021 RCPS).
 """
 
