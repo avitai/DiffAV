@@ -323,8 +323,8 @@ class TestSceneBackboneArchitecture:
     """Factorized scene-diffusion backbone architecture constants."""
 
     def test_architecture_version(self) -> None:
-        """x0-prediction is revision 3 (epsilon-prediction weights invalid)."""
-        assert SCENE_BACKBONE_ARCHITECTURE_VERSION == 3
+        """Revision 4 uses artifex AdaptiveLayerNormModulation and flash attention."""
+        assert SCENE_BACKBONE_ARCHITECTURE_VERSION == 4
 
     def test_ctgpp_layer_counts(self) -> None:
         """Default block/layer counts mirror the CTG++ T2.S1 factorization."""

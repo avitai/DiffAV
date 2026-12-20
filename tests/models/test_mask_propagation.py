@@ -46,13 +46,13 @@ class TestEmptySceneTokenAndPaddingIsolation:
         rngs = nnx.Rngs(params=jax.random.key(0))
         backbone = FactorizedSceneBackbone(cfg, rngs=rngs)
         for idx, block in enumerate(backbone.blocks):
-            assert block.adaln.bias is not None
-            block.adaln.bias[...] = jax.random.normal(
-                jax.random.key(10 + idx), block.adaln.bias[...].shape
+            assert block.adaln.proj.bias is not None
+            block.adaln.proj.bias[...] = jax.random.normal(
+                jax.random.key(10 + idx), block.adaln.proj.bias[...].shape
             )
-        assert backbone.output_adaln.bias is not None
-        backbone.output_adaln.bias[...] = jax.random.normal(
-            jax.random.key(99), backbone.output_adaln.bias[...].shape
+        assert backbone.output_adaln.proj.bias is not None
+        backbone.output_adaln.proj.bias[...] = jax.random.normal(
+            jax.random.key(99), backbone.output_adaln.proj.bias[...].shape
         )
         backbone.eval()
 
