@@ -13,16 +13,22 @@ from typing import Any, Literal
 import jax
 import jax.numpy as jnp
 from artifex.generative_models.core.configuration import NoiseScheduleConfig
+from artifex.generative_models.core.configuration.diffusion_config import DiffusionPredictionType
 from artifex.generative_models.core.configuration.extension_config import PotentialGuidanceConfig
 from artifex.generative_models.core.noise_schedule import (
     create_noise_schedule,
     NoiseSchedule,
+    weight_for_prediction_type,
+)
+from artifex.generative_models.core.sampling.inference import (
+    inference_view,
+    run_in_inference_mode,
 )
 from artifex.generative_models.extensions.base.constraints import PotentialGuidanceExtension
 from flax import nnx
 from substrax.control_flow.ad import filter_custom_jvp
 from substrax.control_flow.trees import combine, is_inexact_array, partition
-from substrax.math import safe_divide, safe_norm, safe_sqrt
+from substrax.math import safe_divide, safe_sqrt
 
 from diffav.core.config import (
     FactorizedBackboneHyperparams,
@@ -54,19 +60,12 @@ def _clipped_potential_grad(
         PotentialGuidanceConfig(
             name="trajectory_guidance",
             guidance_scale=1.0,
-            gradient_clip=None,
+            gradient_clip=grad_clip,
+            clip_mode="global",
         ),
         potential_fn=lambda x_in, _ctx: potential_fn(x_in),
     )
-    grad = ext.potential_grad(x0, {"sample": x0})
-    if grad_clip is not None:
-        grad_norm = safe_norm(grad.reshape(-1))
-        clip_val = jnp.asarray(grad_clip, dtype=grad.dtype)
-        over = grad_norm > clip_val
-        safe_denom = jnp.where(over, grad_norm, clip_val)
-        scale = jnp.where(over, safe_divide(clip_val, safe_denom), jnp.ones_like(grad_norm))
-        grad = grad * scale
-    return grad
+    return ext.potential_grad(x0, {"sample": x0})
 
 
 def _denormalize_with_config(
@@ -558,25 +557,6 @@ class TrajectoryDiffusionModel(nnx.Module):
         is_not_zero = (t_val > 0).astype(jnp.float32)
         return mean + temperature * is_not_zero * jnp.exp(0.5 * log_var) * noise
 
-    def _ddim_timesteps(
-        self,
-        num_sampling_steps: int,
-        skip_type: Literal["uniform", "quadratic"],
-    ) -> tuple[jax.Array, jax.Array]:
-        """Build descending DDIM ``(t, t_prev)`` schedule matching ``artifex`` ``DDIMModel``."""
-        total = self.config.schedule.num_timesteps
-        if skip_type == "uniform":
-            ascending = jnp.linspace(0, total - 1, num_sampling_steps, dtype=jnp.int32)
-        elif skip_type == "quadratic":
-            seq = jnp.linspace(0.0, jnp.sqrt(total * 0.8), num_sampling_steps) ** 2
-            ascending = jnp.asarray(seq, dtype=jnp.int32)
-        else:
-            msg = f"ddim_skip_type must be 'uniform' or 'quadratic', got {skip_type!r}"
-            raise ValueError(msg)
-        timesteps = jnp.flip(ascending)
-        t_prevs = jnp.concatenate([timesteps[1:], jnp.full((1,), -1, dtype=jnp.int32)], axis=0)
-        return timesteps, t_prevs
-
     def ddim_step(
         self,
         x_t: jax.Array,
@@ -611,26 +591,47 @@ class TrajectoryDiffusionModel(nnx.Module):
         )
         t_idx = jnp.asarray(t, dtype=jnp.int32)
         t_prev_idx = jnp.asarray(t_prev, dtype=jnp.int32)
+        safe_prev = jnp.maximum(t_prev_idx, 0)
+        is_non_terminal_bool = t_prev_idx >= 0
         alphas = self.noise_schedule.alphas_cumprod
-        alpha_t = alphas[t_idx].astype(x_t.dtype)
+        one_minus_alphas = self.noise_schedule.one_minus_alphas_cumprod
+        sqrt_alphas = self.noise_schedule.sqrt_alphas_cumprod
+        sqrt_one_minus_alphas = self.noise_schedule.sqrt_one_minus_alphas_cumprod
+
+        one_minus_alpha_t = one_minus_alphas[t_idx].astype(x_t.dtype)
+        sqrt_alpha_t = sqrt_alphas[t_idx].astype(x_t.dtype)
+        sqrt_one_minus_alpha_t = sqrt_one_minus_alphas[t_idx].astype(x_t.dtype)
         alpha_prev = jnp.where(
-            t_prev_idx >= 0,
-            alphas[jnp.maximum(t_prev_idx, 0)].astype(x_t.dtype),
+            is_non_terminal_bool,
+            alphas[safe_prev].astype(x_t.dtype),
+            jnp.ones((), dtype=x_t.dtype),
+        )
+        one_minus_alpha_prev = jnp.where(
+            is_non_terminal_bool,
+            one_minus_alphas[safe_prev].astype(x_t.dtype),
+            jnp.zeros((), dtype=x_t.dtype),
+        )
+        sqrt_alpha_prev = jnp.where(
+            is_non_terminal_bool,
+            sqrt_alphas[safe_prev].astype(x_t.dtype),
             jnp.ones((), dtype=x_t.dtype),
         )
         eps_pred = safe_divide(
-            x_t - safe_sqrt(alpha_t) * x_0_pred,
-            safe_sqrt(jnp.maximum(1.0 - alpha_t, 0.0)),
+            x_t - sqrt_alpha_t * x_0_pred,
+            sqrt_one_minus_alpha_t,
         )
-        ratio_prev = jnp.maximum(safe_divide(1.0 - alpha_prev, 1.0 - alpha_t), 0.0)
-        ratio_step = jnp.maximum(1.0 - safe_divide(alpha_t, alpha_prev, fill_value=1.0), 0.0)
+        ratio_prev = jnp.maximum(safe_divide(one_minus_alpha_prev, one_minus_alpha_t), 0.0)
+        ratio_step = jnp.maximum(
+            safe_divide(one_minus_alpha_t - one_minus_alpha_prev, alpha_prev, fill_value=0.0),
+            0.0,
+        )
         sigma_t = eta * safe_sqrt(ratio_prev * ratio_step)
-        dir_coeff = safe_sqrt(jnp.maximum(1.0 - alpha_prev - jnp.square(sigma_t), 0.0))
+        dir_coeff = safe_sqrt(jnp.maximum(one_minus_alpha_prev - jnp.square(sigma_t), 0.0))
 
-        mean = safe_sqrt(alpha_prev) * x_0_pred + dir_coeff * eps_pred
+        mean = sqrt_alpha_prev * x_0_pred + dir_coeff * eps_pred
         if eta > 0.0 and temperature > 0.0:
             noise = jax.random.normal(key, x_t.shape, dtype=x_t.dtype)
-            is_non_terminal = (t_prev_idx >= 0).astype(x_t.dtype)
+            is_non_terminal = is_non_terminal_bool.astype(x_t.dtype)
             return mean + temperature * is_non_terminal * sigma_t * noise
         return mean
 
@@ -650,75 +651,52 @@ class TrajectoryDiffusionModel(nnx.Module):
         ddim_skip_type: Literal["uniform", "quadratic"] = "uniform",
     ) -> TrajectoryPrediction:
         """Generate trajectories via full DDPM reverse diffusion or strided DDIM."""
-        if temperature < 0.0:
-            msg = f"temperature must be non-negative, got {temperature}"
-            raise ValueError(msg)
-        if ddim_eta < 0.0:
-            msg = f"ddim_eta must be non-negative, got {ddim_eta}"
-            raise ValueError(msg)
-        total_steps = self.config.schedule.num_timesteps
-        if num_sampling_steps is not None and not (1 <= num_sampling_steps <= total_steps):
-            msg = f"num_sampling_steps must be in [1, {total_steps}], got {num_sampling_steps}"
-            raise ValueError(msg)
-
-        num_agents = scene_context.shape[0]
-        shape = (
-            num_agents,
-            self.config.future_steps,
-            self.config.state_dim,
+        _validate_sample_args(
+            temperature=temperature,
+            ddim_eta=ddim_eta,
+            num_sampling_steps=num_sampling_steps,
+            total_steps=self.config.schedule.num_timesteps,
         )
 
+        num_agents = scene_context.shape[0]
+        shape = (num_agents, self.config.future_steps, self.config.state_dim)
         key, init_key = jax.random.split(key)
         x_init = jax.random.normal(init_key, shape)
 
+        guidance_reward_fn, guidance_scale, guidance_grad_clip, can_compile = _unpack_guidance(
+            guidance, x_init.dtype
+        )
+        loop_args = (
+            x_init,
+            key,
+            scene_context,
+            scene_tokens,
+            scene_token_valid,
+            agent_valid_mask,
+            time_valid_mask,
+            guidance_reward_fn,
+            guidance_scale,
+        )
         if num_sampling_steps is None:
-            timesteps = jnp.arange(total_steps - 1, -1, -1)
-
-            def denoise_step(x_t: jax.Array, t_val: jax.Array) -> tuple[jax.Array, None]:
-                """Advance one DDPM reverse diffusion step."""
-                step_key = jax.random.fold_in(key, t_val)
-                next_x = self.p_sample_step(
-                    x_t,
-                    t_val,
-                    scene_context,
-                    key=step_key,
-                    scene_tokens=scene_tokens,
-                    scene_token_valid=scene_token_valid,
-                    agent_valid_mask=agent_valid_mask,
-                    time_valid_mask=time_valid_mask,
-                    guidance=guidance,
-                    temperature=temperature,
-                )
-                return next_x, None
-
-            x_final, _ = jax.lax.scan(jax.checkpoint(denoise_step), x_init, timesteps)
+            loop_fn: Callable[..., jax.Array] = _ddpm_sample_loop
+            loop_options: dict[str, Any] = {
+                "temperature": float(temperature),
+                "guidance_grad_clip": guidance_grad_clip,
+            }
         else:
-            timesteps, t_prevs = self._ddim_timesteps(num_sampling_steps, ddim_skip_type)
+            loop_fn = _ddim_sample_loop
+            loop_options = {
+                "temperature": float(temperature),
+                "num_sampling_steps": int(num_sampling_steps),
+                "ddim_eta": float(ddim_eta),
+                "ddim_skip_type": ddim_skip_type,
+                "guidance_grad_clip": guidance_grad_clip,
+            }
 
-            def ddim_scan_step(
-                x_t: jax.Array,
-                step_pair: tuple[jax.Array, jax.Array],
-            ) -> tuple[jax.Array, None]:
-                """Advance one strided DDIM reverse transition."""
-                t_val, t_prev = step_pair
-                step_key = jax.random.fold_in(key, t_val)
-                next_x = self.ddim_step(
-                    x_t,
-                    t_val,
-                    t_prev,
-                    scene_context,
-                    key=step_key,
-                    eta=ddim_eta,
-                    scene_tokens=scene_tokens,
-                    scene_token_valid=scene_token_valid,
-                    agent_valid_mask=agent_valid_mask,
-                    time_valid_mask=time_valid_mask,
-                    guidance=guidance,
-                    temperature=temperature,
-                )
-                return next_x, None
-
-            x_final, _ = jax.lax.scan(jax.checkpoint(ddim_scan_step), x_init, (timesteps, t_prevs))
+        if can_compile:
+            x_final = run_in_inference_mode(loop_fn, self, *loop_args, **loop_options)
+        else:
+            x_final = loop_fn(inference_view(self), *loop_args, **loop_options)
 
         x_final = self._denormalize_states(x_final)
         agent_ids = tuple(f"agent_{i}" for i in range(num_agents))
@@ -804,12 +782,12 @@ class TrajectoryDiffusionModel(nnx.Module):
             return loss
         snr = self.noise_schedule.snr(jnp.asarray(t, dtype=jnp.int32))
         capped = jnp.minimum(snr, schedule.snr_gamma)
-        if schedule.prediction_type == PredictionType.EPSILON:
-            weight = safe_divide(capped, snr, fill_value=1.0)
-        elif schedule.prediction_type == PredictionType.V:
-            weight = capped / (snr + 1.0)
-        else:
-            weight = capped
+        pred_type: DiffusionPredictionType = (
+            "epsilon"
+            if schedule.prediction_type == PredictionType.EPSILON
+            else ("v" if schedule.prediction_type == PredictionType.V else "x0")
+        )
+        weight = weight_for_prediction_type(capped, snr, pred_type)
         return loss * weight
 
     def compute_loss_and_prediction(
@@ -865,6 +843,166 @@ class TrajectoryDiffusionModel(nnx.Module):
             timestep_stratum=timestep_stratum,
         )
         return loss
+
+
+def _validate_sample_args(
+    *,
+    temperature: float,
+    ddim_eta: float,
+    num_sampling_steps: int | None,
+    total_steps: int,
+) -> None:
+    """Validate runtime arguments for ``TrajectoryDiffusionModel.sample``."""
+    if temperature < 0.0:
+        msg = f"temperature must be non-negative, got {temperature}"
+        raise ValueError(msg)
+    if ddim_eta < 0.0:
+        msg = f"ddim_eta must be non-negative, got {ddim_eta}"
+        raise ValueError(msg)
+    if num_sampling_steps is not None and not (1 <= num_sampling_steps <= total_steps):
+        msg = f"num_sampling_steps must be in [1, {total_steps}], got {num_sampling_steps}"
+        raise ValueError(msg)
+
+
+def _unpack_guidance(
+    guidance: GuidanceSpec | None,
+    dtype: jnp.dtype,
+) -> tuple[Callable[[jax.Array], jax.Array] | None, jax.Array | None, float | None, bool]:
+    """Normalize zero-scale guidance and report whether it can enter ``run_in_inference_mode``."""
+    if guidance is None:
+        return None, None, None, True
+    if isinstance(guidance.scale, int | float) and guidance.scale == 0.0:
+        return None, None, None, True
+    can_compile = not jax.tree_util.treedef_is_leaf(
+        jax.tree_util.tree_structure(guidance.reward_fn)
+    )
+    return (
+        guidance.reward_fn,
+        jnp.asarray(guidance.scale, dtype=dtype),
+        guidance.grad_clip,
+        can_compile,
+    )
+
+
+def _build_ddim_timesteps(
+    total_steps: int,
+    num_sampling_steps: int,
+    skip_type: Literal["uniform", "quadratic"],
+) -> tuple[jax.Array, jax.Array]:
+    """Build descending DDIM ``(t, t_prev)`` schedule matching ``artifex`` ``DDIMModel``."""
+    if skip_type == "uniform":
+        ascending = jnp.linspace(0, total_steps - 1, num_sampling_steps, dtype=jnp.int32)
+    elif skip_type == "quadratic":
+        seq = jnp.linspace(0.0, jnp.sqrt(total_steps * 0.8), num_sampling_steps) ** 2
+        ascending = jnp.asarray(seq, dtype=jnp.int32)
+    else:
+        msg = f"ddim_skip_type must be 'uniform' or 'quadratic', got {skip_type!r}"
+        raise ValueError(msg)
+    timesteps = jnp.flip(ascending)
+    t_prevs = jnp.concatenate([timesteps[1:], jnp.full((1,), -1, dtype=jnp.int32)], axis=0)
+    return timesteps, t_prevs
+
+
+def _build_guidance_spec(
+    reward_fn: Callable[[jax.Array], jax.Array] | None,
+    scale: jax.Array | None,
+    grad_clip: float | None,
+) -> GuidanceSpec | None:
+    """Reconstruct ``GuidanceSpec`` inside a compiled sampling loop."""
+    if reward_fn is None or scale is None:
+        return None
+    return GuidanceSpec(reward_fn=reward_fn, scale=scale, grad_clip=grad_clip)
+
+
+def _ddpm_sample_loop(
+    model: TrajectoryDiffusionModel,
+    x_init: jax.Array,
+    key: jax.Array,
+    scene_context: jax.Array,
+    scene_tokens: jax.Array | None,
+    scene_token_valid: jax.Array | None,
+    agent_valid_mask: jax.Array | None,
+    time_valid_mask: jax.Array | None,
+    guidance_reward_fn: Callable[[jax.Array], jax.Array] | None,
+    guidance_scale: jax.Array | None,
+    *,
+    temperature: float,
+    guidance_grad_clip: float | None,
+) -> jax.Array:
+    """Module-level compiled DDPM reverse scan loop for ``run_in_inference_mode``."""
+    guidance = _build_guidance_spec(guidance_reward_fn, guidance_scale, guidance_grad_clip)
+    timesteps = jnp.arange(model.config.schedule.num_timesteps - 1, -1, -1)
+
+    def denoise_step(x_t: jax.Array, t_val: jax.Array) -> tuple[jax.Array, None]:
+        """Advance one DDPM reverse diffusion step."""
+        step_key = jax.random.fold_in(key, t_val)
+        next_x = model.p_sample_step(
+            x_t,
+            t_val,
+            scene_context,
+            key=step_key,
+            scene_tokens=scene_tokens,
+            scene_token_valid=scene_token_valid,
+            agent_valid_mask=agent_valid_mask,
+            time_valid_mask=time_valid_mask,
+            guidance=guidance,
+            temperature=temperature,
+        )
+        return next_x, None
+
+    x_final, _ = jax.lax.scan(jax.checkpoint(denoise_step), x_init, timesteps)
+    return x_final
+
+
+def _ddim_sample_loop(
+    model: TrajectoryDiffusionModel,
+    x_init: jax.Array,
+    key: jax.Array,
+    scene_context: jax.Array,
+    scene_tokens: jax.Array | None,
+    scene_token_valid: jax.Array | None,
+    agent_valid_mask: jax.Array | None,
+    time_valid_mask: jax.Array | None,
+    guidance_reward_fn: Callable[[jax.Array], jax.Array] | None,
+    guidance_scale: jax.Array | None,
+    *,
+    temperature: float,
+    num_sampling_steps: int,
+    ddim_eta: float,
+    ddim_skip_type: Literal["uniform", "quadratic"],
+    guidance_grad_clip: float | None,
+) -> jax.Array:
+    """Module-level compiled strided DDIM reverse scan loop for ``run_in_inference_mode``."""
+    guidance = _build_guidance_spec(guidance_reward_fn, guidance_scale, guidance_grad_clip)
+    timesteps, t_prevs = _build_ddim_timesteps(
+        model.config.schedule.num_timesteps, num_sampling_steps, ddim_skip_type
+    )
+
+    def ddim_scan_step(
+        x_t: jax.Array,
+        step_pair: tuple[jax.Array, jax.Array],
+    ) -> tuple[jax.Array, None]:
+        """Advance one strided DDIM reverse transition."""
+        t_val, t_prev = step_pair
+        step_key = jax.random.fold_in(key, t_val)
+        next_x = model.ddim_step(
+            x_t,
+            t_val,
+            t_prev,
+            scene_context,
+            key=step_key,
+            eta=ddim_eta,
+            scene_tokens=scene_tokens,
+            scene_token_valid=scene_token_valid,
+            agent_valid_mask=agent_valid_mask,
+            time_valid_mask=time_valid_mask,
+            guidance=guidance,
+            temperature=temperature,
+        )
+        return next_x, None
+
+    x_final, _ = jax.lax.scan(jax.checkpoint(ddim_scan_step), x_init, (timesteps, t_prevs))
+    return x_final
 
 
 def create_trajectory_model(
