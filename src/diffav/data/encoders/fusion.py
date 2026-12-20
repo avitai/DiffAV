@@ -155,8 +155,7 @@ class SceneFusionOperator(CrossModalOperator):
         strategy = self._cfg.fusion_strategy
         if strategy == FusionStrategy.CROSS_ATTENTION:
             q = all_tokens[jnp.newaxis, ...]
-            fused = self.cross_attn(q, q, q, rngs=call_rngs)
-            return fused[0] if fused.ndim == 3 else fused
+            return self.cross_attn(q, q, q, rngs=call_rngs)[0]
         if strategy == FusionStrategy.EARLY:
             return self.self_attn(all_tokens[jnp.newaxis, ...], rngs=call_rngs)[0]
         pooled = jnp.mean(all_tokens, axis=0, keepdims=True)
@@ -179,17 +178,8 @@ class SceneFusionOperator(CrossModalOperator):
         strategy = self._cfg.fusion_strategy
         if strategy == FusionStrategy.CROSS_ATTENTION:
             q = safe_tokens[jnp.newaxis, ...]
-            attended = self.cross_attn.attention(
-                q,
-                q,
-                q,
-                mask=attn_mask_3d[:, jnp.newaxis, :, :],
-                decode=False,
-                rngs=call_rngs,
-            )
-            if self.cross_attn.dropout is not None:
-                attended = self.cross_attn.dropout(attended, rngs=call_rngs)
-            return jnp.where(has_any, attended[0], 0.0)
+            attended = self.cross_attn(q, q, q, mask=attn_mask_3d, rngs=call_rngs)[0]
+            return jnp.where(has_any, attended, 0.0)
         if strategy == FusionStrategy.EARLY:
             attended = self.self_attn(
                 safe_tokens[jnp.newaxis, ...],

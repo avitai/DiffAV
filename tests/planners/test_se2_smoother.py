@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.typing import DTypeLike
 from opifex.geometry.algebra import SE2Group
 from substrax.testing import TraceCounter
 from substrax.testing.accuracy import assert_forward_error
@@ -19,7 +20,7 @@ def _make_arc_poses(
     start_angle: float = 2.6,
     end_angle: float = 3.7,
     radius: float = 15.0,
-    dtype: jnp.dtype = jnp.float64,
+    dtype: DTypeLike = jnp.float64,
 ) -> jax.Array:
     """Construct a constant-curvature circular arc crossing the +-pi heading cut."""
     angles = jnp.linspace(start_angle, end_angle, num_steps, dtype=dtype)

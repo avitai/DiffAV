@@ -9,104 +9,116 @@ diffusion backbone (frozen map encoder, the Diffusion-DPO / Gen-Drive norm) or
 flows end-to-end into the tokenizer as well (optimizing the raw-data→result
 pipeline through the map encoder).
 
-The DPO objective algebra is reused from
-:func:`~diffav.alignment.dpo_trainer.dpo_loss_from_log_probs`; only the
-log-probability estimation is map-conditioned here.
+The DPO objective algebra is delegated to
+:class:`artifex.generative_models.training.rl.DPOTrainer` via a pre-encoded
+:class:`_MapConditionedELBOScorer` adapter so each scene's map is encoded once
+per step while sharing the exact DPO/SimPO objective implementation.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
 import jax
 import jax.numpy as jnp
 import optax
+from artifex.generative_models.training.rl import (
+    GeneratedSequenceBatch,
+    LogProbScorer,
+    PreferenceBatch,
+)
 from flax import nnx
 from substrax.optim import OptimizerConfig
 
-from diffav.alignment.dpo_trainer import dpo_loss_from_log_probs, DPOAlignmentConfig
+from diffav.alignment.dpo_trainer import DPOAlignmentConfig, evaluate_dpo_preference_loss
 from diffav.api.map_conditioned import MapConditionedTrajectoryModel
 from diffav.core.training_utils import create_finite_guarded_optimizer, nan_safe_gradients
 from diffav.evaluation.map_conditioned_evaluator import ValidationScene
 
 
-def _scene_pair_log_probs(
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _MapConditionedELBOScorer(LogProbScorer):
+    """Pre-encoded map-conditioned ELBO scorer for :class:`artifex` ``DPOTrainer``.
+
+    Encodes each scene's map once before scoring chosen and rejected trajectory
+    sets, keeping single-pass map encoding while delegating the preference loss
+    and SimPO margin algebra to ``DPOTrainer``.
+    """
+
+    model: MapConditionedTrajectoryModel
+    anchors: jax.Array
+    scene_tokens: jax.Array
+    scene_token_valid: jax.Array
+    reference_pose: jax.Array
+    scene_keys: jax.Array
+    num_samples: int
+
+    def sequence_log_probs(self, batch: GeneratedSequenceBatch) -> jax.Array:
+        """Score scene-grouped trajectories ``(S, P, A, T, 4)`` into flat ``(S * P,)``."""
+        trajectories = batch.sequences
+
+        def per_scene(
+            anchor: jax.Array,
+            tokens: jax.Array,
+            token_valid: jax.Array,
+            pose: jax.Array,
+            traj_set: jax.Array,
+            scene_key: jax.Array,
+        ) -> jax.Array:
+            pair_keys = jax.vmap(lambda idx: jax.random.fold_in(scene_key, idx))(
+                jnp.arange(traj_set.shape[0])
+            )
+            return jax.vmap(
+                lambda traj, pair_key: self.model.log_prob_given_conditioning(
+                    traj,
+                    anchor,
+                    tokens,
+                    token_valid,
+                    reference_pose=pose,
+                    key=pair_key,
+                    num_samples=self.num_samples,
+                )
+            )(traj_set, pair_keys)
+
+        scores = jax.vmap(per_scene)(
+            self.anchors,
+            self.scene_tokens,
+            self.scene_token_valid,
+            self.reference_pose,
+            trajectories,
+            self.scene_keys,
+        )
+        return scores.reshape(-1)
+
+
+def _build_map_elbo_scorer(
     model: MapConditionedTrajectoryModel,
     scenes: Any,
     agent_rows: jax.Array,
     reference_pose: jax.Array,
-    chosen: jax.Array,
-    rejected: jax.Array,
+    scene_keys: jax.Array,
     *,
-    key: jax.Array,
     num_samples: int,
     freeze_tokenizer: bool,
-) -> tuple[jax.Array, jax.Array]:
-    """Chosen/rejected log-probs, encoding each scene's conditioning once.
-
-    For every scene the map is tokenized a single time and that conditioning is
-    shared across all of the scene's preference pairs (inner ``vmap``) and both
-    the chosen and rejected sets — the Diffusion-DPO fixed-``c`` rule. Re-encoding
-    per pair (the previous flat-batch design) materialized the heaviest activation
-    once per pair and overflowed GPU memory as scenes accumulated.
-
-    Args:
-        model: The map-conditioned model.
-        scenes: Stacked raw scene dicts, leading axis ``S``.
-        agent_rows: Anchor rows ``(S, A)``.
-        reference_pose: Per-agent poses ``(S, A, 3)``.
-        chosen: Chosen trajectory sets ``(S, P, A, T, 4)``.
-        rejected: Rejected trajectory sets ``(S, P, A, T, 4)``.
-        key: JAX random key.
-        num_samples: Monte-Carlo draws per log-prob.
-        freeze_tokenizer: Freeze the map encoder for this evaluation.
-
-    Returns:
-        ``(chosen_log_probs, rejected_log_probs)``, each ``(S, P)``.
-    """
-    num_scenes = chosen.shape[0]
-    scene_keys = (
-        key
-        if key.ndim >= 1 and key.shape[0] == num_scenes
-        else jax.vmap(lambda idx: jax.random.fold_in(key, idx))(jnp.arange(num_scenes))
-    )
-
-    def per_scene(
-        scene: Any,
-        rows: jax.Array,
-        pose: jax.Array,
-        chosen_set: jax.Array,
-        rejected_set: jax.Array,
-        scene_key: jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
-        """Encode one scene once, then score all its pairs with independent folded keys."""
-        anchor, scene_tokens, scene_token_valid = model.encode_conditioning(
+) -> _MapConditionedELBOScorer:
+    """Encode each scene's map once and return a bound :class:`LogProbScorer`."""
+    anchors, scene_tokens, scene_token_valid = jax.vmap(
+        lambda scene, rows: model.encode_conditioning(
             scene, rows, freeze_tokenizer=freeze_tokenizer
         )
-        pair_keys = jax.vmap(lambda idx: jax.random.fold_in(scene_key, idx))(
-            jnp.arange(chosen_set.shape[0])
-        )
-
-        def log_prob(trajectories: jax.Array, pair_key: jax.Array) -> jax.Array:
-            """Shared-conditioning log-prob for one trajectory set."""
-            return model.log_prob_given_conditioning(
-                trajectories,
-                anchor,
-                scene_tokens,
-                scene_token_valid,
-                reference_pose=pose,
-                key=pair_key,
-                num_samples=num_samples,
-            )
-
-        return (
-            jax.vmap(log_prob)(chosen_set, pair_keys),
-            jax.vmap(log_prob)(rejected_set, pair_keys),
-        )
-
-    return jax.vmap(per_scene)(scenes, agent_rows, reference_pose, chosen, rejected, scene_keys)
+    )(scenes, agent_rows)
+    return _MapConditionedELBOScorer(
+        model=model,
+        anchors=anchors,
+        scene_tokens=scene_tokens,
+        scene_token_valid=scene_token_valid,
+        reference_pose=reference_pose,
+        scene_keys=scene_keys,
+        num_samples=num_samples,
+    )
 
 
 def map_conditioned_dpo_loss(
@@ -151,46 +163,47 @@ def map_conditioned_dpo_loss(
     rejected = batch["rejected"]
     pose = batch["reference_pose"]
 
-    policy_chosen, policy_rejected = _scene_pair_log_probs(
+    num_scenes = chosen.shape[0]
+    scene_keys = (
+        key
+        if key.ndim >= 1 and key.shape[0] == num_scenes
+        else jax.vmap(lambda idx: jax.random.fold_in(key, idx))(jnp.arange(num_scenes))
+    )
+    policy_scorer = _build_map_elbo_scorer(
         policy_model,
         scenes,
         rows,
         pose,
-        chosen,
-        rejected,
-        key=key,
+        scene_keys,
         num_samples=num_samples,
         freeze_tokenizer=freeze_tokenizer,
     )
-    policy_chosen_lp = policy_chosen.reshape(-1)
-    policy_rejected_lp = policy_rejected.reshape(-1)
-
-    reference_chosen_lp: jax.Array | None = None
-    reference_rejected_lp: jax.Array | None = None
+    ref_scorer: _MapConditionedELBOScorer | None = None
     if not config.reference_free:
         if reference_model is None:
             msg = "reference_model is required when reference_free=False"
             raise ValueError(msg)
-        reference_chosen, reference_rejected = _scene_pair_log_probs(
+        ref_scorer = _build_map_elbo_scorer(
             reference_model,
             scenes,
             rows,
             pose,
-            chosen,
-            rejected,
-            key=key,
+            scene_keys,
             num_samples=num_samples,
             freeze_tokenizer=True,
         )
-        reference_chosen_lp = reference_chosen.reshape(-1)
-        reference_rejected_lp = reference_rejected.reshape(-1)
 
-    return dpo_loss_from_log_probs(
-        policy_chosen_lp,
-        policy_rejected_lp,
-        reference_chosen_lp,
-        reference_rejected_lp,
-        config,
+    pref_batch = PreferenceBatch(
+        chosen=GeneratedSequenceBatch.from_sequences(chosen),
+        rejected=GeneratedSequenceBatch.from_sequences(rejected),
+    )
+    return evaluate_dpo_preference_loss(
+        policy_model,
+        reference_model,
+        pref_batch,
+        config=config,
+        policy_scorer=policy_scorer,
+        reference_scorer=ref_scorer,
     )
 
 

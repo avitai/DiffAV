@@ -29,6 +29,7 @@ from artifex.generative_models.training.rl import (
     DPOConfig,
     DPOTrainer,
     GeneratedSequenceBatch,
+    LogProbScorer,
     PreferenceBatch,
 )
 from flax import nnx
@@ -143,71 +144,6 @@ def build_alignment_metrics(
         reward_margin=float(host_margin),
         grad_norm=grad_norm,
     )
-
-
-def dpo_loss_from_log_probs(
-    policy_chosen_log_prob: jax.Array,
-    policy_rejected_log_prob: jax.Array,
-    reference_chosen_log_prob: jax.Array | None,
-    reference_rejected_log_prob: jax.Array | None,
-    config: DPOAlignmentConfig,
-) -> tuple[jax.Array, dict[str, jax.Array]]:
-    """DPO preference loss and reward metrics from four log-prob arrays.
-
-    The parameterization-agnostic core of the DPO objective, shared by the
-    bare-context SimPO margin path and the map-conditioned trainer: it forms
-    the (reference-anchored or reference-free) log-ratios, the ``beta``-scaled
-    logits with optional SimPO margin and label smoothing, and the
-    implicit-reward metrics. The log-prob *estimation* (which differs by
-    conditioning and parameterization) is the caller's responsibility.
-
-    Args:
-        policy_chosen_log_prob: Policy log-prob proxies for chosen ``(batch,)``.
-        policy_rejected_log_prob: Policy log-prob proxies for rejected.
-        reference_chosen_log_prob: Reference log-probs for chosen, or ``None``
-            in reference-free mode.
-        reference_rejected_log_prob: Reference log-probs for rejected, or
-            ``None`` in reference-free mode.
-        config: DPO configuration.
-
-    Returns:
-        Tuple of ``(scalar_loss, aux)`` where aux carries
-        ``chosen_log_ratios``, ``rejected_log_ratios``,
-        ``reward_accuracy``, and ``reward_margin``.
-
-    Raises:
-        ValueError: If reference log-probs are missing when
-            ``reference_free`` is ``False``.
-    """
-    if config.reference_free:
-        log_ratio_chosen = policy_chosen_log_prob
-        log_ratio_rejected = policy_rejected_log_prob
-    else:
-        if reference_chosen_log_prob is None or reference_rejected_log_prob is None:
-            msg = "reference log-probs are required when reference_free=False"
-            raise ValueError(msg)
-        log_ratio_chosen = policy_chosen_log_prob - reference_chosen_log_prob
-        log_ratio_rejected = policy_rejected_log_prob - reference_rejected_log_prob
-
-    logits = config.beta * (log_ratio_chosen - log_ratio_rejected)
-    if config.reference_free and config.simpo_gamma > 0:
-        logits = logits - config.simpo_gamma
-
-    if config.label_smoothing > 0:
-        ls = config.label_smoothing
-        dpo_loss = (1 - ls) * (-jax.nn.log_sigmoid(logits)) + ls * (-jax.nn.log_sigmoid(-logits))
-    else:
-        dpo_loss = -jax.nn.log_sigmoid(logits)
-
-    chosen_reward = config.beta * log_ratio_chosen
-    rejected_reward = config.beta * log_ratio_rejected
-    aux = {
-        "chosen_log_ratios": jnp.mean(log_ratio_chosen),
-        "rejected_log_ratios": jnp.mean(log_ratio_rejected),
-        "reward_accuracy": jnp.mean((chosen_reward > rejected_reward).astype(jnp.float32)),
-        "reward_margin": jnp.mean(chosen_reward - rejected_reward),
-    }
-    return jnp.mean(dpo_loss), aux
 
 
 def create_reference_model(
@@ -410,6 +346,55 @@ def _compute_dpo_physics_loss(
     return jnp.mean(per_scene)
 
 
+def evaluate_dpo_preference_loss(
+    model: nnx.Module,
+    reference_model: nnx.Module | None,
+    pref_batch: PreferenceBatch[GeneratedSequenceBatch],
+    *,
+    config: DPOAlignmentConfig,
+    policy_scorer: LogProbScorer,
+    reference_scorer: LogProbScorer | None,
+    artifex_trainer: DPOTrainer | None = None,
+) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """Evaluate DPO/SimPO loss and implicit-reward metrics via ``artifex.DPOTrainer``.
+
+    Args:
+        model: Policy model being evaluated or updated.
+        reference_model: Frozen reference model, or ``None`` when ``reference_free=True``.
+        pref_batch: Typed chosen/rejected preference batch.
+        config: DPO/SimPO alignment hyperparameters.
+        policy_scorer: Bound :class:`LogProbScorer` for ``model``.
+        reference_scorer: Bound :class:`LogProbScorer` for ``reference_model``, or ``None``.
+        artifex_trainer: Optional pre-built ``DPOTrainer`` instance to reuse.
+
+    Returns:
+        Tuple ``(scalar_loss, aux_metrics)`` with ``chosen_log_ratios``,
+        ``rejected_log_ratios``, ``reward_accuracy``, and ``reward_margin``.
+    """
+    active_trainer = artifex_trainer
+    if active_trainer is None:
+        active_trainer = DPOTrainer(
+            model=model,
+            reference_model=reference_model,
+            optimizer=None,  # type: ignore[arg-type]
+            config=DPOConfig(
+                beta=config.beta,
+                label_smoothing=config.label_smoothing,
+                reference_free=config.reference_free,
+                simpo_gamma=config.simpo_gamma,
+            ),
+            policy_adapter=policy_scorer,
+            reference_adapter=reference_scorer,
+        )
+    total_loss, artifex_aux = active_trainer.create_loss_fn()(model, pref_batch)
+    return total_loss, {
+        "chosen_log_ratios": jnp.asarray(artifex_aux["chosen_log_ratios"]),
+        "rejected_log_ratios": jnp.asarray(artifex_aux["rejected_log_ratios"]),
+        "reward_accuracy": jnp.asarray(artifex_aux["reward_accuracy"]),
+        "reward_margin": config.beta * jnp.asarray(artifex_aux["margin"]),
+    }
+
+
 def _compute_dpo_loss_impl(
     model: TrajectoryDiffusionModel,
     reference_model: TrajectoryDiffusionModel | None,
@@ -438,39 +423,17 @@ def _compute_dpo_loss_impl(
 
     base_scorer = DiffusionELBOScorer(num_samples=config.num_log_prob_samples)
     policy_scorer = base_scorer.bind(model)
-
-    if config.reference_free and config.simpo_gamma > 0:
-        total_loss, dpo_aux = dpo_loss_from_log_probs(
-            policy_scorer.sequence_log_probs(chosen_seq),
-            policy_scorer.sequence_log_probs(rejected_seq),
-            None,
-            None,
-            config,
-        )
-    else:
-        active_trainer = artifex_trainer
-        if active_trainer is None:
-            ref_scorer = None if reference_model is None else base_scorer.bind(reference_model)
-            active_trainer = DPOTrainer(
-                model=model,
-                reference_model=reference_model,
-                optimizer=None,  # type: ignore[arg-type]
-                config=DPOConfig(
-                    beta=config.beta,
-                    label_smoothing=config.label_smoothing,
-                    reference_free=config.reference_free,
-                ),
-                policy_adapter=policy_scorer,
-                reference_adapter=ref_scorer,
-            )
-        pref_batch = PreferenceBatch(chosen=chosen_seq, rejected=rejected_seq)
-        total_loss, artifex_aux = active_trainer.create_loss_fn()(model, pref_batch)
-        dpo_aux = {
-            "chosen_log_ratios": jnp.asarray(artifex_aux["chosen_log_ratios"]),
-            "rejected_log_ratios": jnp.asarray(artifex_aux["rejected_log_ratios"]),
-            "reward_accuracy": jnp.asarray(artifex_aux["reward_accuracy"]),
-            "reward_margin": config.beta * jnp.asarray(artifex_aux["margin"]),
-        }
+    ref_scorer = None if reference_model is None else base_scorer.bind(reference_model)
+    pref_batch = PreferenceBatch(chosen=chosen_seq, rejected=rejected_seq)
+    total_loss, dpo_aux = evaluate_dpo_preference_loss(
+        model,
+        reference_model,
+        pref_batch,
+        config=config,
+        policy_scorer=policy_scorer,
+        reference_scorer=ref_scorer,
+        artifex_trainer=artifex_trainer,
+    )
 
     physics_loss = _compute_dpo_physics_loss(
         model,
@@ -595,6 +558,7 @@ class DPOAlignmentTrainer:
                 beta=self.config.beta,
                 label_smoothing=self.config.label_smoothing,
                 reference_free=self.config.reference_free,
+                simpo_gamma=self.config.simpo_gamma,
             ),
             policy_adapter=self._policy_scorer,
             reference_adapter=self._reference_scorer,
