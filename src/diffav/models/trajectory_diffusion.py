@@ -497,12 +497,7 @@ class TrajectoryDiffusionModel(nnx.Module):
         guidance: GuidanceSpec | None = None,
     ) -> jax.Array:
         """Evaluate eval-mode backbone, reconstruct clean ``x_0``, clip, and apply guidance."""
-        eval_backbone = nnx.view(
-            self.backbone,
-            deterministic=True,
-            use_running_average=True,
-            raise_if_not_found=False,
-        )
+        eval_backbone = inference_view(self.backbone)
         model_output = eval_backbone(
             x_t,
             jnp.asarray(t, dtype=jnp.float32),

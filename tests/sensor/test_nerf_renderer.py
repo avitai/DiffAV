@@ -70,8 +70,8 @@ def test_config_validates_positive_image_dimensions() -> None:
 class TestNeRFRenderer:
     """Tests for NeRFRenderer forward pass."""
 
-    @staticmethod
     @pytest.fixture(scope="class")
+    @staticmethod
     def renderer() -> NeRFRenderer:
         """Create a small NeRFRenderer for fast testing."""
         cfg = NeRFRendererConfig(

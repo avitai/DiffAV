@@ -75,8 +75,8 @@ class TestHorizontalFovWiring:
 
 
 class TestLiDARRayCaster:
-    @staticmethod
     @pytest.fixture(scope="class")
+    @staticmethod
     def caster() -> LiDARRayCaster:
         return LiDARRayCaster(LiDARConfig(num_beams=16, max_range=10.0))
 

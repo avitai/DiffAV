@@ -365,7 +365,7 @@ class TestMapConditionedDpoStep:
 
     def test_step_raises_reward_margin(self) -> None:
         """One update increases the implicit-reward margin on the trained batch."""
-        policy, reference, optimizer = build_dpo_arm(_model(), learning_rate=1e-2)
+        policy, reference, optimizer = build_dpo_arm(_model(), learning_rate=1e-3)
         batch = self._batch()
         config = DPOAlignmentConfig(beta=50.0)
         eval_key = jax.random.key(9)

@@ -161,12 +161,14 @@ class FogAugmentation(ModalityOperator):
         image = self._extract_field(data, self._cfg.field_key)
         intensity = _intensity(self, key, self._cfg.intensity)
 
-        transmission = jnp.exp(-intensity * FOG_EXTINCTION_COEFFICIENT)
+        optical_depth = intensity * FOG_EXTINCTION_COEFFICIENT
+        transmission = jnp.exp(-optical_depth)
+        fog_weight = -jnp.expm1(-optical_depth)
         fog_color = jnp.array(self._cfg.fog_color, dtype=image.dtype)
         if image.ndim == 3:
             fog_color = fog_color[None, None, :]
 
-        augmented = image * transmission + fog_color * (1.0 - transmission)
+        augmented = image * transmission + fog_color * fog_weight
         clipped = self._apply_clip_range(augmented)
         return element.replace(data=self._remap_field(data, clipped))
 

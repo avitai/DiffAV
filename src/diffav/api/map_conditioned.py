@@ -20,6 +20,7 @@ from typing import Any, Self
 
 import jax
 import jax.numpy as jnp
+from artifex.generative_models.core.sampling.inference import inference_view
 from datarax.core.element_batch import Element
 from flax import nnx
 
@@ -163,12 +164,7 @@ class MapConditionedTrajectoryModel(nnx.Module):
         scene: Mapping[str, Any],
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         """Tokenize a raw scene deterministically via ``nnx.view``."""
-        eval_self = nnx.view(
-            self,
-            deterministic=True,
-            use_running_average=True,
-            raise_if_not_found=False,
-        )
+        eval_self = inference_view(self)
         return eval_self._encode_scene(scene)
 
     def compute_loss(
@@ -318,12 +314,7 @@ class MapConditionedTrajectoryModel(nnx.Module):
         Returns:
             A :class:`TrajectoryPrediction` in the shared world frame.
         """
-        eval_diffusion = nnx.view(
-            self.diffusion,
-            deterministic=True,
-            use_running_average=True,
-            raise_if_not_found=False,
-        )
+        eval_diffusion = inference_view(self.diffusion)
         local = eval_diffusion.sample(
             anchor,
             key=key,
@@ -453,12 +444,7 @@ class MapConditionedTrajectoryModel(nnx.Module):
             Scalar log-probability proxy (non-positive).
         """
         local = to_agent_frame(trajectories, reference_pose)
-        eval_diffusion = nnx.view(
-            self.diffusion,
-            deterministic=True,
-            use_running_average=True,
-            raise_if_not_found=False,
-        )
+        eval_diffusion = inference_view(self.diffusion)
 
         @jax.checkpoint
         def sample_loss(index: jax.Array, step_key: jax.Array) -> jax.Array:

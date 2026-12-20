@@ -12,8 +12,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The lock moves anyio from 4.12.1 to 4.14.2 for CVE-2026-63374 and CVE-2026-64847; nothing else moves. 4.14.2 is the first fixed release; 4.15.1 needs typing-extensions 4.16.0, which a single-package upgrade does not allow to move.
 - Upgrade locked `filelock` from `4.2.4` to `4.3.3` for the 30 PyPI advisories against `4.2.4` (`CVE-2026-144333` through `CVE-2026-144405`, fixed in `4.3.0`).
 
+### Breaking
+
+- Bump `SCENE_BACKBONE_ARCHITECTURE_VERSION` from `3` to `4`: replace hand-rolled
+  `nnx.Linear` + trailing `nnx.silu` adaLN projections in `FactorizedSceneBackbone`
+  (which clamped shifts, scales, and gates to `>= -0.27846`) with
+  `artifex.generative_models.core.layers.conditioning.AdaptiveLayerNormModulation`
+  (`SiLU -> Linear`, zero-initialized) and wire `flash_dot_product_attention` with
+  `attention_dropout_rngs` into all temporal, social, and map cross-attention sublayers.
+- Remove internal `dpo_loss_from_log_probs` helper; delegate all DPO and SimPO
+  preference-loss computation (including map-conditioned DPO via a single-pass
+  pre-encoded `_MapConditionedELBOScorer`) directly to `artifex`'s `DPOTrainer`
+  and `DPOConfig(simpo_gamma=...)`.
+
+### Changed
+
+- Delegate `_rank01` tie-invariant mid-ranking in `diffav.alignment.steering_spine`
+  to `calibrax.statistics.ranks.midranks`, masked cross-attention in
+  `SceneFusionOperator` to `artifex` `CrossModalAttention(mask=...)`, Min-SNR
+  prediction-target loss weighting to `artifex` `weight_for_prediction_type`,
+  global-norm potential gradient clipping to
+  `PotentialGuidanceConfig(clip_mode="global")`, and inference-mode views across
+  `src/` and `scripts/export_stablehlo.py` to `artifex` `inference_view`.
+- Route `TrajectoryDiffusionModel.sample` (DDPM and DDIM) through `artifex`
+  `run_in_inference_mode` with module-level loop functions so each model structure
+  compiles once across repeat calls and distinct weight instances, and make
+  `adversary_index`/`victim_index` traced in `_jit_score_scene_candidates` to
+  eliminate per-pair XLA recompilations.
+
 ### Fixed
 
+- Read float64-derived complement schedule arrays (`one_minus_alphas_cumprod`,
+  `sqrt_one_minus_alphas_cumprod`, `sqrt_alphas_cumprod`) directly in
+  `TrajectoryDiffusionModel.ddim_step` to eliminate `1 - alpha_t` floating-point
+  cancellation near `t = 0`, and compute fog attenuation in `FogAugmentation`
+  with `-jnp.expm1(-optical_depth)`.
 - Sanitize masked trajectory, history, and obstacle inputs before arithmetic and
   projections across `FactorizedSceneBackbone`, `TemporalStackingOperator`,
   `AgentEncoder`, `PDMClosedPlanner`, and `IDMRoutePlanner`; emit exact
