@@ -14,6 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from artifex.generative_models.training.rl import GeneratedSequenceBatch
 from flax import nnx
 
 from diffav.alignment.dpo_trainer import DPOAlignmentConfig
@@ -23,7 +24,7 @@ from diffav.api.map_conditioned import (
     MapConditionedTrajectoryModel,
 )
 from diffav.api.map_conditioned_dpo import (
-    _scene_pair_log_probs,  # pyright: ignore[reportPrivateUsage]
+    _build_map_elbo_scorer,  # pyright: ignore[reportPrivateUsage]
     assemble_dpo_batch,
     build_dpo_arm,
     map_conditioned_dpo_loss,
@@ -287,17 +288,19 @@ class TestSceneGroupedLogProbs:
         batch = _dpo_batch()
         key = jax.random.key(5)
         with jax.default_matmul_precision("highest"):
-            chosen_lp, _ = _scene_pair_log_probs(
+            scene_keys = jax.vmap(lambda idx: jax.random.fold_in(key, idx))(jnp.arange(2))
+            scorer = _build_map_elbo_scorer(
                 model,
                 batch["scene"],
                 batch["agent_rows"],
                 batch["reference_pose"],
-                batch["chosen"],
-                batch["rejected"],
-                key=key,
+                scene_keys,
                 num_samples=_NUM_SAMPLES,
                 freeze_tokenizer=True,
             )
+            chosen_lp = scorer.sequence_log_probs(
+                GeneratedSequenceBatch.from_sequences(batch["chosen"])
+            ).reshape(2, 2)
             for scene_index in range(2):
                 scene = jax.tree_util.tree_map(lambda leaf, s=scene_index: leaf[s], batch["scene"])
                 scene_key = jax.random.fold_in(key, scene_index)

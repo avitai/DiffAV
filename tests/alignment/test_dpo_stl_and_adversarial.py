@@ -20,7 +20,6 @@ from substrax.testing.accuracy import assert_forward_error
 from diffav.alignment.dpo_trainer import (
     create_reference_model,
     DiffusionELBOScorer,
-    dpo_loss_from_log_probs,
     DPOAlignmentConfig,
     DPOAlignmentTrainer,
 )
@@ -99,7 +98,7 @@ class TestAlignmentRewardsAndExport:
 
         # Shift policy weights away from ref so reference-based log-ratios are non-zero,
         # and verify compute_dpo_loss delegates through artifex_trainer with exact parity
-        # against dpo_loss_from_log_probs in both reference-based and reference-free modes.
+        # against the closed-form DPO/SimPO objective in reference-based and reference-free modes.
         assert policy.backbone.output_proj.bias is not None
         policy.backbone.output_proj.bias[...] = jnp.array([0.4, -0.3, 0.2, -0.1], dtype=jnp.float32)
         batch = {
@@ -108,11 +107,12 @@ class TestAlignmentRewardsAndExport:
             "scene_contexts": jnp.zeros((2, 2, 8), dtype=jnp.float32),
         }
         key = jax.random.key(13)
-        for reference_free in (False, True):
+        for reference_free, simpo_gamma in ((False, 0.0), (True, 0.0), (True, 0.75)):
             dpo_cfg = DPOAlignmentConfig(
                 beta=2.5,
                 label_smoothing=0.05,
                 reference_free=reference_free,
+                simpo_gamma=simpo_gamma,
                 num_log_prob_samples=2,
             )
             check_trainer = DPOAlignmentTrainer(
@@ -141,31 +141,32 @@ class TestAlignmentRewardsAndExport:
             p_r = check_trainer.compute_trajectory_log_prob(
                 policy, batch["rejected"], batch["scene_contexts"], key
             )
-            r_c = (
-                None
-                if reference_free
-                else check_trainer.compute_trajectory_log_prob(
+            if reference_free:
+                lr_c, lr_r = p_c, p_r
+            else:
+                lr_c = p_c - check_trainer.compute_trajectory_log_prob(
                     ref, batch["chosen"], batch["scene_contexts"], key
                 )
-            )
-            r_r = (
-                None
-                if reference_free
-                else check_trainer.compute_trajectory_log_prob(
+                lr_r = p_r - check_trainer.compute_trajectory_log_prob(
                     ref, batch["rejected"], batch["scene_contexts"], key
                 )
+            logits = dpo_cfg.beta * (lr_c - lr_r) - (simpo_gamma if reference_free else 0.0)
+            ls = dpo_cfg.label_smoothing
+            loss_ref = jnp.mean(
+                (1.0 - ls) * (-jax.nn.log_sigmoid(logits)) + ls * (-jax.nn.log_sigmoid(-logits))
             )
-            loss_ref, aux_ref = dpo_loss_from_log_probs(p_c, p_r, r_c, r_r, dpo_cfg)
+            margin_ref = jnp.mean(dpo_cfg.beta * (lr_c - lr_r))
+            chosen_lr_ref = jnp.mean(lr_c)
             assert_forward_error(loss_art, loss_ref, condition=1.0, what="DPO loss parity")
             assert_forward_error(
                 aux_art["reward_margin"],
-                aux_ref["reward_margin"],
+                margin_ref,
                 condition=1.0,
                 what="DPO reward_margin parity",
             )
             assert_forward_error(
                 aux_art["chosen_log_ratios"],
-                aux_ref["chosen_log_ratios"],
+                chosen_lr_ref,
                 condition=1.0,
                 what="DPO chosen_log_ratios parity",
             )

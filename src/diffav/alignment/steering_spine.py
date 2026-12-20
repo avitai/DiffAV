@@ -19,9 +19,8 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-from calibrax.statistics.ranks import decimal_fraction, screening_cutoff_count
+from calibrax.statistics.ranks import decimal_fraction, midranks, screening_cutoff_count
 from flax import nnx
-from jax import lax
 from substrax.math import safe_norm
 
 from diffav.alignment.rewards import compute_scenario_reward, SafetyReward
@@ -64,11 +63,10 @@ class CandidatePool:
 def _rank01(values: jax.Array, *, mask: jax.Array | None = None) -> jax.Array:
     """Map values to tie-invariant normalized mid-ranks in [0, 1] (1 = highest value).
 
-    Uses the zero-weight sort-and-cumsum mid-rank kernel (matching
-    ``scipy.stats.rankdata(..., method="average", nan_policy="omit")`` and
-    ``calibrax.statistics.ranks.midranks``) so ``NaN`` and masked-out entries
-    carry zero weight, receive ``NaN`` in the output, and never perturb the
-    ranks of included entries (including genuine ``0.0`` or ``±inf`` values).
+    Delegates tie-invariant average mid-ranking to
+    :func:`calibrax.statistics.ranks.midranks` with ``nan_policy="omit"`` and
+    normalizes included ranks onto ``[0, 1]`` (mapping a single valid entry to
+    ``0.5`` and omitted/masked entries to ``NaN``).
 
     Args:
         values: Scores, shape ``(num_candidates,)``.
@@ -78,33 +76,16 @@ def _rank01(values: jax.Array, *, mask: jax.Array | None = None) -> jax.Array:
         Normalized ranks in ``[0, 1]`` on included entries and ``NaN`` on
         omitted/masked entries, shape ``(num_candidates,)``.
     """
-    n = values.shape[0]
-    out_dtype = jnp.result_type(values.dtype, jnp.float32)
-    if n == 0:
-        return jnp.empty((0,), dtype=out_dtype)
+    ranks = midranks(values, mask=mask, nan_policy="omit")
+    if ranks.size == 0:
+        return ranks
 
-    included = ~jnp.isnan(values)
-    if mask is not None:
-        included = included & jnp.asarray(mask, dtype=bool)
-
-    zero = jnp.zeros((), dtype=out_dtype)
-    weights = jnp.where(included, jnp.ones((), dtype=out_dtype), zero)
-    safe_values = jnp.where(included, values.astype(out_dtype), zero)
-
-    ordered, sorter = lax.sort_key_val(safe_values, jnp.arange(n))
-    inverse = jnp.empty_like(sorter).at[sorter].set(jnp.arange(n, dtype=sorter.dtype))
-    obs = jnp.concatenate([jnp.array([True]), ordered[1:] != ordered[:-1]])
-    dense = obs.cumsum()[inverse]
-    boundaries = jnp.nonzero(obs, size=n + 1, fill_value=n)[0]
-    cumulative = jnp.concatenate([jnp.zeros(1, dtype=out_dtype), jnp.cumsum(weights[sorter])])
-    count = cumulative[boundaries]
-    ranks = 0.5 * (count[dense] + count[dense - 1] + 1.0)
-
-    n_valid = jnp.sum(weights)
+    included = ~jnp.isnan(ranks)
+    n_valid = jnp.sum(included).astype(ranks.dtype)
     normalized = jnp.where(
         n_valid > 1.0,
         (ranks - 1.0) / jnp.maximum(n_valid - 1.0, 1.0),
-        jnp.asarray(0.5, dtype=out_dtype),
+        jnp.asarray(0.5, dtype=ranks.dtype),
     )
     return jnp.where(included, normalized, jnp.nan)
 

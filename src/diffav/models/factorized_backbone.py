@@ -26,10 +26,10 @@ from typing import Self
 import jax
 import jax.numpy as jnp
 from artifex.generative_models.core.gradient_checkpointing import apply_remat
+from artifex.generative_models.core.layers.conditioning import modulate
 from artifex.generative_models.core.layers.transformers import FeedForwardNetwork
 from artifex.generative_models.models.backbones.dit import (
     get_1d_sincos_pos_embed,
-    modulate,
     TimestepEmbedder,
 )
 from flax import nnx
