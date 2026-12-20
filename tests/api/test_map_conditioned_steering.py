@@ -265,3 +265,43 @@ class TestBuildScenePairs:
             key=jax.random.key(6),
         )
         assert pairs is None
+
+    def test_score_scene_candidates_compiles_once_across_agent_pairs(self) -> None:
+        """Changing (adversary_index, victim_index) triggers zero XLA recompilations."""
+        from substrax.testing.compiles import expect_compiles
+
+        scene = _validation_scene(road_half=100.0)
+        candidates = jnp.zeros((4, _SELECTED, _FUTURE, 4), dtype=jnp.float32)
+        cfg = _config()
+
+        # Warm up on pair (0, 1).
+        pool_01 = score_scene_candidates(
+            candidates,
+            adversary_index=0,
+            victim_index=1,
+            scene=scene,
+            config=cfg,
+            feasibility_threshold=1.0,
+        )
+        pool_01.rewards.block_until_ready()
+
+        # Different agent index pairs must reuse the exact compiled program.
+        with expect_compiles(0):
+            pool_10 = score_scene_candidates(
+                candidates,
+                adversary_index=1,
+                victim_index=0,
+                scene=scene,
+                config=cfg,
+                feasibility_threshold=1.0,
+            )
+            pool_10.rewards.block_until_ready()
+            pool_21 = score_scene_candidates(
+                candidates,
+                adversary_index=2,
+                victim_index=1,
+                scene=scene,
+                config=cfg,
+                feasibility_threshold=1.0,
+            )
+            pool_21.rewards.block_until_ready()

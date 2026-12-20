@@ -1332,3 +1332,75 @@ class TestDDIMSampling:
         batched_vals = jax.jit(jax.vmap(guided_sum))(batched_poses, batched_scales)
         assert batched_vals.shape == (2,)
         assert bool(jnp.all(jnp.isfinite(batched_vals)))
+
+    def test_ddim_step_early_timestep_matches_float64_complement_reference(self) -> None:
+        """ddim_step avoids catastrophic 1 - alpha_t cancellation at t=1 -> t_prev=0."""
+        from substrax.testing.accuracy import assert_forward_error
+
+        from diffav.core.types import NoiseScheduleType
+
+        cfg = TrajectoryDiffusionConfig(
+            hidden_dim=16,
+            num_heads=2,
+            num_blocks=1,
+            future_steps=4,
+            context_dim=8,
+            num_agents_max=2,
+            schedule=DiffusionScheduleConfig(
+                num_timesteps=1000,
+                noise_schedule_type=NoiseScheduleType.LINEAR,
+                beta_start=1e-4,
+                beta_end=0.02,
+                prediction_type=PredictionType.X0,
+            ),
+        )
+        model = TrajectoryDiffusionModel(cfg, rngs=nnx.Rngs(0))
+        traj = jax.random.normal(jax.random.key(5), (2, 4, 4), dtype=jnp.float32)
+        ctx = jax.random.normal(jax.random.key(6), (2, 8), dtype=jnp.float32)
+        x0_pred = model._predict_guided_x0(traj, 1, ctx)  # pyright: ignore[reportPrivateUsage]
+        step_f32 = model.ddim_step(traj, 1, 0, ctx, key=jax.random.key(7), eta=0.0)
+
+        # Compute exact Song et al. (2021) Eq. 12 deterministic DDIM step in float64 from betas.
+        betas_64 = np.linspace(1e-4, 0.02, 1000, dtype=np.float64)
+        alphas_cumprod_64 = np.cumprod(1.0 - betas_64)
+        one_minus_64 = 1.0 - alphas_cumprod_64
+        x_t_64 = np.asarray(traj, dtype=np.float64)
+        x0_64 = np.asarray(x0_pred, dtype=np.float64)
+        eps_64 = (x_t_64 - np.sqrt(alphas_cumprod_64[1]) * x0_64) / np.sqrt(one_minus_64[1])
+        mean_64 = np.sqrt(alphas_cumprod_64[0]) * x0_64 + np.sqrt(one_minus_64[0]) * eps_64
+        # Condition number of x_t - sqrt(a_1) * x0 relative to sqrt(1 - a_1) is ~1 / sqrt(1 - a_1).
+        kappa_step = float(
+            (np.linalg.norm(x_t_64) + np.linalg.norm(x0_64))
+            / (np.sqrt(one_minus_64[1]) * max(np.linalg.norm(mean_64), 1e-12))
+        )
+        assert_forward_error(
+            step_f32,
+            mean_64,
+            condition=max(kappa_step, 1.0),
+            what="DDIM early-timestep t=1->0 step",
+        )
+
+    def test_sample_compiles_once_across_calls_and_distinct_models(self) -> None:
+        """Both DDPM and DDIM sample loops compile once per model structure (zero recompiles)."""
+        from substrax.testing.compiles import expect_compiles
+
+        model_a = _make_model(seed=0)
+        model_b = _make_model(seed=1)
+        _, ctx = _sample_data()
+
+        # Warm up DDPM and DDIM once on model_a.
+        _ = model_a.sample(ctx, key=jax.random.key(10)).trajectories.block_until_ready()
+        _ = model_a.sample(
+            ctx, key=jax.random.key(11), num_sampling_steps=4, ddim_eta=0.0
+        ).trajectories.block_until_ready()
+
+        # Repeat calls on model_a and fresh weights model_b must trigger zero XLA compilations.
+        with expect_compiles(0):
+            _ = model_a.sample(ctx, key=jax.random.key(12)).trajectories.block_until_ready()
+            _ = model_b.sample(ctx, key=jax.random.key(13)).trajectories.block_until_ready()
+            _ = model_a.sample(
+                ctx, key=jax.random.key(14), num_sampling_steps=4, ddim_eta=0.0
+            ).trajectories.block_until_ready()
+            _ = model_b.sample(
+                ctx, key=jax.random.key(15), num_sampling_steps=4, ddim_eta=0.0
+            ).trajectories.block_until_ready()

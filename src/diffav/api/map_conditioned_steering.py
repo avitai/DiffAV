@@ -66,15 +66,15 @@ def _jit_sample_candidates(
 
 @partial(
     jax.jit,
-    static_argnames=("adversary_index", "victim_index", "config", "feasibility_threshold"),
+    static_argnames=("config", "feasibility_threshold"),
 )
 def _jit_score_scene_candidates(
     candidates: jax.Array,
     valid: jax.Array,
     road_edges: RoadEdges,
     *,
-    adversary_index: int,
-    victim_index: int,
+    adversary_index: jax.Array,
+    victim_index: jax.Array,
     config: AdversarialRewardConfig,
     feasibility_threshold: float,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -92,7 +92,7 @@ def _jit_score_scene_candidates(
         )
 
     rewards = jax.vmap(score_one)(candidates)
-    adversary = candidates[:, adversary_index : adversary_index + 1]
+    adversary = candidates[:, adversary_index][:, None]
     offroad_fraction = candidate_offroad_fractions(adversary, road_edges)
     finite = jnp.all(jnp.isfinite(candidates), axis=(-3, -2, -1)) & jnp.isfinite(rewards)
     feasible = (offroad_fraction <= feasibility_threshold) & finite
@@ -178,8 +178,8 @@ def score_scene_candidates(
         candidates,
         scene.valid,
         scene.road_edges,
-        adversary_index=adversary_index,
-        victim_index=victim_index,
+        adversary_index=jnp.asarray(adversary_index, dtype=jnp.int32),
+        victim_index=jnp.asarray(victim_index, dtype=jnp.int32),
         config=config,
         feasibility_threshold=feasibility_threshold,
     )
