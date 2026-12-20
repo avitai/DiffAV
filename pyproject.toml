@@ -20,17 +20,17 @@ classifiers = [
   "Typing :: Typed"
 ]
 dependencies = [
-  "avitai-artifex>=0.1.21,<0.1.22",
-  "calibrax>=0.1.32,<0.1.33",
-  "datarax>=0.1.20,<0.1.21",
+  "avitai-artifex>=0.1.24,<0.1.25",
+  "calibrax>=0.1.34,<0.1.35",
+  "datarax>=0.1.22,<0.1.23",
   "flatbuffers>=25.12",
   "flax>=0.12.12",
   "google-crc32c>=1.8",
-  "jax>=0.11.1,<0.11.2",
-  "numpy>=2.1,<2.4.0",
-  "opifex>=0.2.24,<0.2.25",
+  "jax>=0.12.1",
+  "numpy>=2.2,<2.4.0",
+  "opifex>=0.2.27,<0.2.28",
   "optax>=0.2.9",
-  "substrax>=0.1.45,<0.1.46"
+  "substrax>=0.1.46,<0.1.47"
 ]
 description = "Physics-informed, RL-aligned autonomous driving computation and evaluation engine in JAX and Flax NNX"
 dynamic = ["version"]
@@ -42,7 +42,7 @@ requires-python = ">=3.12,<3.14"
 
 [project.optional-dependencies]
 cuda12 = [
-  "jax[cuda12]>=0.11.1,<0.11.2; sys_platform == 'linux'"
+  "jax[cuda12]>=0.12.1; sys_platform == 'linux'"
 ]
 dev = [
   "bandit[toml]>=1.9.4",
@@ -101,7 +101,7 @@ test = [
   "pytest-xdist>=3.6",
   "pytest>=8.3.5",
   "pyyaml>=6",
-  "substrax[notebooks,testing]>=0.1.45,<0.1.46"
+  "substrax[notebooks,testing]>=0.1.46,<0.1.47"
 ]
 wod = [
   "tensorflow>=2.20.0",
