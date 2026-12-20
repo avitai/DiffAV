@@ -653,7 +653,12 @@ class TestSampleScan:
             step_key = jax.random.fold_in(loop_key, t_val)
             x_t = model.p_sample_step(x_t, t_val, ctx, key=step_key)
 
-        assert jnp.allclose(result, x_t, rtol=1e-5, atol=1e-6)
+        assert_forward_error(
+            result,
+            x_t,
+            condition=1.0,
+            what="scanned DDPM sample vs stepwise p_sample_step",
+        )
 
     def test_sample_deterministic(self) -> None:
         """Two eager samples with the same key are bit-identical."""
@@ -740,12 +745,12 @@ class TestGuidance:
         )
         assert bool(jnp.all(jnp.isfinite(guided.trajectories)))
         # Separately compiled lax.scan programs (with/without guidance ops) can differ
-        # by O(num_timesteps * eps_f32) due to XLA fusion; verify exact single-step skip
-        # and problem-conditioned forward error across the full scan.
+        # by O(u_f32) due to XLA fusion; verify exact single-step skip and normwise
+        # forward error across the full scan.
         assert_forward_error(
             guided.trajectories,
             plain.trajectories,
-            condition=float(model.config.schedule.num_timesteps),
+            condition=1.0,
             what="nonfinite reward gradient skipped across reverse scan",
         )
         x0 = jnp.full((ctx.shape[0], model.config.future_steps, model.config.state_dim), -1.0)

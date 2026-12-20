@@ -14,6 +14,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 from flax import nnx
+from substrax.testing.accuracy import assert_forward_error
 
 from diffav.models.factorized_backbone import (
     FactorizedSceneBackbone,
@@ -330,7 +331,12 @@ class TestTransformCompat:
         def run(m: FactorizedSceneBackbone, tr: jax.Array, c: jax.Array) -> jax.Array:
             return m(tr, jnp.asarray(5), c)
 
-        assert jnp.allclose(run(backbone, traj, ctx), backbone(traj, t, ctx), rtol=1e-5, atol=1e-6)
+        assert_forward_error(
+            run(backbone, traj, ctx),
+            backbone(traj, t, ctx),
+            condition=1.0,
+            what="jitted factorized backbone vs eager",
+        )
 
     def test_vmap_matches_loop(self) -> None:
         """vmap over a scene batch equals a per-scene python loop."""
@@ -342,7 +348,12 @@ class TestTransformCompat:
 
         batched = jax.vmap(lambda tr, c: backbone(tr, t, c))(traj_batch, ctx_batch)
         looped = jnp.stack([backbone(traj_batch[i], t, ctx_batch[i]) for i in range(4)])
-        assert jnp.allclose(batched, looped, rtol=1e-5, atol=1e-6)
+        assert_forward_error(
+            batched,
+            looped,
+            condition=1.0,
+            what="vmapped factorized backbone vs scene loop",
+        )
 
     def test_deterministic(self) -> None:
         """Two identical calls produce identical output."""
@@ -445,11 +456,11 @@ class TestMapCrossAttention:
         ) -> jax.Array:
             return m(tr, jnp.asarray(5), c, scene_tokens=tk)
 
-        assert jnp.allclose(
+        assert_forward_error(
             run(backbone, traj, ctx, tokens),
             backbone(traj, t, ctx, scene_tokens=tokens),
-            rtol=1e-5,
-            atol=1e-6,
+            condition=1.0,
+            what="jitted map-conditioned backbone vs eager",
         )
 
     def test_vmap_over_scene_batch(self) -> None:
@@ -467,7 +478,12 @@ class TestMapCrossAttention:
         looped = jnp.stack(
             [backbone(traj_batch[i], t, ctx_batch[i], scene_tokens=tok_batch[i]) for i in range(4)]
         )
-        assert jnp.allclose(batched, looped, rtol=1e-5, atol=1e-6)
+        assert_forward_error(
+            batched,
+            looped,
+            condition=1.0,
+            what="vmapped map-conditioned backbone vs scene loop",
+        )
 
     def test_deterministic(self) -> None:
         """Two identical map-conditioned calls produce identical output."""
