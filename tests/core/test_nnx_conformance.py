@@ -82,7 +82,7 @@ EXEMPT: dict[str, str] = {
 
 def _open_adaln_gates(block: _FactorizedBlock, rngs: nnx.Rngs) -> _FactorizedBlock:
     """Open DiT adaLN-Zero residual gates so sublayer dropout and gradients are active."""
-    bias = block.adaln.bias
+    bias = block.adaln.proj.bias
     assert bias is not None
     bias[...] = jax.random.normal(rngs.params(), bias.shape, dtype=bias[...].dtype)
     return block
@@ -92,7 +92,7 @@ def _build_backbone(rngs: nnx.Rngs) -> FactorizedSceneBackbone:
     backbone = FactorizedSceneBackbone(_BACKBONE_CONFIG, rngs=rngs)
     for block in backbone.blocks:
         _open_adaln_gates(block, rngs)
-    out_bias = backbone.output_adaln.bias
+    out_bias = backbone.output_adaln.proj.bias
     assert out_bias is not None
     out_bias[...] = jax.random.normal(rngs.params(), out_bias.shape, dtype=out_bias[...].dtype)
     return backbone
@@ -116,7 +116,7 @@ def _build_diffusion(rngs: nnx.Rngs) -> TrajectoryDiffusionModel:
     )
     for block in model.backbone.blocks:
         _open_adaln_gates(block, rngs)
-    out_bias = model.backbone.output_adaln.bias
+    out_bias = model.backbone.output_adaln.proj.bias
     assert out_bias is not None
     out_bias[...] = jax.random.normal(rngs.params(), out_bias.shape, dtype=out_bias[...].dtype)
     return model
@@ -140,7 +140,7 @@ def _build_flow(rngs: nnx.Rngs) -> TrajectoryFlowModel:
     )
     for block in model.backbone.blocks:
         _open_adaln_gates(block, rngs)
-    out_bias = model.backbone.output_adaln.bias
+    out_bias = model.backbone.output_adaln.proj.bias
     assert out_bias is not None
     out_bias[...] = jax.random.normal(rngs.params(), out_bias.shape, dtype=out_bias[...].dtype)
     return model

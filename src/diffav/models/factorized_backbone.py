@@ -26,8 +26,16 @@ from typing import Self
 import jax
 import jax.numpy as jnp
 from artifex.generative_models.core.gradient_checkpointing import apply_remat
-from artifex.generative_models.core.layers.conditioning import modulate
-from artifex.generative_models.core.layers.transformers import FeedForwardNetwork
+from artifex.generative_models.core.layers.conditioning import (
+    AdaptiveLayerNormModulation,
+    AdaptiveLayerNormModulationConfig,
+    modulate,
+)
+from artifex.generative_models.core.layers.flash_attention import flash_dot_product_attention
+from artifex.generative_models.core.layers.transformers import (
+    attention_dropout_rngs,
+    FeedForwardNetwork,
+)
 from artifex.generative_models.models.backbones.dit import (
     get_1d_sincos_pos_embed,
     TimestepEmbedder,
@@ -181,6 +189,7 @@ class _MapCrossAttentionSublayer(nnx.Module):
             qkv_features=hidden_dim,
             in_kv_features=scene_token_dim,
             dropout_rate=dropout_rate,
+            attention_fn=flash_dot_product_attention,
             decode=False,
             keep_rngs=False,
             deterministic=False,
@@ -215,7 +224,7 @@ class _MapCrossAttentionSublayer(nnx.Module):
             inputs_k=tokens,
             inputs_v=tokens,
             mask=mask,
-            rngs=rngs,
+            rngs=attention_dropout_rngs(self.attn, rngs),
         )
         attended = attended.reshape(num_agents, steps, hidden)
         if valid_bool is not None:
@@ -241,6 +250,7 @@ class _AdaLNAttentionSublayer(nnx.Module):
             in_features=hidden_dim,
             qkv_features=hidden_dim,
             dropout_rate=dropout_rate,
+            attention_fn=flash_dot_product_attention,
             decode=False,
             keep_rngs=False,
             deterministic=False,
@@ -259,7 +269,11 @@ class _AdaLNAttentionSublayer(nnx.Module):
     ) -> jax.Array:
         """Modulate, attend over axis ``-2``, and residually gate."""
         normed = modulate(self.norm(x), shift, scale)
-        attended = self.attn(inputs_q=normed, mask=mask, rngs=rngs)
+        attended = self.attn(
+            inputs_q=normed,
+            mask=mask,
+            rngs=attention_dropout_rngs(self.attn, rngs),
+        )
         return x + gate * attended
 
 
@@ -303,11 +317,13 @@ class _FactorizedBlock(nnx.Module):
         self._num_sublayers = (
             config.num_temporal_layers + num_map_layers + config.num_social_layers + 1
         )
-        self.adaln = nnx.Linear(
-            hidden,
-            3 * self._num_sublayers * hidden,
-            kernel_init=nnx.initializers.zeros,
-            bias_init=nnx.initializers.zeros,
+        self.adaln = AdaptiveLayerNormModulation(
+            AdaptiveLayerNormModulationConfig(
+                cond_dim=hidden,
+                feature_dim=hidden,
+                num_chunks=3 * self._num_sublayers,
+                zero_init=True,
+            ),
             rngs=rngs,
         )
 
@@ -324,7 +340,7 @@ class _FactorizedBlock(nnx.Module):
         dropout_key: jax.Array | None = None,
     ) -> jax.Array:
         """Run temporal, [map], social, and feed-forward passes with adaLN gating."""
-        triples = jnp.split(nnx.silu(self.adaln(conditioning)), 3 * self._num_sublayers, axis=-1)
+        triples = self.adaln(conditioning)
         cursor = 0
         sublayer_idx = 0
 
@@ -415,11 +431,13 @@ class FactorizedSceneBackbone(nnx.Module):
         )
         self.output_norm = nnx.LayerNorm(num_features=hidden, rngs=rngs)
         self.output_proj = nnx.Linear(hidden, config.state_dim, rngs=rngs)
-        self.output_adaln = nnx.Linear(
-            hidden,
-            2 * hidden,
-            kernel_init=nnx.initializers.zeros,
-            bias_init=nnx.initializers.zeros,
+        self.output_adaln = AdaptiveLayerNormModulation(
+            AdaptiveLayerNormModulationConfig(
+                cond_dim=hidden,
+                feature_dim=hidden,
+                num_chunks=2,
+                zero_init=True,
+            ),
             rngs=rngs,
         )
 
@@ -551,6 +569,6 @@ class FactorizedSceneBackbone(nnx.Module):
                 forward = apply_remat(forward)
             x = forward(x, conditioning, scene_tokens, block_key)
 
-        shift, scale = jnp.split(nnx.silu(self.output_adaln(conditioning)), 2, axis=-1)
+        shift, scale = self.output_adaln(conditioning)
         x = modulate(self.output_norm(x), shift[:, None, :], scale[:, None, :])
         return self.output_proj(x)

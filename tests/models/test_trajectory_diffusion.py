@@ -674,8 +674,8 @@ class TestSampleScan:
         # ignores its context. Adversarial search runs against trained weights;
         # give adaLN non-zero weights to exercise the conditioning pathway.
         adaln_key = jax.random.key(11)
-        adaln_linears = [block.adaln for block in model.backbone.blocks]
-        adaln_linears.append(model.backbone.output_adaln)
+        adaln_linears = [block.adaln.proj for block in model.backbone.blocks]
+        adaln_linears.append(model.backbone.output_adaln.proj)
         for index, linear in enumerate(adaln_linears):
             shape = linear.kernel[...].shape
             linear.kernel[...] = 0.5 * jax.random.normal(

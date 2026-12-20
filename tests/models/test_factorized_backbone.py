@@ -506,3 +506,30 @@ class TestMapCrossAttention:
         traj, t, ctx = _inputs()
         with pytest.raises(ValueError, match="2-D"):
             backbone(traj, t, ctx, scene_tokens=jnp.ones((1, _SCENE_TOKENS, _TOKEN_DIM)))
+
+    def test_adaln_uses_silu_before_linear_and_wires_flash_attention(self) -> None:
+        """adaLN outputs are unrestricted (SiLU -> Linear) and use flash attention."""
+        from artifex.generative_models.core.layers.conditioning import AdaptiveLayerNormModulation
+        from artifex.generative_models.core.layers.flash_attention import (
+            flash_dot_product_attention,
+        )
+
+        backbone = _make_backbone(use_map_cross_attention=True, scene_token_dim=_TOKEN_DIM)
+        assert isinstance(backbone.output_adaln, AdaptiveLayerNormModulation)
+        for block in backbone.blocks:
+            assert isinstance(block.adaln, AdaptiveLayerNormModulation)
+            for layer in (*block.temporal, *block.social):
+                assert layer.attn.attention_fn is flash_dot_product_attention
+            assert block.map_cross is not None
+            assert block.map_cross.attn.attention_fn is flash_dot_product_attention
+
+        # Setting negative biases must produce values well below SiLU's -0.27846 minimum.
+        block_bias = backbone.blocks[0].adaln.proj.bias
+        out_bias = backbone.output_adaln.proj.bias
+        assert block_bias is not None and out_bias is not None
+        block_bias[...] = jnp.full_like(block_bias[...], -2.0)
+        out_bias[...] = jnp.full_like(out_bias[...], -2.0)
+        cond = jnp.zeros((2, backbone.config.hidden_dim), dtype=jnp.float32)
+        block_chunks = backbone.blocks[0].adaln(cond)
+        out_chunks = backbone.output_adaln(cond)
+        assert all(float(jnp.max(chunk)) < -1.5 for chunk in (*block_chunks, *out_chunks))
