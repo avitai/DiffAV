@@ -25,6 +25,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import optax
+from artifex.generative_models.core.sampling.inference import inference_view
 from flax import nnx
 from substrax.optim import create_transformation, OptimizerConfig
 
@@ -264,12 +265,7 @@ class MapConditionedTrainer:
                 and self._config.eval_every > 0
                 and (self._step + 1) % self._config.eval_every == 0
             ):
-                ema_model = nnx.view(
-                    self._ema.apply_to(self.model),
-                    deterministic=True,
-                    use_running_average=True,
-                    raise_if_not_found=False,
-                )
+                ema_model = inference_view(self._ema.apply_to(self.model))
                 record.update(validation_callback(ema_model))
 
             if on_step is not None:

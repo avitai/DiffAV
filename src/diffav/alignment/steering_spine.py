@@ -19,6 +19,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+from artifex.generative_models.core.sampling.inference import inference_view
 from calibrax.statistics.ranks import decimal_fraction, midranks, screening_cutoff_count
 from flax import nnx
 from substrax.math import safe_norm
@@ -148,12 +149,7 @@ def draw_candidates(
         msg = f"num_candidates must be at least 2, got {num_candidates}"
         raise ValueError(msg)
 
-    eval_model = nnx.view(
-        model,
-        deterministic=True,
-        use_running_average=True,
-        raise_if_not_found=False,
-    )
+    eval_model = inference_view(model)
     graphdef, state = nnx.split(eval_model)
 
     def sample_one(sample_key: jax.Array) -> jax.Array:

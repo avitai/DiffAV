@@ -18,6 +18,7 @@ from typing import Any, Literal
 import jax
 import jax.export
 import jax.numpy as jnp
+from artifex.generative_models.core.sampling.inference import inference_view
 from flax import nnx
 
 from diffav.api.map_conditioned import load_map_conditioned_from_checkpoint
@@ -195,12 +196,7 @@ def _export_step_surface(model: TrajectoryDiffusionModel) -> jax.export.Exported
             scene_token_valid: jax.Array,
         ) -> jax.Array:
             frozen = nnx.merge(graphdef, model_state)
-            eval_model = nnx.view(
-                frozen,
-                deterministic=True,
-                use_running_average=True,
-                raise_if_not_found=False,
-            )
+            eval_model = inference_view(frozen)
             return eval_model.predict_noise(
                 noisy_traj,
                 t,
@@ -222,12 +218,7 @@ def _export_step_surface(model: TrajectoryDiffusionModel) -> jax.export.Exported
         scene_context: jax.Array,
     ) -> jax.Array:
         frozen = nnx.merge(graphdef, model_state)
-        eval_model = nnx.view(
-            frozen,
-            deterministic=True,
-            use_running_average=True,
-            raise_if_not_found=False,
-        )
+        eval_model = inference_view(frozen)
         return eval_model.predict_noise(noisy_traj, t, scene_context)
 
     return jax.export.export(
@@ -257,12 +248,7 @@ def _export_sample_surface(model: TrajectoryDiffusionModel) -> jax.export.Export
             seed: jax.Array,
         ) -> jax.Array:
             frozen = nnx.merge(graphdef, model_state)
-            eval_model = nnx.view(
-                frozen,
-                deterministic=True,
-                use_running_average=True,
-                raise_if_not_found=False,
-            )
+            eval_model = inference_view(frozen)
             return eval_model.sample(
                 scene_context,
                 key=jax.random.key(seed),
@@ -279,12 +265,7 @@ def _export_sample_surface(model: TrajectoryDiffusionModel) -> jax.export.Export
 
     def sample_fn(scene_context: jax.Array, seed: jax.Array) -> jax.Array:
         frozen = nnx.merge(graphdef, model_state)
-        eval_model = nnx.view(
-            frozen,
-            deterministic=True,
-            use_running_average=True,
-            raise_if_not_found=False,
-        )
+        eval_model = inference_view(frozen)
         return eval_model.sample(scene_context, key=jax.random.key(seed)).trajectories
 
     return jax.export.export(

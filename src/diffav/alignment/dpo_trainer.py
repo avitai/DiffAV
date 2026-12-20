@@ -25,6 +25,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import optax
+from artifex.generative_models.core.sampling.inference import inference_view
 from artifex.generative_models.training.rl import (
     DPOConfig,
     DPOTrainer,
@@ -193,12 +194,7 @@ def _compute_single_log_prob(
     Returns:
         Scalar log-probability proxy (non-positive).
     """
-    eval_model = nnx.view(
-        model,
-        deterministic=True,
-        use_running_average=True,
-        raise_if_not_found=False,
-    )
+    eval_model = inference_view(model)
 
     @jax.checkpoint
     def sample_loss(sample_index: jax.Array, step_key: jax.Array) -> jax.Array:
@@ -312,12 +308,7 @@ def _compute_dpo_physics_loss(
     if physics is None or physics_weight <= 0:
         return jnp.array(0.0, dtype=chosen.dtype)
 
-    eval_model = nnx.view(
-        model,
-        deterministic=True,
-        use_running_average=True,
-        raise_if_not_found=False,
-    )
+    eval_model = inference_view(model)
     batch_size = chosen.shape[0]
     scene_keys = jax.random.split(key, batch_size)
     strata = jnp.arange(batch_size)

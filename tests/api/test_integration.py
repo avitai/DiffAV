@@ -23,8 +23,8 @@ pytestmark = [pytest.mark.slow, pytest.mark.integration]
 
 
 class TestScenarioMinerIntegration:
-    @staticmethod
     @pytest.fixture(scope="class")
+    @staticmethod
     def miner() -> ScenarioMiner:
         # Use small diffusion steps so the test is fast on both CPU and GPU.
         config = MinerConfig(

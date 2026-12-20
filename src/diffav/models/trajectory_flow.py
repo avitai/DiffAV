@@ -21,6 +21,7 @@ from artifex.generative_models.core.configuration.flow_config import (
     VALID_FLOW_MATCHING_SOLVERS,
     VALID_FLOW_PREDICTION_TYPES,
 )
+from artifex.generative_models.core.sampling.inference import inference_view
 from artifex.generative_models.models.flow.flow_matching import (
     FlowMatchingModel,
     prediction_to_velocity,
@@ -366,13 +367,7 @@ class TrajectoryFlowModel(nnx.Module):
             time_valid_mask=_maybe_add_batch(time_valid_mask, unbatched),
         )
         if rngs is None:
-            eval_flow = nnx.view(
-                self.flow_model,
-                only=nnx.Module,
-                raise_if_not_found=False,
-                deterministic=True,
-                use_running_average=True,
-            )
+            eval_flow = inference_view(self.flow_model)
             vel = eval_flow.velocity(x_in, t_in, conditioning=cond)
         else:
             pred = self.flow_model(x_in, t_in, conditioning=cond, rngs=rngs)

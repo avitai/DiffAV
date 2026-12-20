@@ -124,8 +124,8 @@ skip_empty = false
 
 [tool.coverage.paths]
 source = [
-  "*/diffav/src/diffav",
-  "src/diffav"
+  "src/diffav",
+  "*/diffav/src/diffav"
 ]
 
 [tool.coverage.report]
@@ -415,6 +415,9 @@ convention = "google"
 budget_seconds = 120
 source_url = "https://github.com/avitai/DiffAV/blob/main"
 unavailable = ["WOD_MOTION_TFRECORD_PATH is not set"]
+
+[tool.tomlsort.overrides."tool.coverage.paths.source"]
+inline_arrays = false
 
 [tool.tomlsort.overrides."tool.importlinter.contracts.layers"]
 inline_arrays = false

@@ -16,6 +16,7 @@ from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
+from artifex.generative_models.core.sampling.inference import inference_view
 from artifex.generative_models.training.rl.adapters import FlowGRPOPolicyAdapter
 from artifex.generative_models.training.rl.configs import GRPOConfig
 from artifex.generative_models.training.rl.flow_rollout import (
@@ -123,13 +124,7 @@ def _deterministic_flow_view(flow_model: nnx.Module) -> nnx.Module:
     train mode with ``dropout_rate > 0``, preserving on-policy ratio
     consistency without mutating module state.
     """
-    return nnx.view(
-        flow_model,
-        only=nnx.Module,
-        raise_if_not_found=False,
-        deterministic=True,
-        use_running_average=True,
-    )
+    return inference_view(flow_model)
 
 
 def _make_flow_grpo_runners(
