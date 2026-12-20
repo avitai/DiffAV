@@ -130,7 +130,7 @@ wheels = [
 
 [[package]]
 name = "avitai-artifex"
-version = "0.1.21"
+version = "0.1.24"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "blackjax" },
@@ -151,15 +151,16 @@ dependencies = [
     { name = "pydantic" },
     { name = "python-dotenv" },
     { name = "requests" },
+    { name = "rich" },
     { name = "scikit-learn" },
     { name = "scipy" },
     { name = "substrax" },
     { name = "tqdm" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ed/7c/687a5b5c280b67ac2a5f3b19972b051f4912951d5c5642e5c136200fc229/avitai_artifex-0.1.21.tar.gz", hash = "sha256:01cbc039cb4d3612ce9f789ebfb5d834f3c5e1b533ac9deafb853c40ad945108", size = 680279, upload-time = "2026-12-15T00:23:39.082Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/81/97/ebfe9f6969ab8b1a843f64cf4962023102ce4c735ce64b2d527418fd3f63/avitai_artifex-0.1.24.tar.gz", hash = "sha256:18d229c0adf14758b2a308ae2992a95b2cb7b51be0abef91ed83ff5f2cfbb3ba", size = 662694, upload-time = "2026-12-20T19:04:36.906Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/81/cd/f9ebf4d305b070fb64d8f1679253ea82a0ff46c5bd293e34d11c02261a52/avitai_artifex-0.1.21-py3-none-any.whl", hash = "sha256:f8c4945988a9ecca018de2a9ac9eb7660eba538ec09d0c5c5b20f32e990c69b8", size = 892404, upload-time = "2026-12-15T00:23:36.684Z" },
+    { url = "https://files.pythonhosted.org/packages/46/59/defa7a871a185650de59426b71610cfad180900f1110d848a42f952cf2a1/avitai_artifex-0.1.24-py3-none-any.whl", hash = "sha256:f12a9f1affd79371da3c1d246edba95690464e60512eb58355d4a8e4b9ed5d23", size = 874682, upload-time = "2026-12-20T19:04:35.115Z" },
 ]
 
 [[package]]
@@ -271,7 +272,7 @@ wheels = [
 
 [[package]]
 name = "calibrax"
-version = "0.1.32"
+version = "0.1.34"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
@@ -286,9 +287,9 @@ dependencies = [
     { name = "scipy" },
     { name = "substrax" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/8e/ad/7153af439277eff3d86544ce043f737a9fd320d40d4d09723564e5b498d4/calibrax-0.1.32.tar.gz", hash = "sha256:4ecfb06c65a346de062ff00b11ac86c0b9ce4ab44dc0c03850980b49a028fe04", size = 293631, upload-time = "2026-12-14T23:35:54.829Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7f/33/d0cfd1af313c6df3933a7e950c6487c70b4935711eba1f4601bf0aeaed22/calibrax-0.1.34.tar.gz", hash = "sha256:d2312cba6f12eb07d0a22e6eeede9b065e66771e0a603aafc58959f40642c93a", size = 296588, upload-time = "2026-12-20T06:18:14.766Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fe/4f/c328aad0732ce88c81fa04e60adc23ec1268fd1a63bfdce33ea5e11ac7cc/calibrax-0.1.32-py3-none-any.whl", hash = "sha256:5d42e2bb0331e76cdd76294c3d05894d0a7217c7ee2258bab7b2306a225069d8", size = 365802, upload-time = "2026-12-14T23:35:52.882Z" },
+    { url = "https://files.pythonhosted.org/packages/89/b1/93fbc64f8b70eb3aaf6c1c133c9eacf6abc7b152600046edb21d2ad41dba/calibrax-0.1.34-py3-none-any.whl", hash = "sha256:efa1704d05a4aaec1f24be864bd9329f9f01b7981c5a48d2e603a95e749f7bee", size = 368396, upload-time = "2026-12-20T06:18:12.76Z" },
 ]
 
 [package.optional-dependencies]
@@ -612,7 +613,7 @@ wheels = [
 
 [[package]]
 name = "datarax"
-version = "0.1.20"
+version = "0.1.22"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "array-record" },
@@ -630,9 +631,9 @@ dependencies = [
     { name = "substrax" },
     { name = "tomli-w" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e0/3b/cbe3bc49881dba3b1f84bc09cb4a64bbbe2da20002baeea2ac4014a1c3d5/datarax-0.1.20.tar.gz", hash = "sha256:270c2ad3dc55e17d166ca9e26a04ac5ac9d54e86391ea7a9f153b1216562cbd3", size = 362549, upload-time = "2026-12-14T23:55:16.619Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5c/28/76ebdea8241af2be0bcbc019ea00a0da4d0706c926314557ed84571992b1/datarax-0.1.22.tar.gz", hash = "sha256:6394365904517e19c38c922d00ff3b971ddee5abfee3f549705689827231b00b", size = 362936, upload-time = "2026-12-20T06:40:53.252Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/15/b8/bc3f30a248d148c5145e15e62b49fd2f566e039dc714506600e28e0ac22f/datarax-0.1.20-py3-none-any.whl", hash = "sha256:2e9d5bedd6eb31a388aa05a0a3dbd0eb1111e090e65bdc229336f5896d30ba41", size = 427211, upload-time = "2026-12-14T23:55:14.837Z" },
+    { url = "https://files.pythonhosted.org/packages/a6/17/43057a320c7f886970337eb7650400cacd0d72812c8a33498fe1e864dacf/datarax-0.1.22-py3-none-any.whl", hash = "sha256:2a15b3e69228eab53a10647c61d4bdc8a73f95f0e0fa22cd2864b0f73bc6c1e7", size = 427375, upload-time = "2026-12-20T06:40:51.406Z" },
 ]
 
 [[package]]
@@ -793,14 +794,14 @@ wod = [
 
 [package.metadata]
 requires-dist = [
-    { name = "avitai-artifex", specifier = ">=0.1.21,<0.1.22" },
+    { name = "avitai-artifex", specifier = ">=0.1.24,<0.1.25" },
     { name = "bandit", extras = ["toml"], marker = "extra == 'dev'", specifier = ">=1.9.4" },
     { name = "beartype", marker = "extra == 'test'", specifier = ">=0.14.1" },
     { name = "build", marker = "extra == 'dev'", specifier = ">=1.2" },
-    { name = "calibrax", specifier = ">=0.1.32,<0.1.33" },
+    { name = "calibrax", specifier = ">=0.1.34,<0.1.35" },
     { name = "codespell", marker = "extra == 'dev'", specifier = ">=2.4" },
     { name = "coverage", marker = "extra == 'test'", specifier = ">=7" },
-    { name = "datarax", specifier = ">=0.1.20,<0.1.21" },
+    { name = "datarax", specifier = ">=0.1.22,<0.1.23" },
     { name = "deptry", marker = "extra == 'dev'", specifier = ">=0.25.1" },
     { name = "detect-secrets", marker = "extra == 'dev'", specifier = ">=1.5.0" },
     { name = "flatbuffers", specifier = ">=25.12" },
@@ -811,8 +812,8 @@ requires-dist = [
     { name = "import-linter", marker = "extra == 'dev'", specifier = ">=2.3" },
     { name = "interrogate", marker = "extra == 'dev'", specifier = ">=1.7.0" },
     { name = "ipykernel", marker = "extra == 'dev'", specifier = ">=6.29.5" },
-    { name = "jax", specifier = ">=0.11.1,<0.11.2" },
-    { name = "jax", extras = ["cuda12"], marker = "sys_platform == 'linux' and extra == 'cuda12'", specifier = ">=0.11.1,<0.11.2" },
+    { name = "jax", specifier = ">=0.12.1" },
+    { name = "jax", extras = ["cuda12"], marker = "sys_platform == 'linux' and extra == 'cuda12'", specifier = ">=0.12.1" },
     { name = "jax-metal", marker = "sys_platform == 'darwin' and extra == 'metal'", specifier = ">=0.1.0" },
     { name = "jupytext", marker = "extra == 'docs'", specifier = ">=1.16.0" },
     { name = "matplotlib", marker = "extra == 'dev'", specifier = ">=3.8" },
@@ -823,8 +824,8 @@ requires-dist = [
     { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.6.7" },
     { name = "mkdocstrings", marker = "extra == 'docs'", specifier = ">=0.28.3" },
     { name = "mkdocstrings-python", marker = "extra == 'docs'", specifier = ">=1.1.2" },
-    { name = "numpy", specifier = ">=2.1,<2.4.0" },
-    { name = "opifex", specifier = ">=0.2.24,<0.2.25" },
+    { name = "numpy", specifier = ">=2.2,<2.4.0" },
+    { name = "opifex", specifier = ">=0.2.27,<0.2.28" },
     { name = "optax", specifier = ">=0.2.9" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=4.2" },
     { name = "pydoclint", marker = "extra == 'dev'", specifier = ">=0.6" },
@@ -846,8 +847,8 @@ requires-dist = [
     { name = "pyyaml", marker = "extra == 'test'", specifier = ">=6" },
     { name = "radon", marker = "extra == 'dev'", specifier = ">=6.0.1" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.15.0" },
-    { name = "substrax", specifier = ">=0.1.45,<0.1.46" },
-    { name = "substrax", extras = ["notebooks", "testing"], marker = "extra == 'test'", specifier = ">=0.1.45,<0.1.46" },
+    { name = "substrax", specifier = ">=0.1.46,<0.1.47" },
+    { name = "substrax", extras = ["notebooks", "testing"], marker = "extra == 'test'", specifier = ">=0.1.46,<0.1.47" },
     { name = "tensorflow", marker = "extra == 'wod'", specifier = ">=2.20.0" },
     { name = "tf-keras", marker = "extra == 'wod'", specifier = ">=2.20.0" },
     { name = "toml-sort", marker = "extra == 'dev'", specifier = ">=0.25.0" },
@@ -1491,7 +1492,7 @@ wheels = [
 
 [[package]]
 name = "jax"
-version = "0.11.1"
+version = "0.12.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jaxlib" },
@@ -1500,9 +1501,9 @@ dependencies = [
     { name = "opt-einsum" },
     { name = "scipy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/90/aa/c3b6ac3863a490661e255d2356802b54d57b533460fa221d30743d81a6c1/jax-0.11.1.tar.gz", hash = "sha256:43e0d45b1dac002eca04c2de73298395225dd0d4651e3f573a540eaa18abfd80", size = 2864119, upload-time = "2026-08-17T20:31:29.938Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9e/49/c7e9c216845f2659848a3044cb192ba7e1164e9f54760f0c0f71d57f3ac2/jax-0.12.1.tar.gz", hash = "sha256:34b04d0df57f7ce81aacb3ee2c969d7a18e5b729ea5f0bf37969f5c5e010f4a8", size = 3210450, upload-time = "2026-11-18T14:00:11.715Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8f/f4/5f9a286e1eeca9faa8b83885edccf63ab2f1b22e17f6a5ea66ac86b1afe4/jax-0.11.1-py3-none-any.whl", hash = "sha256:72ed60bf85a0b53d0f5b5cd61e37a8b25f369f6f88481feb98ab489894861a82", size = 3302513, upload-time = "2026-08-17T20:29:00.294Z" },
+    { url = "https://files.pythonhosted.org/packages/63/90/6ff27c51857224b6dc89a5b4d5b61cb921ef7e7294e895df74f853d8daa4/jax-0.12.1-py3-none-any.whl", hash = "sha256:617d896256e0e3781f5e6b0e5bcdbe49b038d63f69d37dd8de1edf0f1c9f0573", size = 3660228, upload-time = "2026-11-18T13:57:38.918Z" },
 ]
 
 [package.optional-dependencies]
@@ -1513,25 +1514,25 @@ cuda12 = [
 
 [[package]]
 name = "jax-cuda12-pjrt"
-version = "0.11.1"
+version = "0.12.1"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0e/3e/d2072547b8738a7c4cf9ad79589d0efed1a4700952be30b1faa88f87969d/jax_cuda12_pjrt-0.11.1-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:40021d455bd94522704e321d30e8ada26a7c0a6ef95c4a7542abda0138a29d1c", size = 179725961, upload-time = "2026-08-17T20:29:04.18Z" },
-    { url = "https://files.pythonhosted.org/packages/55/15/5709e379c1191b1d354e74a04cb01d61abe29ce4bba29833229525882566/jax_cuda12_pjrt-0.11.1-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:fdd9d72408e17f7a23bdfa266e9c90136620a724df584629f3506722e2b2f434", size = 184904180, upload-time = "2026-08-17T20:29:12.991Z" },
+    { url = "https://files.pythonhosted.org/packages/82/8c/f4d1018969adccd24184daa8e39918a52c695f67620b1f4700941c9d2cdc/jax_cuda12_pjrt-0.12.1-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:f32808c366a2e7bab7c7b0a4b0898dadd5a7affe42431a3726a72be5c00e5462", size = 185747507, upload-time = "2026-11-18T13:57:43.287Z" },
+    { url = "https://files.pythonhosted.org/packages/98/be/73f5d45091fdd9ac3906411391d9d969e2b9c590128ac15bdc5e7bfa4041/jax_cuda12_pjrt-0.12.1-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:37e8f85c75dff29d5626e4a3a57124e2afdb641f79111fc4e462ecf66bbd1342", size = 190054460, upload-time = "2026-11-18T13:57:48.954Z" },
 ]
 
 [[package]]
 name = "jax-cuda12-plugin"
-version = "0.11.1"
+version = "0.12.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jax-cuda12-pjrt" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b6/55/7d99e5155d8c1a402c3fcd8f5e3ac9d7d3123725d1cef9d7f519eb4408f4/jax_cuda12_plugin-0.11.1-cp312-cp312-manylinux_2_27_aarch64.whl", hash = "sha256:f2a382e5dbf66330740bf4db3903c612e84b24de09913c7953ed2403c296b686", size = 8551003, upload-time = "2026-08-17T20:29:16.516Z" },
-    { url = "https://files.pythonhosted.org/packages/56/45/e30b3348126ded20d5b388e18a4fe399259538506ba1abc2812913f21eee/jax_cuda12_plugin-0.11.1-cp312-cp312-manylinux_2_27_x86_64.whl", hash = "sha256:f0154fbf236bb2231a6fca5204dd1e43ac0c1cf0de3a0020fff9103e53fb8572", size = 8594678, upload-time = "2026-08-17T20:29:18.489Z" },
-    { url = "https://files.pythonhosted.org/packages/fb/28/8291d90302117e788cc40f10e4cb442444ac8bf21673ff73ef9c21f8243a/jax_cuda12_plugin-0.11.1-cp313-cp313-manylinux_2_27_aarch64.whl", hash = "sha256:e8a8d66f43d00b35c0430366b117c1b61283764f0d10d3965abfe39f8728486f", size = 8550626, upload-time = "2026-08-17T20:29:20.353Z" },
-    { url = "https://files.pythonhosted.org/packages/e7/e7/d2407b86fcb882ba0ce16a6ff23d0f21d18e3725133d8ac0df7497d704a8/jax_cuda12_plugin-0.11.1-cp313-cp313-manylinux_2_27_x86_64.whl", hash = "sha256:d8efc51fd4998a2990c467e63c386cfdc9187c7d105825c5c4ab743e7d522d11", size = 8594940, upload-time = "2026-08-17T20:29:22.337Z" },
+    { url = "https://files.pythonhosted.org/packages/66/98/0d5946f6126b0b5a7a39f1f54347a99b6991690b9272ead19a7bc92146be/jax_cuda12_plugin-0.12.1-cp312-cp312-manylinux_2_27_aarch64.whl", hash = "sha256:494ca5db52c624a73c9b235ceb7561e66160ed44713578a8cced4df76866b6a8", size = 11568295, upload-time = "2026-11-18T13:57:52.353Z" },
+    { url = "https://files.pythonhosted.org/packages/de/20/cb800517633d32b748b15e60c1cb5fc034c567ef93d9e5147f6e214de144/jax_cuda12_plugin-0.12.1-cp312-cp312-manylinux_2_27_x86_64.whl", hash = "sha256:0099c2db385c02969531a93b9b775e593227cc615cbcf0333511a5330fa34b91", size = 11810537, upload-time = "2026-11-18T13:57:54.384Z" },
+    { url = "https://files.pythonhosted.org/packages/b8/5a/9475d85e1db0339049378df650018cffa8ae026237e16fa7755a6d8ac9a2/jax_cuda12_plugin-0.12.1-cp313-cp313-manylinux_2_27_aarch64.whl", hash = "sha256:9f04963af8e66151f609e19c9870549b68f96a3d6d4d5c465a00627448b84ed3", size = 11568252, upload-time = "2026-11-18T13:57:56.287Z" },
+    { url = "https://files.pythonhosted.org/packages/28/56/6ae7c865d80803984755db6a7b3fb21893c3285c7672837e036f55cb9379/jax_cuda12_plugin-0.12.1-cp313-cp313-manylinux_2_27_x86_64.whl", hash = "sha256:cc099dcb6ba505b6f810e71a95274900cf7c82016c3b4bcc67327bc0d40e771c", size = 11810680, upload-time = "2026-11-18T13:57:58.202Z" },
 ]
 
 [package.optional-dependencies]
@@ -1567,7 +1568,7 @@ wheels = [
 
 [[package]]
 name = "jaxlib"
-version = "0.11.1"
+version = "0.12.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ml-dtypes" },
@@ -1575,14 +1576,14 @@ dependencies = [
     { name = "scipy" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6a/b4/9a7caf8704536e694ab8b4286eb4afa2224f3f75283f370d2246343e7bbc/jaxlib-0.11.1-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:384f633331c012491ccd65c38d47cd80d4131f5b3852694766bffa9385ddc9f3", size = 63173264, upload-time = "2026-08-17T20:30:07.721Z" },
-    { url = "https://files.pythonhosted.org/packages/77/d9/26613efbc0e219ef16b6069c38378a9b360f85926573e1995c391e48d73e/jaxlib-0.11.1-cp312-cp312-manylinux_2_27_aarch64.whl", hash = "sha256:47bab3a7da8a818f9e7ddecd4ed815429caa2840eda9e968bb6d33b9d8c52067", size = 82772925, upload-time = "2026-08-17T20:30:11.388Z" },
-    { url = "https://files.pythonhosted.org/packages/05/41/07c259ea10a5eeb100a66222507e2ce3a01474fa8f13c250bf1a3559a5bb/jaxlib-0.11.1-cp312-cp312-manylinux_2_27_x86_64.whl", hash = "sha256:c3dcec3bb33ebf5c76dc33f962c796652c077edb246464fa32cb1d8fcb6087e6", size = 87903454, upload-time = "2026-08-17T20:30:14.889Z" },
-    { url = "https://files.pythonhosted.org/packages/77/d7/555041e5d4116c0aaf8ff513b380da38df547844c30c7c1d41c36e18d12b/jaxlib-0.11.1-cp312-cp312-win_amd64.whl", hash = "sha256:eef943b42d6d42a2b2f3dc2a66e7a3dc89aeb1541f5a13ad8e1e94001bb590ec", size = 68531585, upload-time = "2026-08-17T20:30:18.488Z" },
-    { url = "https://files.pythonhosted.org/packages/a0/22/d076bf545853d1f60ef906cb6d69751f9b149f857f4390de989d5165ed80/jaxlib-0.11.1-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:c7518af3168ab4cf0a00b92f5463018baf0dad3faa3b358a3d688996afa6fd50", size = 63174384, upload-time = "2026-08-17T20:30:21.949Z" },
-    { url = "https://files.pythonhosted.org/packages/a8/3c/5b0ce63c880d4f9cef492f04e11be7a60bdd3f529311839652b928e8b320/jaxlib-0.11.1-cp313-cp313-manylinux_2_27_aarch64.whl", hash = "sha256:3a679a49b8d329b6e431f3aeb666467c6efac750e3b2ee90d0e74efe7959e643", size = 82774089, upload-time = "2026-08-17T20:30:25.232Z" },
-    { url = "https://files.pythonhosted.org/packages/f5/28/ef1371618e784880e68c2ab5277d5ccbaf518a2a5ec9ec05ef90a9ee7d1b/jaxlib-0.11.1-cp313-cp313-manylinux_2_27_x86_64.whl", hash = "sha256:7ebe86a7b891fcda83e7f634a677d285681a7b80b3ec9ed435536078a8371acf", size = 87901562, upload-time = "2026-08-17T20:30:28.873Z" },
-    { url = "https://files.pythonhosted.org/packages/fe/c7/f92d23dc89bdbe5193ad139aa8973eab485898f330de2033bc4fdd8ac4c9/jaxlib-0.11.1-cp313-cp313-win_amd64.whl", hash = "sha256:8379a8902db216f21673e7591acedc8f925658c59d9d2ec9afd5e2244246986a", size = 68531205, upload-time = "2026-08-17T20:30:32.376Z" },
+    { url = "https://files.pythonhosted.org/packages/5a/39/e9474ec651d90364010dee9e906dcccc2b8c11cdc4a20a2dc8d8ef6085fb/jaxlib-0.12.1-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:c5ac929cc5037fdb000ce5fc16d13a9e114819ac4d60a285b073a4ebc091b8d4", size = 58454209, upload-time = "2026-11-18T13:58:54.087Z" },
+    { url = "https://files.pythonhosted.org/packages/f5/b6/a63b3abf05034c858786c92f73a761e5d3a58b08d0ff71a79509aaa54749/jaxlib-0.12.1-cp312-cp312-manylinux_2_27_aarch64.whl", hash = "sha256:1ff691a4b1cc5cf7f958ff95d21d3f00d9a6c44b522b8bbe93a57b021dc92429", size = 79551082, upload-time = "2026-11-18T13:58:57.481Z" },
+    { url = "https://files.pythonhosted.org/packages/f5/43/762ac1c94ac146e6a4f8cca9b34e1cdf9e4a1bd8a4994ae733086d4c898d/jaxlib-0.12.1-cp312-cp312-manylinux_2_27_x86_64.whl", hash = "sha256:596a8a7772aa92e32c2c40967577c3ffea00645544e2166a54f50208b4003f42", size = 83359059, upload-time = "2026-11-18T13:59:00.597Z" },
+    { url = "https://files.pythonhosted.org/packages/43/f5/edf747588459a853c673bd8697d66bea1744988cb6290e7281e7a61c4eef/jaxlib-0.12.1-cp312-cp312-win_amd64.whl", hash = "sha256:f6ce9ee0fbff98d7d462d2cbc80ce965da0be9d961998200574862c0268c2253", size = 67610914, upload-time = "2026-11-18T13:59:03.96Z" },
+    { url = "https://files.pythonhosted.org/packages/c4/34/e4f8339e844e2e3b544bb0830775ba2726bc15ddd5c8974b196dd30c1510/jaxlib-0.12.1-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:0bc51f229b684a3fe9b6d430428db16c265d436a879762fd35c88ef233c0e915", size = 58453897, upload-time = "2026-11-18T13:59:06.884Z" },
+    { url = "https://files.pythonhosted.org/packages/ff/8f/34e9c1e1d9e4f788318493e8ef8f58d5ae1de5ad01fa6c161cbaed79af98/jaxlib-0.12.1-cp313-cp313-manylinux_2_27_aarch64.whl", hash = "sha256:7f120a3e77c6c6f8ab5246e920ff3260d1a4b045f3a9b6990baf403f7844c221", size = 79550374, upload-time = "2026-11-18T13:59:11.33Z" },
+    { url = "https://files.pythonhosted.org/packages/58/e0/359fc4cafd769171b7372f869ae013392598f7853bb25490ea5a7e08a982/jaxlib-0.12.1-cp313-cp313-manylinux_2_27_x86_64.whl", hash = "sha256:5d29c5f1ff9643ef8366a24cfecedb8a98c0bad4f0c87d5d9a47721c6fc193d8", size = 83360926, upload-time = "2026-11-18T13:59:14.608Z" },
+    { url = "https://files.pythonhosted.org/packages/a0/8c/e9691e7b93a03ad72904464d59f022cd5064bba885feef2944ea00d7d58f/jaxlib-0.12.1-cp313-cp313-win_amd64.whl", hash = "sha256:005ecb763d42e1f5e589c249c907cb7c5941da886651f60e8e9548002a674d2d", size = 67609376, upload-time = "2026-11-18T13:59:17.974Z" },
 ]
 
 [[package]]
@@ -2516,7 +2517,7 @@ wheels = [
 
 [[package]]
 name = "opifex"
-version = "0.2.24"
+version = "0.2.27"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "avitai-artifex" },
@@ -2524,6 +2525,7 @@ dependencies = [
     { name = "blackjax" },
     { name = "calibrax", extra = ["publication"] },
     { name = "datarax" },
+    { name = "distrax" },
     { name = "flax" },
     { name = "jax" },
     { name = "jaxtyping" },
@@ -2540,9 +2542,9 @@ dependencies = [
     { name = "tfp-nightly" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c1/fa/d8d6c69e2f56bcc8d78d994a905fb26e0ebb00fe976111c01f254ad54f8f/opifex-0.2.24.tar.gz", hash = "sha256:382651aff5feb047ceed85bc4d879a1940f4e241771dde3dc6cd35215f238122", size = 1504208, upload-time = "2026-12-15T02:17:48.772Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1f/41/31ec4fd867a4ae2a17dd6a121e25e705784ff33dd852ae0de0096329a7f0/opifex-0.2.27.tar.gz", hash = "sha256:fea30e381e847aba85ef2e4cccdf76cb9cd9260ab18c76ab451ed72727d387e3", size = 1520917, upload-time = "2026-12-20T21:13:49.972Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0f/f7/1c34b973bad68b4832481774e55d0797b764dd0c69186846fb5d320311c8/opifex-0.2.24-py3-none-any.whl", hash = "sha256:a936e66bb13baf0f6f105d94814b95484d65c8bf910204791d9dc1f1d2c2ed74", size = 1892574, upload-time = "2026-12-15T02:17:46.136Z" },
+    { url = "https://files.pythonhosted.org/packages/70/0d/dae6a8c0370e227c32446259df90df9d9e50c85ccf8e6780ec08bb0f6a30/opifex-0.2.27-py3-none-any.whl", hash = "sha256:8c74a15cd81a4223b96e735097aef8ff28f1a071418031c23a42c7b41bd7b7b1", size = 1913963, upload-time = "2026-12-20T21:13:47.382Z" },
 ]
 
 [[package]]
@@ -3669,7 +3671,7 @@ wheels = [
 
 [[package]]
 name = "substrax"
-version = "0.1.45"
+version = "0.1.46"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "chex" },
@@ -3682,9 +3684,9 @@ dependencies = [
     { name = "orbax-checkpoint" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/0e/b0/8ddeecf3a1a526da4e501984e2a25eb3fe4377b679188cbc916345a8783a/substrax-0.1.45.tar.gz", hash = "sha256:30d15d69ae5dbf327c206dfc807fa62eac2fb8db8de80799cf91a767863dabf7", size = 298609, upload-time = "2026-12-09T18:09:47.62Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ff/e9/3002c0b1d99bdf37ba2c5e330577c0289ef5e1595b091dcf8b735d862593/substrax-0.1.46.tar.gz", hash = "sha256:22af259a18d0763661d9903f877632d42ff8095c059a9b7ffed6597b8e07888e", size = 300157, upload-time = "2026-12-20T05:50:06.11Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/57/31/bcc4ffc2e703a5ff056d4594ba20203793f97a71de5c1a09367346141f5a/substrax-0.1.45-py3-none-any.whl", hash = "sha256:5a250a3fc34b07ac888102adedfedbf74e2d465f40007ff82e4f3ec62c5b8589", size = 355449, upload-time = "2026-12-09T18:09:45.45Z" },
+    { url = "https://files.pythonhosted.org/packages/70/cb/8a387a57170396b8c0c0f4f861d0cbd85d8a7e3119dd905ae05753ff210a/substrax-0.1.46-py3-none-any.whl", hash = "sha256:f6cb513a44b72f682df6306f737c6732fb13f0598dbb306ce520d21706455972", size = 356456, upload-time = "2026-12-20T05:50:04.07Z" },
 ]
 
 [package.optional-dependencies]

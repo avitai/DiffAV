@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Pin Avitai foundation dependencies to `substrax>=0.1.46,<0.1.47`,
+  `calibrax>=0.1.34,<0.1.35`, `datarax>=0.1.22,<0.1.23`,
+  `avitai-artifex>=0.1.24,<0.1.25`, and `opifex>=0.2.27,<0.2.28`, and lift `jax`
+  to `>=0.12.1` (locked at `jax==0.12.1` and `flax==0.12.12`).
 - Delegate `_rank01` tie-invariant mid-ranking in `diffav.alignment.steering_spine`
   to `calibrax.statistics.ranks.midranks`, masked cross-attention in
   `SceneFusionOperator` to `artifex` `CrossModalAttention(mask=...)`, Min-SNR
