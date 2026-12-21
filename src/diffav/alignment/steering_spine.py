@@ -392,7 +392,7 @@ def _safe_distance(offsets: jax.Array) -> jax.Array:
     return safe_norm(offsets, axis=-1)
 
 
-def adversarial_victim_reward(
+def adversarial_victim_reward(  # noqa: PLR0913
     world_positions: jax.Array,
     *,
     adversary_index: int | jax.Array,
@@ -400,6 +400,7 @@ def adversarial_victim_reward(
     road_edges: RoadEdges | None = None,
     valid_agents: jax.Array | None = None,
     config: AdversarialRewardConfig,
+    adversary_road_signed_distances: jax.Array | None = None,
 ) -> jax.Array:
     """Scalar adversarial victim-approach reward on shared-frame positions.
 
@@ -421,6 +422,9 @@ def adversarial_victim_reward(
         valid_agents: Optional boolean ``(num_agents,)`` mask restricting the
             non-victim collision term to valid (non-padded) agents.
         config: Reward weights and soft-min temperature.
+        adversary_road_signed_distances: Optional precomputed signed distances
+            ``(future_steps,)`` from the adversary to ``road_edges`` so callers
+            also computing off-road fractions avoid scanning ``road_edges`` twice.
 
     Returns:
         Scalar reward; higher means a more critical, still-drivable approach.
@@ -438,7 +442,11 @@ def adversarial_victim_reward(
     softmin_weights = jax.nn.softmax(-victim_distance / config.softmin_temperature)
     reward = -jnp.sum(softmin_weights * victim_distance)
 
-    if road_edges is not None:
+    if adversary_road_signed_distances is not None:
+        reward -= config.offroad_weight * jnp.mean(
+            jnp.maximum(adversary_road_signed_distances, 0.0) ** 2
+        )
+    elif road_edges is not None:
         reward -= config.offroad_weight * mean_offroad_penalty(adversary, road_edges)
 
     num_agents = positions.shape[0]

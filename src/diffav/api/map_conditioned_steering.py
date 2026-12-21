@@ -25,11 +25,10 @@ from diffav.alignment.steering_spine import (
     adversarial_victim_reward,
     AdversarialRewardConfig,
     build_steering_pairs,
-    candidate_offroad_fractions,
     CandidatePool,
 )
 from diffav.api.map_conditioned import MapConditionedTrajectoryModel
-from diffav.core.geometry import RoadEdges
+from diffav.core.geometry import RoadEdges, signed_distances_to_road_edges
 from diffav.evaluation.map_conditioned_evaluator import ValidationScene
 from diffav.models.trajectory_diffusion import GuidanceSpec
 
@@ -80,8 +79,12 @@ def _jit_score_scene_candidates(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Compiled candidate scoring and off-road feasibility gating."""
     valid_agents = jnp.any(valid.astype(bool), axis=1)
+    adversary_xy = candidates[:, adversary_index, :, :2]
+    adversary_signed = jax.vmap(lambda pts: signed_distances_to_road_edges(pts, road_edges))(
+        adversary_xy
+    )
 
-    def score_one(candidate: jax.Array) -> jax.Array:
+    def score_one(candidate: jax.Array, signed_dist: jax.Array) -> jax.Array:
         return adversarial_victim_reward(
             candidate[..., :2],
             adversary_index=adversary_index,
@@ -89,11 +92,11 @@ def _jit_score_scene_candidates(
             road_edges=road_edges,
             valid_agents=valid_agents,
             config=config,
+            adversary_road_signed_distances=signed_dist,
         )
 
-    rewards = jax.vmap(score_one)(candidates)
-    adversary = candidates[:, adversary_index][:, None]
-    offroad_fraction = candidate_offroad_fractions(adversary, road_edges)
+    rewards = jax.vmap(score_one)(candidates, adversary_signed)
+    offroad_fraction = jnp.mean((adversary_signed > 0.0).astype(jnp.float32), axis=-1)
     finite = jnp.all(jnp.isfinite(candidates), axis=(-3, -2, -1)) & jnp.isfinite(rewards)
     feasible = (offroad_fraction <= feasibility_threshold) & finite
     return rewards, feasible, offroad_fraction

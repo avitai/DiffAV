@@ -27,6 +27,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Performance and resource-efficiency improvements across geometry, planners, alignment,
+  evaluation, sensors, and API workflows with exact mathematical parity: select nearest
+  road-edge segments by squared 3D distance before evaluating planar `safe_norm` and
+  convexity sign only on the winning segment (`2*N*P*S -> N` square roots); hoist route
+  normals outside `PDMClosedPlanner`'s `vmap` and shifted routes outside `lax.scan`;
+  eliminate the discarded reverse-diffusion pass and coalesce host syncs in
+  `ScenarioMiner.adversarial_search`; pass precomputed `linear_speed` into
+  `compute_time_to_collision`; gate `O(A^2 T)` pairwise distance computation in
+  `compute_scenario_reward` on `ScenarioType.ADVERSARIAL`; share road-edge signed
+  distances between `adversarial_victim_reward` and off-road fractions in
+  `map_conditioned_steering`; share the frozen tokenizer pass across policy and reference
+  in `map_conditioned_dpo` when tokenizer states match; check constant differences on
+  host in `evaluation/promotion.py`; and reuse `weights_sum[:, 0]` in `sensor/lidar.py`.
 - Delegate `mpc_shield` QP fallback custom-JVP wrappers to
   `substrax.solver.select_converged_or_fallback`, SPMD state replication to
   `substrax.spmd.replicate_module_on_mesh`, finite-guarded optimizer creation to

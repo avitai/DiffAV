@@ -270,9 +270,10 @@ def _evaluate_continuous_metric(
     cand_f64 = np.asarray(cand_raw, dtype=np.float64)
     base_f64 = np.asarray(base_raw, dtype=np.float64)
     diffs_host = cand_f64 - base_f64 if spec.higher_is_better else base_f64 - cand_f64
-    diffs = jnp.asarray(diffs_host, dtype=jnp.float32)
+    diffs_f32_host = diffs_host.astype(np.float32)
+    diffs = jnp.asarray(diffs_f32_host)
 
-    is_constant = bool(np.all(np.asarray(diffs) == np.asarray(diffs)[0]))
+    is_constant = bool(np.all(diffs_f32_host == diffs_f32_host[0]))
     effective_method: Literal["percentile", "bca"] = (
         "percentile" if is_constant or cand_raw.shape[0] < 2 else spec.bootstrap_method
     )

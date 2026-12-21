@@ -481,3 +481,81 @@ class TestMapConditionedDpoStep:
         ):
             assert bool(jnp.all(jnp.isfinite(after)))
             assert jnp.array_equal(before, after)
+
+    def test_share_frozen_tokenizer_matches_unshared_and_avoids_duplicate_encode(self) -> None:
+        """Sharing frozen tokenizer matches unshared loss exactly with 1x encode calls."""
+        policy, reference, optimizer = build_dpo_arm(_model(0), learning_rate=1e-4)
+        batch = _dpo_batch()
+        key = jax.random.key(17)
+        config = DPOAlignmentConfig(beta=1.0)
+        # Apply one frozen-tokenizer update so policy backbone != reference backbone
+        # (non-zero reward margin) while both tokenizers remain identical.
+        map_conditioned_dpo_step(
+            policy,
+            reference,
+            optimizer,
+            batch,
+            jax.random.key(16),
+            config=config,
+            num_samples=_NUM_SAMPLES,
+            freeze_tokenizer=True,
+        )
+
+        encode_calls = 0
+        orig_policy_encode = policy.encode_conditioning
+        orig_ref_encode = reference.encode_conditioning
+
+        def counted_policy(*args: Any, **kwargs: Any) -> Any:
+            nonlocal encode_calls
+            encode_calls += 1
+            return orig_policy_encode(*args, **kwargs)
+
+        def counted_ref(*args: Any, **kwargs: Any) -> Any:
+            nonlocal encode_calls
+            encode_calls += 1
+            return orig_ref_encode(*args, **kwargs)
+
+        policy.encode_conditioning = counted_policy  # type: ignore[method-assign]
+        reference.encode_conditioning = counted_ref  # type: ignore[method-assign]
+        try:
+            loss_unshared, aux_unshared = map_conditioned_dpo_loss(
+                policy,
+                reference,
+                batch,
+                key,
+                config=config,
+                num_samples=_NUM_SAMPLES,
+                freeze_tokenizer=True,
+                share_frozen_tokenizer=False,
+            )
+            unshared_calls = encode_calls
+            encode_calls = 0
+            loss_shared, aux_shared = map_conditioned_dpo_loss(
+                policy,
+                reference,
+                batch,
+                key,
+                config=config,
+                num_samples=_NUM_SAMPLES,
+                freeze_tokenizer=True,
+                share_frozen_tokenizer=True,
+            )
+            shared_calls = encode_calls
+        finally:
+            policy.encode_conditioning = orig_policy_encode  # type: ignore[method-assign]
+            reference.encode_conditioning = orig_ref_encode  # type: ignore[method-assign]
+
+        assert unshared_calls == 2
+        assert shared_calls == 1
+        assert_forward_error(
+            loss_shared,
+            np.float64(float(loss_unshared)),
+            condition=1.0,
+            what="shared vs unshared frozen-tokenizer DPO loss",
+        )
+        assert_forward_error(
+            aux_shared["reward_margin"],
+            np.float64(float(aux_unshared["reward_margin"])),
+            condition=1.0,
+            what="shared vs unshared frozen-tokenizer DPO reward margin",
+        )

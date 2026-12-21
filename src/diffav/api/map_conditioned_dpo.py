@@ -121,7 +121,22 @@ def _build_map_elbo_scorer(
     )
 
 
-def map_conditioned_dpo_loss(
+def _tokenizers_have_identical_state(
+    policy_model: MapConditionedTrajectoryModel,
+    reference_model: MapConditionedTrajectoryModel,
+) -> bool:
+    """Return True when policy and reference tokenizers hold bit-identical state leaves."""
+    policy_leaves = jax.tree_util.tree_leaves(nnx.state(policy_model.tokenizer))
+    ref_leaves = jax.tree_util.tree_leaves(nnx.state(reference_model.tokenizer))
+    if len(policy_leaves) != len(ref_leaves):
+        return False
+    return all(
+        a.shape == b.shape and a.dtype == b.dtype and bool(jnp.array_equal(a, b))
+        for a, b in zip(policy_leaves, ref_leaves, strict=True)
+    )
+
+
+def map_conditioned_dpo_loss(  # noqa: PLR0913
     policy_model: MapConditionedTrajectoryModel,
     reference_model: MapConditionedTrajectoryModel | None,
     batch: Mapping[str, Any],
@@ -130,6 +145,7 @@ def map_conditioned_dpo_loss(
     config: DPOAlignmentConfig,
     num_samples: int,
     freeze_tokenizer: bool,
+    share_frozen_tokenizer: bool = False,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """Map-conditioned Diffusion-DPO loss over a scene-grouped batch of pairs.
 
@@ -153,6 +169,9 @@ def map_conditioned_dpo_loss(
         num_samples: Monte-Carlo timestep/noise draws per log-prob.
         freeze_tokenizer: Passed to the policy log-prob — freeze the map encoder
             (backbone-only DPO) or let gradients flow into it.
+        share_frozen_tokenizer: When ``True`` alongside ``freeze_tokenizer=True``,
+            reuse the policy's stop-gradient-ed scene encoding for the frozen
+            reference instead of running the identical tokenizer twice.
 
     Returns:
         Tuple of ``(scalar_loss, aux)`` with the implicit-reward metrics.
@@ -183,15 +202,26 @@ def map_conditioned_dpo_loss(
         if reference_model is None:
             msg = "reference_model is required when reference_free=False"
             raise ValueError(msg)
-        ref_scorer = _build_map_elbo_scorer(
-            reference_model,
-            scenes,
-            rows,
-            pose,
-            scene_keys,
-            num_samples=num_samples,
-            freeze_tokenizer=True,
-        )
+        if freeze_tokenizer and share_frozen_tokenizer:
+            ref_scorer = _MapConditionedELBOScorer(
+                model=reference_model,
+                anchors=policy_scorer.anchors,
+                scene_tokens=policy_scorer.scene_tokens,
+                scene_token_valid=policy_scorer.scene_token_valid,
+                reference_pose=pose,
+                scene_keys=scene_keys,
+                num_samples=num_samples,
+            )
+        else:
+            ref_scorer = _build_map_elbo_scorer(
+                reference_model,
+                scenes,
+                rows,
+                pose,
+                scene_keys,
+                num_samples=num_samples,
+                freeze_tokenizer=True,
+            )
 
     pref_batch = PreferenceBatch(
         chosen=GeneratedSequenceBatch.from_sequences(chosen),
@@ -296,8 +326,11 @@ def build_dpo_arm(
     return policy, reference, optimizer
 
 
-@partial(nnx.jit, static_argnames=("config", "num_samples", "freeze_tokenizer"))
-def _chunk_value_and_grad(
+@partial(
+    nnx.jit,
+    static_argnames=("config", "num_samples", "freeze_tokenizer", "share_frozen_tokenizer"),
+)
+def _chunk_value_and_grad(  # noqa: PLR0913
     policy_model: MapConditionedTrajectoryModel,
     reference_model: MapConditionedTrajectoryModel | None,
     sub_batch: Mapping[str, Any],
@@ -306,6 +339,7 @@ def _chunk_value_and_grad(
     config: DPOAlignmentConfig,
     num_samples: int,
     freeze_tokenizer: bool,
+    share_frozen_tokenizer: bool = False,
 ) -> tuple[tuple[jax.Array, dict[str, jax.Array]], Any]:
     """Jitted (value, aux), gradient of the DPO loss over one scene chunk.
 
@@ -327,6 +361,7 @@ def _chunk_value_and_grad(
             config=config,
             num_samples=num_samples,
             freeze_tokenizer=freeze_tokenizer,
+            share_frozen_tokenizer=share_frozen_tokenizer,
         )
 
     return nnx.value_and_grad(loss_fn, has_aux=True)(policy_model)
@@ -357,7 +392,7 @@ def _apply_accumulated_dpo_update(
     return grad_norm, has_nan
 
 
-def map_conditioned_dpo_step(
+def map_conditioned_dpo_step(  # noqa: PLR0913
     policy_model: MapConditionedTrajectoryModel,
     reference_model: MapConditionedTrajectoryModel | None,
     optimizer: nnx.Optimizer[Any],
@@ -368,6 +403,7 @@ def map_conditioned_dpo_step(
     num_samples: int,
     freeze_tokenizer: bool,
     scene_microbatch: int = 0,
+    share_frozen_tokenizer: bool | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """Apply one map-conditioned Diffusion-DPO update over a scene-grouped batch.
 
@@ -399,6 +435,11 @@ def map_conditioned_dpo_step(
             end-to-end (learnable arm).
         scene_microbatch: Scenes per backward pass; ``0`` (default) evaluates all
             scenes at once, matching the un-accumulated behavior.
+        share_frozen_tokenizer: When ``True`` with ``freeze_tokenizer=True``,
+            share the frozen tokenizer forward pass across policy and reference.
+            Defaults to ``None``, which auto-enables sharing whenever
+            ``freeze_tokenizer=True`` and policy/reference tokenizers hold
+            identical state.
 
     Returns:
         Tuple of ``(loss, aux)`` with the implicit-reward metrics plus
@@ -409,6 +450,15 @@ def map_conditioned_dpo_step(
     pairs_per_scene = int(batch["chosen"].shape[1])
     chunk = num_scenes if scene_microbatch <= 0 else min(scene_microbatch, num_scenes)
     total_pairs = num_scenes * pairs_per_scene
+
+    resolved_share = (
+        freeze_tokenizer
+        and not config.reference_free
+        and reference_model is not None
+        and _tokenizers_have_identical_state(policy_model, reference_model)
+        if share_frozen_tokenizer is None
+        else share_frozen_tokenizer
+    )
 
     all_scene_keys = jax.vmap(lambda idx: jax.random.fold_in(key, idx))(jnp.arange(num_scenes))
     total_loss = jnp.array(0.0)
@@ -432,6 +482,7 @@ def map_conditioned_dpo_step(
             config=config,
             num_samples=num_samples,
             freeze_tokenizer=freeze_tokenizer,
+            share_frozen_tokenizer=resolved_share,
         )
         total_loss = total_loss + chunk_loss * weight
         weighted_grads = jax.tree_util.tree_map(lambda g, w=weight: g * w, grads)

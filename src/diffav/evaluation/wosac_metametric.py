@@ -272,7 +272,7 @@ def _broadcast_box_dimensions(
     return jnp.broadcast_to(dims, (num_rollouts, num_agents, num_steps, 2))
 
 
-def compute_time_to_collision(
+def compute_time_to_collision(  # noqa: PLR0913
     trajectories: jax.Array,
     box_dimensions: jax.Array,
     valid: jax.Array,
@@ -280,6 +280,7 @@ def compute_time_to_collision(
     object_types: jax.Array | None = None,
     seconds_per_step: float = WOD_STEP_DURATION_SECONDS,
     max_ttc: float = MAXIMUM_TIME_TO_COLLISION_S,
+    linear_speed: jax.Array | None = None,
 ) -> jax.Array:
     """Compute WOSAC two-tier longitudinal time-to-collision ``(K, N, T)``.
 
@@ -292,6 +293,8 @@ def compute_time_to_collision(
             TTC ego agents (non-vehicles return ``max_ttc``).
         seconds_per_step: Step duration in seconds.
         max_ttc: Maximum / sentinel TTC value in seconds (default ``5.0``).
+        linear_speed: Optional precomputed linear speed ``(K, N, T)`` from
+            :func:`compute_kinematic_features` to avoid recomputing kinematics.
 
     Returns:
         Time-to-collision array ``(num_rollouts, num_agents, num_steps)`` in ``[0, max_ttc]``.
@@ -303,9 +306,13 @@ def compute_time_to_collision(
     x = trajectories[..., 0]
     y = trajectories[..., 1]
     heading = trajectories[..., 2]
-    speed = compute_kinematic_features(
-        x, y, jnp.zeros_like(x), heading, seconds_per_step=seconds_per_step
-    )[0]  # (K, N, T)
+    speed = (
+        linear_speed
+        if linear_speed is not None
+        else compute_kinematic_features(
+            x, y, jnp.zeros_like(x), heading, seconds_per_step=seconds_per_step
+        )[0]
+    )  # (K, N, T)
     dims = _broadcast_box_dimensions(box_dimensions, num_rollouts, num_agents, num_steps)
 
     # Work in (K, T, N, ...) layout for pairwise ego-vs-other geometry.
@@ -586,7 +593,11 @@ def compute_metametric_features(
         distance_to_nearest_object = jnp.swapaxes(dist_kt, 1, 2)
         collision_per_step = distance_to_nearest_object <= 0.0
         ttc = compute_time_to_collision(
-            trajectories, box_dimensions, valid_bool, object_types=object_types
+            trajectories,
+            box_dimensions,
+            valid_bool,
+            object_types=object_types,
+            linear_speed=linear_speed,
         )
 
     tl_violation: jax.Array | None = None
