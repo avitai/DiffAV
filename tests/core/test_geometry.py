@@ -559,7 +559,7 @@ class TestRoundedBoxDistancesCore:
         assert_forward_error(
             sq_dist,
             np.array([8.0, 8.0], dtype=np.float64),
-            condition=2.0,
+            condition=1.0,
             what=f"square box clearance at crf={crf}",
         )
 
@@ -570,7 +570,7 @@ class TestRoundedBoxDistancesCore:
         assert_forward_error(
             rect_dist,
             np.array([6.0, 6.0], dtype=np.float64),
-            condition=2.0,
+            condition=1.0,
             what=f"rectangular box clearance at crf={crf}",
         )
 

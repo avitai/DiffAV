@@ -762,7 +762,12 @@ class TestGuidance:
             key=key,
             guidance=GuidanceSpec(reward_fn=lambda x: jnp.sum(jnp.sqrt(x)), scale=10.0),
         )
-        assert jnp.array_equal(plain_step, guided_step)
+        assert_forward_error(
+            guided_step,
+            plain_step,
+            condition=1.0,
+            what="nonfinite reward gradient skipped on single p_sample_step",
+        )
 
     def test_nonfinite_reward_gradient_has_finite_vjp(self) -> None:
         """Guarded guidance keeps reverse-mode gradients finite under NaN guidance."""
@@ -784,7 +789,7 @@ class TestGuidance:
         assert_forward_error(
             bad_grad,
             plain_grad,
-            condition=2.0,
+            condition=1.0,
             what="nonfinite guidance fallback VJP matches unguided p_sample_step VJP",
         )
 
@@ -814,7 +819,7 @@ class TestGuidance:
         assert_forward_error(
             bad_jvp,
             plain_jvp,
-            condition=2.0,
+            condition=1.0,
             what="nonfinite guidance fallback JVP matches unguided p_sample_step JVP",
         )
 
@@ -839,7 +844,7 @@ class TestGuidance:
         assert_forward_error(
             g_sum,
             g_vmap,
-            condition=10.0,
+            condition=1.0,
             what="mixed-lane guidance grad(vmap) vs vmap(grad)",
         )
 
@@ -1140,7 +1145,7 @@ class TestPredictionType:
         assert_forward_error(
             weighted,
             expected_weight,
-            condition=2.0,
+            condition=1.0,
             what="Min-SNR-gamma weight at t=0 avoids 1 - alpha_bar cancellation",
         )
 
@@ -1164,7 +1169,7 @@ class TestPredictionType:
         assert_forward_error(
             cosine_v_target,
             cosine_target_64,
-            condition=2.0,
+            condition=1.0,
             what="cosine v-prediction target at t=0 matches Nichol & Dhariwal Eq. 17",
         )
 
@@ -1305,7 +1310,7 @@ class TestDDIMSampling:
         assert_forward_error(
             ddim_mean,
             ddpm_mean,
-            condition=1e2,
+            condition=1.0,
             what="DDIM(eta=1, temp=0, t_prev=t-1) vs DDPM(temp=0) posterior mean",
         )
 

@@ -27,6 +27,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Delegate `mpc_shield` QP fallback custom-JVP wrappers to
+  `substrax.solver.select_converged_or_fallback`, SPMD state replication to
+  `substrax.spmd.replicate_module_on_mesh`, finite-guarded optimizer creation to
+  `substrax.optim.create_optimizer(..., max_consecutive_nonfinite=10)` (removing
+  the duplicated wrappers in `diffav.core.training_utils`), and `ddim_step`
+  noise reconstruction to `NoiseSchedule.predict_noise_from_start`, while
+  sharing trajectory state normalization across diffusion and flow models.
+- Expose `bound` (`"hoeffding"`, `"hoeffding_bentkus"`, `"wsr"`) with
+  bound-aware finite-sample floors on `calibrate_mrm_guard`, add
+  `WODSource.device_columns()` and optional `columns` on `get_records` /
+  `get_batch_at` (avoiding compile-time XLA HLO constant embedding), use
+  hashable `tuple[str, ...]` fields on `TemporalStackingConfig` and
+  `SceneFusionConfig`, and sync `README.md` / `docs/user-guide/models.md` with
+  JAX 0.12 and `artifex 0.1.25`.
+- Eliminate pure-`float32` catastrophic cancellation in
+  `TrajectoryDiffusionModel.ddim_step` (`dir_coeff` algebraic factorization and
+  complementary `alpha_prev - alpha_t` switching), tighten `smooth_se2_trajectory`
+  Levenberg-Marquardt tolerance to `max(100 * eps, 1e-12)`, mask invalid
+  trajectories before normalization in `TrajectoryFlowModel.compute_loss`
+  (including `time_valid_mask`-only calls), guard masked division in `_rank01`,
+  and replace eager `NaN`/`Inf` masking sentinels across `stl`, `geometry`,
+  `clustering`, `protocol`, `metrics`, `wosac_metametric`, and
+  `map_conditioned_evaluator` with `substrax.solver.nan_when_false` and finite
+  bounds compatible with `jax.debug_nans(True)` and `jax.debug_infs(True)`.
 - Pin Avitai foundation dependencies to `substrax>=0.1.47,<0.1.48`,
   `calibrax>=0.1.35,<0.1.36`, `datarax>=0.1.23,<0.1.24`,
   `avitai-artifex>=0.1.25,<0.1.26`, and `opifex>=0.2.28,<0.2.29` (inheriting

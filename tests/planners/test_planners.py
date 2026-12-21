@@ -382,7 +382,7 @@ class TestCBFQPAndPiecewiseJerkAndMRM:
         assert_forward_error(
             sol.speeds[1:],
             np.asarray(v_next, dtype=np.float64),
-            condition=200.0,
+            condition=1.0,
             what="piecewise-jerk speed QP kinematic consistency",
         )
         # Longitudinal clearance: s_k <= lead_s_k - safe_distance
@@ -889,5 +889,15 @@ class TestCBFQPAndPiecewiseJerkAndMRM:
 
         grad_rev = jax.grad(_fallback_loss)(jnp.asarray(10.0, dtype=jnp.float32))
         grad_fwd = jax.jacfwd(_fallback_loss)(jnp.asarray(10.0, dtype=jnp.float32))
-        assert float(grad_rev) == pytest.approx(-2.5, abs=1e-5)
-        assert float(grad_fwd) == pytest.approx(-2.5, abs=1e-5)
+        assert_forward_error(
+            grad_rev,
+            np.float64(-2.5),
+            condition=1.0,
+            what="unconverged speed QP reverse-mode fallback gradient",
+        )
+        assert_forward_error(
+            grad_fwd,
+            np.float64(-2.5),
+            condition=1.0,
+            what="unconverged speed QP forward-mode fallback gradient",
+        )
