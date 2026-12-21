@@ -1098,6 +1098,7 @@ class TestPredictionType:
         """v-prediction and Min-SNR-gamma avoid float32 (1 - alpha_bar) cancellation at t=0."""
         beta_start = 1e-4
         cfg = _small_config(
+            noise_schedule_type="linear",
             prediction_type="v",
             beta_start=beta_start,
             beta_end=0.02,
@@ -1141,6 +1142,30 @@ class TestPredictionType:
             expected_weight,
             condition=2.0,
             what="Min-SNR-gamma weight at t=0 avoids 1 - alpha_bar cancellation",
+        )
+
+        # Cosine schedule at T=1000 also matches Nichol & Dhariwal Eq. 17 without beta[0] floor.
+        cosine_model = _make_model(
+            _small_config(
+                noise_schedule_type="cosine",
+                prediction_type="v",
+                num_timesteps=1000,
+                snr_gamma=5.0,
+            )
+        )
+        s = 0.008
+        f0 = np.cos((s / (1.0 + s)) * (np.pi / 2.0)) ** 2
+        f1 = np.cos(((1.0 / 1000.0 + s) / (1.0 + s)) * (np.pi / 2.0)) ** 2
+        cosine_beta0_64 = 1.0 - f1 / f0
+        cosine_target_64 = np.full(x0.shape, -np.sqrt(cosine_beta0_64), dtype=np.float64)
+        cosine_v_target = cosine_model._prediction_target(  # pyright: ignore[reportPrivateUsage]
+            x0, zeros, t0
+        )
+        assert_forward_error(
+            cosine_v_target,
+            cosine_target_64,
+            condition=2.0,
+            what="cosine v-prediction target at t=0 matches Nichol & Dhariwal Eq. 17",
         )
 
 
