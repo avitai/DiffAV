@@ -9,6 +9,7 @@ import pytest
 from artifex.generative_models.models.flow import FlowMatchingModel
 from artifex.generative_models.training.trainers.flow_trainer import FlowTrainer
 from flax import nnx
+from substrax.testing.accuracy import assert_forward_error
 
 from diffav.core.types import TrajectoryPrediction
 from diffav.models.trajectory_diffusion import StateNormalizationConfig
@@ -147,7 +148,12 @@ class TestTrajectoryFlowModel:
         loss_b, _ = model.compute_loss(traj_b_pert, ctx_b, key=jax.random.key(9), valid_mask=mask)
         assert bool(jnp.isfinite(loss_a)) and float(loss_a) >= 0.0
         assert "ot_converged" in metrics_a
-        assert float(loss_a) == pytest.approx(float(loss_b), rel=1e-5, abs=1e-6)
+        assert_forward_error(
+            loss_a,
+            loss_b,
+            condition=1.0,
+            what="masked agent isolation in flow loss",
+        )
 
         # Verify finite NNX gradient update.
         optimizer = nnx.Optimizer(model, optax.adam(1e-3), wrt=nnx.Param)

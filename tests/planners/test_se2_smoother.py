@@ -85,7 +85,7 @@ class TestSmoothSE2Trajectory:
             assert_forward_error(
                 res_block.poses,
                 res_dense.poses,
-                condition=1e2,
+                condition=1.0,
                 what="blockwise vs dense SE(2) smoothed poses",
             )
             # Initial pose stays anchored; lateral slip drops substantially.
@@ -110,7 +110,7 @@ class TestSmoothSE2Trajectory:
             assert_forward_error(
                 res_block.poses,
                 res_dense.poses,
-                condition=1e2,
+                condition=1.0,
                 what="blockwise vs dense Coleman-Li bounded SE(2) poses",
             )
             for res in (res_dense, res_block):
@@ -135,20 +135,29 @@ class TestSmoothSE2Trajectory:
 
             grad_ad = np.asarray(jax.grad(objective)(noisy))
             grad_block = jax.grad(lambda p: objective(p, blockwise=True))(noisy)
+            anchor_cond = cfg.anchor_weight**2
             assert_forward_error(
                 grad_block,
                 jnp.asarray(grad_ad),
-                condition=1e4,
+                condition=anchor_cond,
                 what="blockwise vs dense implicit SE(2) gradient",
             )
             tangent = jnp.ones_like(noisy) * 0.1
             _, jvp_val = jax.jvp(objective, (noisy,), (tangent,))
             _, jvp_block = jax.jvp(lambda p: objective(p, blockwise=True), (noisy,), (tangent,))
             assert bool(jnp.isfinite(jvp_val)) and bool(jnp.isfinite(jvp_block))
-            assert float(jvp_val) == pytest.approx(
-                float(np.sum(grad_ad * np.asarray(tangent))), rel=1e-6
+            assert_forward_error(
+                jvp_val,
+                np.float64(np.sum(grad_ad * np.asarray(tangent))),
+                condition=anchor_cond,
+                what="SE(2) JVP vs VJP inner product",
             )
-            assert float(jvp_block) == pytest.approx(float(jvp_val), rel=1e-9, abs=1e-9)
+            assert_forward_error(
+                jvp_block,
+                jvp_val,
+                condition=anchor_cond,
+                what="SE(2) blockwise vs dense JVP",
+            )
 
             # vmap(grad) == grad(vmap) parity.
             batch_poses = jnp.stack([noisy, noisy + jnp.array([1.0, -0.5, 0.05])])
@@ -159,7 +168,7 @@ class TestSmoothSE2Trajectory:
                 lambda bp: jnp.sum(jax.vmap(lambda q: objective(q, blockwise=True))(bp))
             )(batch_poses)
             assert_forward_error(
-                g_vmap, g_sum, condition=1e2, what="SE(2) vmap(grad) vs grad(vmap)"
+                g_vmap, g_sum, condition=1.0, what="SE(2) vmap(grad) vs grad(vmap)"
             )
 
             # Spot-check gradient entries against central finite differences.
@@ -215,7 +224,7 @@ class TestSmoothSE2Trajectory:
         assert_forward_error(
             r_utm.tangent_deltas,
             r_recentered.tangent_deltas,
-            condition=1e1,
+            condition=1.0,
             what="UTM float32 translation-gauge tangent_deltas",
         )
         assert float(r_utm.cost) == pytest.approx(float(r_recentered.cost), rel=1e-6, abs=1e-6)

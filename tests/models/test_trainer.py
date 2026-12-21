@@ -971,14 +971,24 @@ class TestPhysicsAlphaBarAnnealing:
         """Flag off: physics loss equals the plain physics penalty on x̂₀."""
         aux = self._step_aux(annealing=False)
         _, expected = self._reference_outputs_and_physics()
-        assert jnp.allclose(aux["physics_loss"], expected, rtol=1e-5)
+        assert_forward_error(
+            aux["physics_loss"],
+            expected,
+            condition=1.0,
+            what="unannealed physics loss vs reference",
+        )
 
     def test_on_matches_alpha_weighted_reference(self) -> None:
         """Flag on: physics loss equals ᾱ_t × the plain physics penalty."""
         aux = self._step_aux(annealing=True)
         alpha_bar, unannealed = self._reference_outputs_and_physics()
         expected = alpha_bar * unannealed
-        assert jnp.allclose(aux["physics_loss"], expected, rtol=1e-5)
+        assert_forward_error(
+            aux["physics_loss"],
+            expected,
+            condition=1.0,
+            what="alpha-annealed physics loss vs reference",
+        )
         # The anneal is a genuine down-weighting for any t with ᾱ_t < 1.
         assert float(aux["physics_loss"]) <= float(unannealed)
 
@@ -986,9 +996,11 @@ class TestPhysicsAlphaBarAnnealing:
         """The anneal touches only the physics term."""
         aux_on = self._step_aux(annealing=True)
         aux_off = self._step_aux(annealing=False)
-        np.testing.assert_array_equal(
-            np.asarray(aux_on["diffusion_loss"]),
-            np.asarray(aux_off["diffusion_loss"]),
+        assert_forward_error(
+            aux_on["diffusion_loss"],
+            aux_off["diffusion_loss"],
+            condition=1.0,
+            what="physics annealing leaves diffusion_loss unchanged",
         )
 
     def test_valid_mask_isolates_padded_agent_slot_in_train_step(self) -> None:
@@ -1002,7 +1014,12 @@ class TestPhysicsAlphaBarAnnealing:
         t_b = TrajectoryTrainer(_make_model(), TrainerConfig())
         m_a = t_a.train_step(traj, ctx, key=jax.random.key(55), valid_mask=valid_mask)
         m_b = t_b.train_step(traj_perturbed, ctx, key=jax.random.key(55), valid_mask=valid_mask)
-        assert m_a.diffusion_loss == pytest.approx(m_b.diffusion_loss, rel=1e-5, abs=1e-6)
+        assert_forward_error(
+            jnp.asarray(m_a.diffusion_loss, dtype=jnp.float32),
+            jnp.asarray(m_b.diffusion_loss, dtype=jnp.float32),
+            condition=1.0,
+            what="masked agent perturbation leaves train_step diffusion_loss unchanged",
+        )
 
     def test_train_epoch_scanned_matches_sequential_epoch(self) -> None:
         """Compiled lax.scan epoch matches sequential train_epoch losses and parameter updates."""
