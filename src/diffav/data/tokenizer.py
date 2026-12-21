@@ -247,7 +247,7 @@ def _build_preprocessing_operators(
             TemporalStackingOperator(
                 TemporalStackingConfig(
                     history_steps=config.history_steps,
-                    feature_fields=list(config.feature_fields),
+                    feature_fields=config.feature_fields,
                 ),
                 rngs=rngs,
             )
@@ -347,7 +347,7 @@ class SceneTokenizer(CompositeOperatorModule):
                     dropout_rate=config.dropout_rate,
                     input_fields=[MODALITY_EMBEDDING_KEYS[m] for m in active],
                     output_fields=[SCENE_EMBEDDING],
-                    validity_fields=[MODALITY_TOKEN_VALID_KEYS[m] for m in active],
+                    validity_fields=tuple(MODALITY_TOKEN_VALID_KEYS[m] for m in active),
                 ),
                 rngs=rngs,
             )

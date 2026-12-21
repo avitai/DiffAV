@@ -43,7 +43,7 @@ class SceneFusionConfig(CrossModalOperatorConfig):
     fusion_strategy: FusionStrategy = FusionStrategy.CROSS_ATTENTION
     num_heads: int = 8
     dropout_rate: float = 0.0
-    validity_fields: list[str] | None = None
+    validity_fields: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         """Validate fusion strategy and the validity-field alignment."""
@@ -123,7 +123,7 @@ class SceneFusionOperator(CrossModalOperator):
         return jnp.concatenate(tokens, axis=0)
 
     def _gather_token_validity(
-        self, data: dict[str, Any], validity_fields: list[str]
+        self, data: dict[str, Any], validity_fields: tuple[str, ...]
     ) -> jnp.ndarray:
         """Concatenate per-modality token validity in ``input_fields`` order.
 

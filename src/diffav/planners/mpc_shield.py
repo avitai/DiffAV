@@ -23,6 +23,7 @@ from calibrax.metrics.functional.uncertainty import area_under_risk_coverage
 from opifex.solvers.qp import PrimalDualQP, QuadraticProgram, solve_qp
 from opifex.uncertainty.conformal import (
     minimum_calibration_size,
+    RCPSBound,
     RiskControlConfig,
     select_threshold_crc,
     select_threshold_rcps,
@@ -504,6 +505,29 @@ class SelectiveMRMGuard:
         return decision.rejected_mask[0]
 
 
+_VALID_RCPS_BOUNDS: tuple[str, ...] = ("hoeffding", "hoeffding_bentkus", "wsr")
+
+
+def _required_rcps_sample_floor(
+    *,
+    conformal_min: int,
+    alpha: float,
+    delta: float,
+    bound: RCPSBound,
+) -> tuple[int, str]:
+    """Return ``(required_n, label)`` for the requested RCPS concentration bound."""
+    if bound not in _VALID_RCPS_BOUNDS:
+        msg = f"bound must be one of {_VALID_RCPS_BOUNDS}, got {bound!r}"
+        raise ValueError(msg)
+    if bound == "hoeffding":
+        hoeffding_min = math.ceil(math.log(1.0 / delta) / (2.0 * alpha * alpha))
+        return max(conformal_min, hoeffding_min), "minimum_calibration_size / Hoeffding RCPS floor"
+    if bound == "hoeffding_bentkus":
+        hb_min = math.ceil(math.log(1.0 / delta) / (-math.log1p(-alpha)))
+        return max(conformal_min, hb_min), "minimum_calibration_size / Hoeffding-Bentkus RCPS floor"
+    return conformal_min, "minimum_calibration_size / WSR RCPS floor"
+
+
 def _validate_mrm_calibration_inputs(
     confs_np: np.ndarray,
     losses_np: np.ndarray,
@@ -511,6 +535,7 @@ def _validate_mrm_calibration_inputs(
     alpha: float,
     delta: float,
     method: Literal["rcps", "crc"],
+    bound: RCPSBound,
 ) -> None:
     """Enforce shape, finiteness, ``[0, 1]`` range, and method-specific sample floor."""
     if confs_np.ndim != 1 or losses_np.ndim != 1 or confs_np.shape != losses_np.shape:
@@ -527,9 +552,12 @@ def _validate_mrm_calibration_inputs(
         raise ValueError(msg)
     conformal_min = minimum_calibration_size(alpha=alpha)
     if method == "rcps":
-        hoeffding_min = math.ceil(math.log(1.0 / delta) / (2.0 * alpha * alpha))
-        required_n = max(conformal_min, hoeffding_min)
-        floor_label = "minimum_calibration_size / Hoeffding RCPS floor"
+        required_n, floor_label = _required_rcps_sample_floor(
+            conformal_min=conformal_min,
+            alpha=alpha,
+            delta=delta,
+            bound=bound,
+        )
     else:
         required_n = conformal_min
         floor_label = "minimum_calibration_size CRC floor"
@@ -551,13 +579,15 @@ def calibrate_mrm_guard(
     mrm_deceleration: float = 4.0,
     require_beats_random: bool = False,
     method: Literal["rcps", "crc"] = "rcps",
+    bound: RCPSBound = "hoeffding",
 ) -> SelectiveMRMGuard:
     """Calibrate a :class:`SelectiveMRMGuard` via ``opifex`` RCPS or Conformal Risk Control.
 
-    Enforces finite ``[0, 1]`` inputs, the method-appropriate finite-sample floor
-    (Hoeffding ``ceil(ln(1 / delta) / (2 * alpha^2))`` for ``"rcps"``; exact
-    ``ceil(1 / alpha - 1)`` for ``"crc"``), and fail-closed feasibility checking on
-    the returned ``opifex`` :class:`RiskControllerState`.
+    Enforces finite ``[0, 1]`` inputs, the bound-appropriate finite-sample floor
+    (Hoeffding ``ceil(ln(1 / delta) / (2 * alpha^2))``, Hoeffding-Bentkus
+    ``ceil(ln(1 / delta) / (-log1p(-alpha)))``, or exact ``ceil(1 / alpha - 1)``
+    for WSR/CRC), and fail-closed feasibility checking on the returned ``opifex``
+    :class:`RiskControllerState`.
 
     Args:
         calibration_confidences: 1-D calibration confidence scores ``(n,)`` in ``[0, 1]``.
@@ -569,8 +599,10 @@ def calibrate_mrm_guard(
         require_beats_random: If ``True``, also require selective AURC to strictly
             beat the uncalibrated mean risk.
         method: Risk-control calibrator: ``"rcps"`` (Bates et al. 2021 high-probability
-            Hoeffding bound) or ``"crc"`` (Angelopoulos et al. ICLR 2024 exact
-            finite-sample expectation bound).
+            bound) or ``"crc"`` (Angelopoulos et al. ICLR 2024 exact finite-sample
+            expectation bound).
+        bound: Upper confidence bound for ``method="rcps"``: ``"hoeffding"`` (default),
+            ``"hoeffding_bentkus"``, or ``"wsr"`` (Waudby-Smith & Ramdas 2024).
 
     Returns:
         Calibrated :class:`SelectiveMRMGuard`.
@@ -589,7 +621,14 @@ def calibrate_mrm_guard(
 
     confs_np = np.asarray(calibration_confidences, dtype=np.float64)
     losses_np = np.asarray(calibration_losses, dtype=np.float64)
-    _validate_mrm_calibration_inputs(confs_np, losses_np, alpha=alpha, delta=delta, method=method)
+    _validate_mrm_calibration_inputs(
+        confs_np,
+        losses_np,
+        alpha=alpha,
+        delta=delta,
+        method=method,
+        bound=bound,
+    )
 
     confs = jnp.asarray(confs_np, dtype=jnp.float32)
     losses = jnp.asarray(losses_np, dtype=jnp.float32)
@@ -610,7 +649,12 @@ def calibrate_mrm_guard(
     if method == "crc":
         state = select_threshold_crc(thresholds=thresholds, losses=loss_matrix, config=rcps_config)
     else:
-        state = select_threshold_rcps(thresholds=thresholds, losses=loss_matrix, config=rcps_config)
+        state = select_threshold_rcps(
+            thresholds=thresholds,
+            losses=loss_matrix,
+            config=rcps_config,
+            bound=bound,
+        )
     if not bool(state.feasible):
         msg = f"No {method.upper()} threshold satisfies the target risk bound <= {alpha}"
         raise ValueError(msg)

@@ -1,7 +1,7 @@
 # DiffAV
 
 [![Python](https://img.shields.io/badge/Python-3.12%20%7C%203.13-blue)](https://www.python.org/)
-[![JAX](https://img.shields.io/badge/JAX-0.11-green)](https://github.com/jax-ml/jax)
+[![JAX](https://img.shields.io/badge/JAX-0.12-green)](https://github.com/jax-ml/jax)
 [![Flax](https://img.shields.io/badge/Flax-NNX-orange)](https://github.com/google/flax)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](https://github.com/avitai/DiffAV/blob/main/LICENSE)
 
@@ -107,7 +107,7 @@ uv sync --extra wod                             # Optional TensorFlow tf.data WO
 ### Requirements
 
 - Python 3.12 or 3.13
-- JAX >= 0.11.1, < 0.11.2
+- JAX >= 0.12.1
 - Flax >= 0.12.12
 - Optax >= 0.2.9
 - Optional: TensorFlow >= 2.20.0 via `diffav[wod]` (`WODSource` itself reads TFRecords natively without TensorFlow)

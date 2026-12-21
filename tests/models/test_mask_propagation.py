@@ -111,7 +111,7 @@ class TestEmptySceneTokenAndPaddingIsolation:
                     fusion_strategy=strategy,
                     input_fields=["a_emb", "b_emb"],
                     output_fields=[SCENE_EMBEDDING],
-                    validity_fields=["a_valid", "b_valid"],
+                    validity_fields=("a_valid", "b_valid"),
                 ),
                 rngs=nnx.Rngs(params=jax.random.key(0)),
             )

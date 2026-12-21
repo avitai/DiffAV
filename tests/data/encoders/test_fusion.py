@@ -82,7 +82,7 @@ class TestSceneFusionOperator:
             SceneFusionConfig(
                 input_fields=["agent_emb", "map_emb"],
                 output_fields=["scene_embedding"],
-                validity_fields=["agent_token_valid"],
+                validity_fields=("agent_token_valid",),
             )
 
     def test_gradient_flows_cross_attention(self, sample_data: dict[str, Any]) -> None:

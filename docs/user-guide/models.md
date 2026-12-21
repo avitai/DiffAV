@@ -212,11 +212,13 @@ The model composes two artifex primitives:
   and `flax.nnx.MultiHeadAttention` — the attention, feed-forward, and
   timestep/positional building blocks of the backbone
 
-The model does not wrap `DDPMModel` directly because artifex's backbone factory
-uses a closed registry that doesn't support custom backbones. This is documented
-as a future improvement — once artifex adds an open backbone registry,
-`TrajectoryDiffusionModel` can inherit from `DDPMModel` and gain DDIM sampling,
-EMA, and distillation automatically.
+`TrajectoryDiffusionModel` composes artifex's `NoiseSchedule`, DiT layers, and
+`PotentialGuidanceExtension` directly rather than inheriting from `DDPMModel`
+because trajectory generation requires sampling `temperature` scaling,
+`jax.checkpoint`-rematerialized reverse scans for end-to-end adversarial
+backpropagation, stateless `fold_in(key, t)` sampling across dynamic unbatched
+`num_agents`, and structured `DiffusionLossOutputs` (`x_0_pred`, `alpha_bar_t`)
+with stratified timestep sampling and masked-slot zeroing.
 
 ## Related
 

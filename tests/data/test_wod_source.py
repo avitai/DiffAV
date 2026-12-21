@@ -372,14 +372,28 @@ class TestWODSourceIndexedAccess:
             np.testing.assert_array_equal(np.asarray(first[key]), np.asarray(second[key]))
 
     def test_get_batch_at_traceable(self, source: WODSource) -> None:
-        """get_batch_at accepts a traced start index under jax.jit."""
+        """get_batch_at accepts a traced start index under jax.jit without HLO constant bloat."""
         import jax
 
         jitted = jax.jit(lambda start: source.get_batch_at(start, 2))
         traced = jitted(jnp.asarray(1))
         eager = source.get_batch_at(1, 2)
         for key in eager:
+            # Pure integer-indexed gather with zero floating-point arithmetic (0 ULP).
             np.testing.assert_array_equal(np.asarray(traced[key]), np.asarray(eager[key]))
+
+        # Canonical datarax device_columns() path gathers directly from device columns under jit.
+        cols = source.device_columns()
+        jitted_cols = jax.jit(lambda start, c: source.get_batch_at(start, 2, columns=c))
+        traced_cols = jitted_cols(jnp.asarray(1), cols)
+        for key in eager:
+            # Pure integer-indexed gather from device columns without arithmetic (0 ULP).
+            np.testing.assert_array_equal(np.asarray(traced_cols[key]), np.asarray(eager[key]))
+
+        # Bare traced path must use io_callback rather than embedding full dataset constants.
+        lowered_hlo = jitted.lower(jnp.asarray(1)).as_text()
+        assert "custom_call" in lowered_hlo
+        assert "tensor<3x4x91xf32>" not in lowered_hlo
 
     def test_get_batch_at_eager_slices_on_host_before_device_transfer(
         self,
