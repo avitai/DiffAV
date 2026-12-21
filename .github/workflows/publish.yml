@@ -46,7 +46,7 @@ jobs:
           path: dist/
 
       - name: Check distributions and tag
-        uses: avitai/substrax/.github/actions/check-release@7e4073fad0d00b5db71aae2d39a81c83f8e80727
+        uses: avitai/substrax/.github/actions/check-release@c085aa3ba397546bee6bcec9bd14f001a8b59360
         with:
           dist-dir: dist
           run-ref: ${{ github.ref }}
