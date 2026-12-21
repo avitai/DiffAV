@@ -665,22 +665,24 @@ class ScenarioMiner:
         if budget == 0:
             return []
 
-        candidate_key, perturb_key = jax.random.split(key)
+        # Preserve the exact (candidate_key, perturb_key) split for PRNG parity
+        # while constructing candidate contexts directly without running a
+        # discarded reverse-diffusion pass.
+        _, perturb_key = jax.random.split(key)
 
         physics = DiffAVPhysicsLoss()
-        candidates = self.generate(
-            scenario_type=ScenarioType.ADVERSARIAL,
-            density=Density.MEDIUM,
-            count=budget,
-            key=candidate_key,
-        )
+        n_agents = _agent_count_for_density(Density.MEDIUM, self.config.max_agents)
+        candidate_contexts = [
+            _build_scene_context(ScenarioType.ADVERSARIAL, n_agents, scene_index=i)
+            for i in range(budget)
+        ]
         failure_cases: list[FailureCase] = []
         context_dim = self.config.context_dim
         step_size_arr = jnp.asarray(step_size, dtype=jnp.float32)
 
-        for index, candidate in enumerate(candidates):
+        for index, candidate_context in enumerate(candidate_contexts):
             sample_key = jax.random.fold_in(perturb_key, index)
-            base_ctx = _scene_to_context_array(candidate.context, context_dim)
+            base_ctx = _scene_to_context_array(candidate_context, context_dim)
             base_phys = base_ctx[:, :4]
             if perturbation_steps > 0:
                 delta_phys, halted = _run_adversarial_perturbation(
@@ -691,22 +693,24 @@ class ScenarioMiner:
                     perturbation_steps=perturbation_steps,
                     context_dim=context_dim,
                 )
-                if bool(halted):
-                    logger.warning(
-                        "Adversarial perturbation halted early due to non-finite gradients "
-                        "for candidate %d",
-                        index,
-                    )
             else:
                 delta_phys = jnp.zeros_like(base_phys)
+                halted = jnp.asarray(False)
 
             adv_phys = base_phys + delta_phys
-            headings_arr, speeds_arr = jax.device_get(
+            halted_host, headings_arr, speeds_arr = jax.device_get(
                 (
+                    halted,
                     safe_atan2(adv_phys[:, 3], adv_phys[:, 2]),
                     safe_hypot(adv_phys[:, 2], adv_phys[:, 3]),
                 )
             )
+            if bool(halted_host):
+                logger.warning(
+                    "Adversarial perturbation halted early due to non-finite gradients "
+                    "for candidate %d",
+                    index,
+                )
             adv_states = tuple(
                 AgentState(
                     position=adv_phys[i, :2],
@@ -715,13 +719,13 @@ class ScenarioMiner:
                     acceleration=s.acceleration,
                     agent_type=s.agent_type,
                 )
-                for i, s in enumerate(candidate.context.agent_states)
+                for i, s in enumerate(candidate_context.agent_states)
             )
             adv_context = SceneContext(
-                ego_state=candidate.context.ego_state,
+                ego_state=candidate_context.ego_state,
                 agent_states=adv_states,
-                map_features=candidate.context.map_features,
-                timestamps=candidate.context.timestamps,
+                map_features=candidate_context.map_features,
+                timestamps=candidate_context.timestamps,
             )
 
             planner_output = planner_fn(adv_context)
@@ -742,7 +746,7 @@ class ScenarioMiner:
                 context=adv_context,
                 predictions=adv_predictions,
                 metadata=ScenarioMetadata(
-                    scenario_id=f"adv_{candidate.metadata.scenario_id}",
+                    scenario_id=f"adv_{ScenarioType.ADVERSARIAL}_{index:06d}",
                     source_dataset="diffav_adversarial",
                     tags=("adversarial",),
                 ),

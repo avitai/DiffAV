@@ -376,6 +376,7 @@ def _build_stl_signal(
     approx_method: ApproxMethod = "true",
     temperature: float = _STL_SMOOTH_TEMP,
     box_dimensions: jax.Array | None = None,
+    include_min_dist: bool = True,
 ) -> jax.Array:
     """Assemble ``(num_agents, T, 6)`` STL trace ``[dx, dy, dh, speed, y, min_dist]``."""
     x = trajectories[..., 0]
@@ -387,7 +388,9 @@ def _build_stl_signal(
     dh = wrap_angle(heading - heading[..., 0:1])
 
     num_agents = trajectories.shape[0]
-    if num_agents >= 2:
+    if not include_min_dist:
+        min_dist = jnp.zeros_like(x)
+    elif num_agents >= 2:
         if box_dimensions is not None:
             # Evaluate rounded-OBB signed clearances per timestep, then transpose to (A, A, T).
             centers_t = jnp.swapaxes(trajectories[..., :2], 0, 1)  # (T, A, 2)
@@ -528,6 +531,7 @@ def compute_scenario_reward(
         approx_method=approx_method,
         temperature=temperature,
         box_dimensions=box_dimensions,
+        include_min_dist=scenario_enum is ScenarioType.ADVERSARIAL,
     )
     formula = _scenario_stl_formula(scenario_enum, speed_ref, horizon_progress)
     trace_rob = formula.robustness(
