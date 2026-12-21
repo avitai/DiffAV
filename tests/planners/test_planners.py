@@ -251,6 +251,40 @@ class TestPDMClosedPlanner:
         assert abs(float(action.planned_trajectory[-1, 1])) < 1.5
         assert bool(jnp.all(jnp.isfinite(action.planned_trajectory)))
 
+    def test_offroad_scoring_uses_road_edge_z_stretch_for_overpasses(self) -> None:
+        """An elevated overpass edge does not override a ground-level corridor."""
+        ground_corridor = np.array(
+            [
+                [-10.0, -5.0, 0.0],
+                [150.0, -5.0, 0.0],
+                [150.0, 5.0, 0.0],
+                [-10.0, 5.0, 0.0],
+                [-10.0, -5.0, 0.0],
+            ],
+            dtype=np.float32,
+        )
+        # Directed +x edge at y=1.0, z=3.0 places y=0 to its right (off-road).
+        # Under z_stretch=1.0 its 3D distance sqrt(1+9) ~= 3.16 < 5.0 would beat the ground
+        # corridor; under ROAD_EDGE_Z_STRETCH=3.0 its distance sqrt(1+81) ~= 9.06 > 5.0.
+        overpass_edge = np.array(
+            [[-10.0, 1.0, 3.0], [150.0, 1.0, 3.0]],
+            dtype=np.float32,
+        )
+        edges_ground = RoadEdges.from_polylines([ground_corridor])
+        edges_with_overpass = RoadEdges.from_polylines([ground_corridor, overpass_edge])
+        planner = PDMClosedPlanner(
+            PDMClosedConfig(
+                target_speeds=(6.0,),
+                lateral_offsets=(0.0,),
+                horizon_steps=8,
+            )
+        )
+        scores_ground = planner.score_candidates(_obs(ego_speed=6.0, road_edges=edges_ground))[0]
+        scores_overpass = planner.score_candidates(
+            _obs(ego_speed=6.0, road_edges=edges_with_overpass)
+        )[0]
+        assert float(scores_overpass[0]) == pytest.approx(float(scores_ground[0]), abs=1e-6)
+
 
 class TestCBFQPAndPiecewiseJerkAndMRM:
     """opifex.solvers.qp CBF-QP safety shield, piecewise-jerk QP, and RCPS MRM guard."""

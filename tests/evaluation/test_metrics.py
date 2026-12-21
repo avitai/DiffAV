@@ -12,6 +12,7 @@ from diffav.evaluation.metrics import (
     ade,
     benchmark_min_ade,
     fde,
+    mean_average_precision,
     min_ade,
     min_fde,
     miss_rate,
@@ -186,6 +187,27 @@ class TestMissRate:
         gt = jnp.zeros((2, 2))
         valid = jnp.ones(2)
         assert float(miss_rate(pred_k, gt, valid, threshold=2.0)) == pytest.approx(0.0)
+
+
+class TestMeanAveragePrecision:
+    """Tie-invariant Average Precision delegated to calibrax."""
+
+    def test_tied_scores_are_permutation_invariant_and_jit_compatible(self) -> None:
+        """Identical scores yield the same AP regardless of hit/miss ordering."""
+        gt = jnp.zeros((2, 2), dtype=jnp.float32)
+        valid = jnp.ones((2,), dtype=jnp.float32)
+        hit_traj = jnp.zeros((2, 2), dtype=jnp.float32)
+        miss_traj = jnp.full((2, 2), 10.0, dtype=jnp.float32)
+        equal_scores = jnp.array([0.5, 0.5], dtype=jnp.float32)
+
+        ap_hit_first = jax.jit(mean_average_precision)(
+            jnp.stack([hit_traj, miss_traj]), equal_scores, gt, valid, threshold=2.0
+        )
+        ap_miss_first = jax.jit(mean_average_precision)(
+            jnp.stack([miss_traj, hit_traj]), equal_scores, gt, valid, threshold=2.0
+        )
+        assert float(ap_hit_first) == pytest.approx(0.5, abs=1e-6)
+        assert float(ap_miss_first) == pytest.approx(0.5, abs=1e-6)
 
 
 class TestMotionMetrics:
