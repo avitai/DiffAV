@@ -68,16 +68,36 @@ def _clipped_potential_grad(
     return ext.potential_grad(x0, {"sample": x0})
 
 
-def _denormalize_with_config(
+def normalize_trajectory_states(
     states: jax.Array,
     state_normalizer: StateNormalizationConfig | None,
 ) -> jax.Array:
-    """Map diffusion-space states back to raw data units using ``state_normalizer``."""
+    """Map raw physical states into normalized model coordinates."""
+    if state_normalizer is None:
+        return states
+    offsets = jnp.asarray(state_normalizer.offsets, dtype=states.dtype)
+    scales = jnp.asarray(state_normalizer.scales, dtype=states.dtype)
+    return (states + offsets) / scales
+
+
+def denormalize_trajectory_states(
+    states: jax.Array,
+    state_normalizer: StateNormalizationConfig | None,
+) -> jax.Array:
+    """Map normalized model coordinates back to raw physical units."""
     if state_normalizer is None:
         return states
     offsets = jnp.asarray(state_normalizer.offsets, dtype=states.dtype)
     scales = jnp.asarray(state_normalizer.scales, dtype=states.dtype)
     return states * scales - offsets
+
+
+def _denormalize_with_config(
+    states: jax.Array,
+    state_normalizer: StateNormalizationConfig | None,
+) -> jax.Array:
+    """Map diffusion-space states back to raw data units using ``state_normalizer``."""
+    return denormalize_trajectory_states(states, state_normalizer)
 
 
 @filter_custom_jvp
@@ -435,15 +455,11 @@ class TrajectoryDiffusionModel(nnx.Module):
 
     def _normalize_states(self, states: jax.Array) -> jax.Array:
         """Map raw-unit states into the model's diffusion space."""
-        if self.config.state_normalizer is None:
-            return states
-        offsets = jnp.asarray(self.config.state_normalizer.offsets)
-        scales = jnp.asarray(self.config.state_normalizer.scales)
-        return (states + offsets) / scales
+        return normalize_trajectory_states(states, self.config.state_normalizer)
 
     def _denormalize_states(self, states: jax.Array) -> jax.Array:
         """Map diffusion-space states back to raw data units."""
-        return _denormalize_with_config(states, self.config.state_normalizer)
+        return denormalize_trajectory_states(states, self.config.state_normalizer)
 
     def _prediction_target(self, x_0: jax.Array, noise: jax.Array, t: int | jax.Array) -> jax.Array:
         """Return the regression target for the configured parameterization."""
@@ -591,11 +607,8 @@ class TrajectoryDiffusionModel(nnx.Module):
         alphas = self.noise_schedule.alphas_cumprod
         one_minus_alphas = self.noise_schedule.one_minus_alphas_cumprod
         sqrt_alphas = self.noise_schedule.sqrt_alphas_cumprod
-        sqrt_one_minus_alphas = self.noise_schedule.sqrt_one_minus_alphas_cumprod
 
         one_minus_alpha_t = one_minus_alphas[t_idx].astype(x_t.dtype)
-        sqrt_alpha_t = sqrt_alphas[t_idx].astype(x_t.dtype)
-        sqrt_one_minus_alpha_t = sqrt_one_minus_alphas[t_idx].astype(x_t.dtype)
         alpha_prev = jnp.where(
             is_non_terminal_bool,
             alphas[safe_prev].astype(x_t.dtype),
@@ -611,9 +624,8 @@ class TrajectoryDiffusionModel(nnx.Module):
             sqrt_alphas[safe_prev].astype(x_t.dtype),
             jnp.ones((), dtype=x_t.dtype),
         )
-        eps_pred = safe_divide(
-            x_t - sqrt_alpha_t * x_0_pred,
-            sqrt_one_minus_alpha_t,
+        eps_pred = self.noise_schedule.predict_noise_from_start(
+            x_t, jnp.atleast_1d(t_idx), x_0_pred
         )
         ratio_prev = jnp.maximum(safe_divide(one_minus_alpha_prev, one_minus_alpha_t), 0.0)
         ratio_step = jnp.maximum(

@@ -35,13 +35,14 @@ from artifex.generative_models.training.rl import (
 )
 from flax import nnx
 from jax.sharding import NamedSharding, PartitionSpec
+from substrax.spmd import replicate_module_on_mesh
 from substrax.spmd.data_parallel import (
     create_data_parallel_sharding,
     place_batch_on_shards,
 )
 
 from diffav.core.config import validate_positive
-from diffav.core.training_utils import nan_safe_gradients, replicate_module_on_mesh
+from diffav.core.training_utils import nan_safe_gradients
 from diffav.models.trajectory_diffusion import TrajectoryDiffusionModel
 from diffav.physics.losses import DiffAVPhysicsLoss
 
@@ -737,7 +738,7 @@ class DPOAlignmentTrainer:
         """Execute a distributed DPO training step using SPMD via ``nnx.jit``.
 
         Replicates policy, optimizer, and optional reference NNX state onto
-        ``mesh`` via :func:`substrax.spmd.data_parallel.place_nnx_state_on_shards`
+        ``mesh`` via :func:`substrax.spmd.replicate_module_on_mesh`
         and shards batch arrays along ``data_axis`` via
         :func:`substrax.spmd.data_parallel.place_batch_on_shards` whenever the
         leading batch dimension is divisible by the mesh axis size.

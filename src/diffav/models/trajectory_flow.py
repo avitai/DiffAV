@@ -43,7 +43,11 @@ from diffav.models.factorized_backbone import (
     FactorizedSceneBackbone,
     FactorizedSceneBackboneConfig,
 )
-from diffav.models.trajectory_diffusion import StateNormalizationConfig
+from diffav.models.trajectory_diffusion import (
+    denormalize_trajectory_states,
+    normalize_trajectory_states,
+    StateNormalizationConfig,
+)
 
 
 _VALID_TIME_SAMPLINGS: tuple[str, ...] = ("uniform", "logit_normal", "u_shaped")
@@ -328,19 +332,11 @@ class TrajectoryFlowModel(nnx.Module):
 
     def _normalize_states(self, states: jax.Array) -> jax.Array:
         """Map raw-unit states into normalized flow coordinates."""
-        if self.config.state_normalizer is None:
-            return states
-        offsets = jnp.asarray(self.config.state_normalizer.offsets, dtype=states.dtype)
-        scales = jnp.asarray(self.config.state_normalizer.scales, dtype=states.dtype)
-        return (states + offsets) / scales
+        return normalize_trajectory_states(states, self.config.state_normalizer)
 
     def denormalize_states(self, states: jax.Array) -> jax.Array:
         """Map normalized flow coordinates back to raw physical units."""
-        if self.config.state_normalizer is None:
-            return states
-        offsets = jnp.asarray(self.config.state_normalizer.offsets, dtype=states.dtype)
-        scales = jnp.asarray(self.config.state_normalizer.scales, dtype=states.dtype)
-        return states * scales - offsets
+        return denormalize_trajectory_states(states, self.config.state_normalizer)
 
     def velocity(
         self,

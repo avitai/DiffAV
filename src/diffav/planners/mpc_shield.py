@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from functools import partial
+from typing import Literal
 
 import jax
 import jax.numpy as jnp
@@ -27,8 +28,8 @@ from opifex.uncertainty.conformal import (
     select_threshold_rcps,
 )
 from opifex.uncertainty.selective import abstention_decision
-from substrax.control_flow.ad import filter_custom_jvp
 from substrax.math import safe_divide, safe_hypot
+from substrax.solver import select_converged_or_fallback
 from substrax.solver.status import is_successful
 
 from diffav.core.config import validate_positive
@@ -645,12 +646,21 @@ class MPCShieldPlannerConfig:
             raise ValueError(msg)
 
 
-def _zero_if_none(tangent: jax.Array | None, primal: jax.Array) -> jax.Array:
-    """Materialize a zero tangent when ``filter_custom_jvp`` passes ``None``."""
-    return jnp.zeros_like(primal) if tangent is None else tangent
+def _speed_qp_solve(
+    qp_config: PiecewiseJerkSpeedConfig,
+    args: tuple[jax.Array, jax.Array, jax.Array],
+) -> tuple[jax.Array, jax.Array]:
+    """Solve speed QP returning ``(accelerations, converged)`` for fallback selection."""
+    initial_speed, target_speed, lead_s = args
+    sol = solve_piecewise_jerk_speed_qp(
+        initial_speed=initial_speed,
+        target_speed=target_speed,
+        lead_positions=lead_s,
+        config=qp_config,
+    )
+    return sol.accelerations, sol.converged
 
 
-@filter_custom_jvp
 def _speed_qp_or_fallback(
     initial_speed: jax.Array,
     target_speed: jax.Array,
@@ -659,49 +669,31 @@ def _speed_qp_or_fallback(
     qp_config: PiecewiseJerkSpeedConfig,
 ) -> jax.Array:
     """Solve speed QP or fall back to ``fallback_accels`` with exact fallback-branch AD."""
-    sol = solve_piecewise_jerk_speed_qp(
-        initial_speed=initial_speed,
-        target_speed=target_speed,
-        lead_positions=lead_s,
-        config=qp_config,
+    selected, _ = select_converged_or_fallback(
+        partial(_speed_qp_solve, qp_config),
+        (initial_speed, target_speed, lead_s),
+        fallback_accels,
     )
-    return jnp.where(sol.converged, sol.accelerations, fallback_accels)
+    return selected
 
 
-def _speed_qp_or_fallback_jvp(
-    primals: tuple[Any, ...],
-    tangents: tuple[Any, ...],
-) -> tuple[jax.Array, jax.Array]:
-    """Propagate implicit QP tangents when converged, or fallback tangents without 0*NaN."""
-    v0, vt, lead_s, fallback_accels, qp_config = primals
-    t_v0 = _zero_if_none(tangents[0], v0)
-    t_vt = _zero_if_none(tangents[1], vt)
-    t_lead = _zero_if_none(tangents[2], lead_s)
-    t_fb = _zero_if_none(tangents[3], fallback_accels)
-
-    def _solve(s: jax.Array, ts: jax.Array, ls: jax.Array) -> PiecewiseJerkSpeedSolution:
-        return solve_piecewise_jerk_speed_qp(
-            initial_speed=s, target_speed=ts, lead_positions=ls, config=qp_config
-        )
-
-    sol, lin_fn = jax.linearize(_solve, v0, vt, lead_s)
-    ok = sol.converged
-    # Gate input tangents by `ok` so reverse-mode transpose computes where(ok, NaN, 0) = 0.
-    sol_t = lin_fn(
-        jnp.where(ok, t_v0, jnp.zeros_like(t_v0)),
-        jnp.where(ok, t_vt, jnp.zeros_like(t_vt)),
-        jnp.where(ok, t_lead, jnp.zeros_like(t_lead)),
+def _cbf_qp_solve(
+    cbf_config: CBFShieldConfig,
+    args: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
+    """Solve CBF-QP returning ``((safe_a, safe_steer), converged)`` for fallback selection."""
+    nominal_accel, nominal_steer, ego_state, agent_states, agent_valid = args
+    safe_a, safe_steer, cbf_ok = cbf_qp_safety_filter(
+        nominal_accel,
+        nominal_steer,
+        ego_state,
+        agent_states,
+        agent_valid,
+        config=cbf_config,
     )
-    return (
-        jnp.where(ok, sol.accelerations, fallback_accels),
-        jnp.where(ok, sol_t.accelerations, t_fb),
-    )
+    return (safe_a, safe_steer), cbf_ok
 
 
-_speed_qp_or_fallback.def_jvp(_speed_qp_or_fallback_jvp)
-
-
-@filter_custom_jvp
 def _cbf_qp_or_mrm(
     nominal_accel: jax.Array,
     nominal_steer: jax.Array,
@@ -713,52 +705,12 @@ def _cbf_qp_or_mrm(
     cbf_config: CBFShieldConfig,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Filter control through CBF-QP or fail closed to MRM with exact fallback-branch AD."""
-    safe_a, safe_steer, cbf_ok = cbf_qp_safety_filter(
-        nominal_accel,
-        nominal_steer,
-        ego_state,
-        agent_states,
-        agent_valid,
-        config=cbf_config,
+    (guarded_a, guarded_steer), cbf_ok = select_converged_or_fallback(
+        partial(_cbf_qp_solve, cbf_config),
+        (nominal_accel, nominal_steer, ego_state, agent_states, agent_valid),
+        (mrm_a, mrm_steer),
     )
-    return (
-        jnp.where(cbf_ok, safe_a, mrm_a),
-        jnp.where(cbf_ok, safe_steer, mrm_steer),
-        cbf_ok,
-    )
-
-
-def _cbf_qp_or_mrm_jvp(
-    primals: tuple[Any, ...],
-    tangents: tuple[Any, ...],
-) -> tuple[tuple[jax.Array, jax.Array, jax.Array], tuple[jax.Array, jax.Array, None]]:
-    """Propagate CBF-QP tangents when converged, or MRM tangents without 0*NaN."""
-    nom_a, nom_s, ego, agents, valid, mrm_a, mrm_s, cbf_cfg = primals
-    t_nom_a = _zero_if_none(tangents[0], nom_a)
-    t_nom_s = _zero_if_none(tangents[1], nom_s)
-    t_ego = _zero_if_none(tangents[2], ego)
-    t_agents = _zero_if_none(tangents[3], agents)
-    t_mrm_a = _zero_if_none(tangents[5], mrm_a)
-    t_mrm_s = _zero_if_none(tangents[6], mrm_s)
-
-    def _solve(
-        a: jax.Array, s: jax.Array, e: jax.Array, ag: jax.Array
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        return cbf_qp_safety_filter(a, s, e, ag, valid, config=cbf_cfg)
-
-    (safe_a, safe_s, ok), lin_fn = jax.linearize(_solve, nom_a, nom_s, ego, agents)
-    t_safe_a, t_safe_s, _ = lin_fn(
-        jnp.where(ok, t_nom_a, jnp.zeros_like(t_nom_a)),
-        jnp.where(ok, t_nom_s, jnp.zeros_like(t_nom_s)),
-        jnp.where(ok, t_ego, jnp.zeros_like(t_ego)),
-        jnp.where(ok, t_agents, jnp.zeros_like(t_agents)),
-    )
-    primals_out = (jnp.where(ok, safe_a, mrm_a), jnp.where(ok, safe_s, mrm_s), ok)
-    tangents_out = (jnp.where(ok, t_safe_a, t_mrm_a), jnp.where(ok, t_safe_s, t_mrm_s), None)
-    return primals_out, tangents_out
-
-
-_cbf_qp_or_mrm.def_jvp(_cbf_qp_or_mrm_jvp)
+    return guarded_a, guarded_steer, cbf_ok
 
 
 class DifferentiableMPCShieldPlanner:

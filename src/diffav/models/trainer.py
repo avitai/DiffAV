@@ -29,7 +29,7 @@ import logging
 import math
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from types import TracebackType
 from typing import Any, Self
@@ -42,10 +42,11 @@ from flax import nnx
 from jax.sharding import NamedSharding, PartitionSpec
 from opifex.core.training.components.recovery import ErrorRecoveryManager
 from substrax.optim import (
-    create_transformation,
+    create_optimizer,
     current_learning_rate,
     OptimizerConfig,
 )
+from substrax.spmd import replicate_module_on_mesh
 from substrax.spmd.data_parallel import (
     create_data_parallel_sharding,
     place_batch_on_shards,
@@ -54,7 +55,7 @@ from substrax.spmd.data_parallel import (
 from diffav.core.config import validate_positive
 from diffav.core.constants import SCENE_BACKBONE_ARCHITECTURE_VERSION
 from diffav.core.geometry import RoadEdges
-from diffav.core.training_utils import nan_safe_gradients, replicate_module_on_mesh
+from diffav.core.training_utils import nan_safe_gradients
 from diffav.models.checkpointing import (
     CheckpointConfig,
     DiffAVCheckpointManager,
@@ -448,20 +449,20 @@ class TrajectoryTrainer:
         self.model = model
 
         # Build the optimizer from substrax's specification, or wrap a custom one.
-        # When stability.nan_detection is enabled, wrap in optax.apply_if_finite so
+        # When stability.nan_detection is enabled, guard with optax.apply_if_finite so
         # non-finite gradients never corrupt optimizer moments or advance step count.
-        base_tx = (
-            create_transformation(model, config.optimizer_config)
-            if optimizer is None
-            else optimizer
-        )
-        effective_tx = (
-            optax.apply_if_finite(base_tx, max_consecutive_errors=10)
-            if config.stability.nan_detection
-            else base_tx
-        )
-        wrt = config.optimizer_config.wrt if optimizer is None else nnx.Param
-        self.optimizer = nnx.Optimizer(model, effective_tx, wrt=wrt)
+        if optimizer is None:
+            opt_cfg = config.optimizer_config
+            if config.stability.nan_detection and opt_cfg.max_consecutive_nonfinite is None:
+                opt_cfg = replace(opt_cfg, max_consecutive_nonfinite=10)
+            self.optimizer = create_optimizer(model, opt_cfg)
+        else:
+            effective_tx = (
+                optax.apply_if_finite(optimizer, max_consecutive_errors=10)
+                if config.stability.nan_detection
+                else optimizer
+            )
+            self.optimizer = nnx.Optimizer(model, effective_tx, wrt=nnx.Param)
         # substrax's transformation injects its learning rate into the optimizer state,
         # so the step reads the applied rate on device; a caller-supplied optax
         # transformation carries none, and its rate is reported as NaN.

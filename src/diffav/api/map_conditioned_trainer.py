@@ -9,10 +9,10 @@ and validation runs against the smoothed weights via ``inference_view(ema.apply_
 Validation is an injected callback, so this module does not depend on the evaluation
 layer.
 
-The optimizer delegates to :func:`~diffav.core.training_utils.create_finite_guarded_optimizer`
+The optimizer delegates to :func:`substrax.optim.create_optimizer`
 and :class:`substrax.optim.OptimizerConfig` (global-norm-clipped AdamW under a
-warmup-cosine schedule wrapped in ``optax.apply_if_finite``, exposing on-device
-``substrax.optim.current_learning_rate``); parameter averaging uses
+warmup-cosine schedule guarded by ``max_consecutive_nonfinite=10``, exposing
+on-device ``substrax.optim.current_learning_rate``); parameter averaging uses
 :class:`flax.nnx.EMA` filtered to ``nnx.Param``.
 """
 
@@ -27,11 +27,10 @@ import jax.numpy as jnp
 import optax
 from artifex.generative_models.core.sampling.inference import inference_view
 from flax import nnx
-from substrax.optim import create_transformation, OptimizerConfig
+from substrax.optim import create_optimizer, create_transformation, OptimizerConfig
 
 from diffav.api.map_conditioned import MapConditionedTrajectoryModel
 from diffav.core.config import validate_positive
-from diffav.core.training_utils import create_finite_guarded_optimizer
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -124,6 +123,7 @@ def build_optimizer_config(config: TrainingConfig) -> OptimizerConfig:
         weight_decay=config.weight_decay,
         gradient_clip_norm=config.gradient_clip,
         wrt=nnx.Param,
+        max_consecutive_nonfinite=10,
     )
 
 
@@ -185,7 +185,7 @@ class MapConditionedTrainer:
         """
         self.model = model
         self._config = config
-        self.optimizer = create_finite_guarded_optimizer(model, build_optimizer_config(config))
+        self.optimizer = create_optimizer(model, build_optimizer_config(config))
         self._ema = nnx.EMA(model, decay=config.ema_decay, only=nnx.Param)
         self._jit_step = nnx.jit(_train_step, donate_argnames=("model", "optimizer", "ema"))
         self._step = 0
