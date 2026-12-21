@@ -17,7 +17,10 @@ from artifex.generative_models.extensions.base.constraints import flat_bottom_ex
 from substrax.math import safe_norm
 
 from diffav.core.config import validate_positive
-from diffav.core.geometry import one_to_many_rounded_box_distances, signed_distance_to_polylines
+from diffav.core.geometry import (
+    one_to_many_rounded_box_distances,
+    signed_distances_to_road_edges,
+)
 from diffav.physics.kinematics import BicycleModelConfig
 from diffav.planners.idm import idm_acceleration, IDMConfig
 from diffav.planners.protocol import (
@@ -222,15 +225,7 @@ def _score_proposal(
 
     # Offroad penalty when road edges are available.
     if obs.road_edges is not None:
-        pts_3d = jnp.concatenate(
-            [traj[:, :2], jnp.zeros((traj.shape[0], 1), dtype=dtype)],
-            axis=-1,
-        )
-        signed_dist = signed_distance_to_polylines(
-            pts_3d,
-            obs.road_edges.polylines,
-            obs.road_edges.is_cyclic,
-        )
+        signed_dist = signed_distances_to_road_edges(traj[:, :2], obs.road_edges)
         offroad_penalty = jnp.sum(flat_bottom_excess(signed_dist, upper=0.0) ** 2)
     else:
         offroad_penalty = jnp.asarray(0.0, dtype=dtype)

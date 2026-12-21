@@ -234,7 +234,7 @@ def _build_wod_protos(
     log_traj = np.asarray(payload["log_trajectories"], dtype=np.float32)  # (1, N, T, 4)
     sim_traj = np.asarray(payload["sim_trajectories"], dtype=np.float32)  # (K, N, T, 4)
     valid = np.asarray(payload["valid"], dtype=bool)  # (N, T)
-    polylines = np.asarray(payload["road_edge_polylines"], dtype=np.float32)  # (P, M, 3)
+    polylines = np.asarray(payload["road_edge_polylines"], dtype=np.float32)  # (P, M, 3 or 4)
     _, num_agents, num_steps = sim_traj.shape[:3]
     dims = (
         np.asarray(payload["box_dimensions"], dtype=np.float32)
@@ -249,10 +249,17 @@ def _build_wod_protos(
     scenario.current_time_index = 0
     _populate_scenario_tracks(scenario, log_traj, valid, dims)
 
+    has_valid_channel = polylines.ndim == 3 and polylines.shape[-1] >= 4
+    next_feature_id = 1
     for poly_idx in range(polylines.shape[0]):
+        poly = polylines[poly_idx]
+        valid_pts = poly[poly[:, 3] > 0.5] if has_valid_channel else poly
+        if valid_pts.shape[0] < 2:
+            continue
         feature = scenario.map_features.add()
-        feature.id = poly_idx + 1
-        for point in polylines[poly_idx]:
+        feature.id = next_feature_id
+        next_feature_id += 1
+        for point in valid_pts:
             pt = feature.road_edge.polyline.add()
             pt.x = float(point[0])
             pt.y = float(point[1])

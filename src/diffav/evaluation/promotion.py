@@ -261,9 +261,10 @@ def _evaluate_continuous_metric(
             f"cannot exceed sample size ({cand_raw.shape[0]})"
         )
         raise ValueError(msg)
-    cand_f32 = jnp.asarray(cand_raw, dtype=jnp.float32)
-    base_f32 = jnp.asarray(base_raw, dtype=jnp.float32)
-    diffs = cand_f32 - base_f32 if spec.higher_is_better else base_f32 - cand_f32
+    cand_f64 = np.asarray(cand_raw, dtype=np.float64)
+    base_f64 = np.asarray(base_raw, dtype=np.float64)
+    diffs_host = cand_f64 - base_f64 if spec.higher_is_better else base_f64 - cand_f64
+    diffs = jnp.asarray(diffs_host, dtype=jnp.float32)
 
     is_constant = bool(np.all(np.asarray(diffs) == np.asarray(diffs)[0]))
     effective_method: Literal["percentile", "bca"] = (

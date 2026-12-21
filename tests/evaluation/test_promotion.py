@@ -234,6 +234,33 @@ class TestEvaluateCandidatePromotion:
         )
         assert report.policy.decision == PromotionDecision.PROMOTE
 
+    def test_preserves_small_float64_differences_on_large_baseline_values(self) -> None:
+        """Paired subtraction happens in float64 before device float32 conversion."""
+        n = 40
+        base = np.full(n, 1e7, dtype=np.float64)
+        # 1e-3 is far below float32 ulp(1e7) == 1.0, so casting before subtracting yields 0.0.
+        cand = base + 1e-3
+        report = evaluate_candidate_promotion(
+            binary_metrics={},
+            continuous_metrics={
+                "large_scale_score": (
+                    ContinuousMetricSpec(
+                        name="large_scale_score",
+                        margin=1e-4,
+                        higher_is_better=True,
+                        num_resamples=200,
+                    ),
+                    cand,
+                    base,
+                )
+            },
+            key=jax.random.key(5),
+        )
+        assert report.continuous_results["large_scale_score"].mean_improvement == pytest.approx(
+            1e-3, rel=1e-5
+        )
+        assert report.policy.decision == PromotionDecision.PROMOTE
+
 
 class TestParetoNondominatedIndices:
     """General M-objective Pareto skyline filtering."""

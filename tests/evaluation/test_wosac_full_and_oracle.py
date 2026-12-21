@@ -473,3 +473,57 @@ class TestWosacOracleWorkerCLI:
         assert rc == 0
         parsed = json.loads(output.read_text(encoding="utf-8"))
         assert parsed == {"metametric": 0.75, "num_tracks": 2, "num_rollouts": 2}
+
+    def test_build_wod_protos_filters_padded_polyline_vertices_and_empty_rows(self) -> None:
+        """Channel-3 padded (0, 0, 0) vertices and <2-point polylines are excluded from protos."""
+        from diffav.evaluation.wosac_oracle import (
+            _build_wod_protos,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        _, fake_sc_pb2, fake_sub_pb2 = _make_mock_wod_modules()
+        # Polyline 0: 3 valid vertices + 2 padded (0, 0, 0, 0) vertices.
+        # Polyline 1: only 1 valid vertex -> must be omitted.
+        # Polyline 2: all-padded row -> must be omitted.
+        # Polyline 3: 2 valid vertices + 3 padded vertices -> kept with sequential feature.id=2.
+        polylines = np.array(
+            [
+                [
+                    [10.0, 20.0, 1.0, 1.0],
+                    [15.0, 20.0, 1.0, 1.0],
+                    [20.0, 20.0, 1.0, 1.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ],
+                [
+                    [30.0, 40.0, 0.0, 1.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ],
+                np.zeros((5, 4), dtype=np.float32),
+                [
+                    [-5.0, 2.0, 0.5, 1.0],
+                    [-1.0, 2.0, 0.5, 1.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ],
+            ],
+            dtype=np.float32,
+        )
+        traj = np.zeros((1, 1, 3, 4), dtype=np.float32)
+        payload = {
+            "log_trajectories": traj,
+            "sim_trajectories": traj,
+            "valid": np.ones((1, 3), dtype=bool),
+            "road_edge_polylines": polylines,
+        }
+        scenario, _ = _build_wod_protos(payload, fake_sc_pb2, fake_sub_pb2)
+        assert len(scenario.map_features) == 2
+        assert [feat.id for feat in scenario.map_features] == [1, 2]
+        assert len(scenario.map_features[0].road_edge.polyline) == 3
+        assert len(scenario.map_features[1].road_edge.polyline) == 2
+        for feat in scenario.map_features:
+            for pt in feat.road_edge.polyline:
+                assert (pt.x, pt.y, pt.z) != (0.0, 0.0, 0.0)

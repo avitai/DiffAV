@@ -17,6 +17,7 @@ from functools import partial
 
 import jax
 import jax.numpy as jnp
+from calibrax.metrics.functional.classification import average_precision
 from substrax.math import safe_norm
 
 from diffav.core.constants import WOSAC_2025_KINEMATIC_ENVELOPE
@@ -255,12 +256,7 @@ def mean_average_precision(
     """
     fde_per_k = jax.vmap(lambda p: fde(p, gt, valid))(pred_k)  # (K,)
     hits = (fde_per_k <= threshold).astype(jnp.float32)  # (K,)
-    sorted_idx = jnp.argsort(-scores_k)
-    sorted_hits = hits[sorted_idx]  # (K,)
-    k = jnp.arange(1, pred_k.shape[0] + 1, dtype=jnp.float32)
-    precision = jnp.cumsum(sorted_hits) / k  # (K,)
-    n_hits = jnp.maximum(jnp.sum(hits), 1.0)
-    return jnp.sum(precision * sorted_hits) / n_hits
+    return average_precision(scores_k, hits).astype(jnp.float32)
 
 
 # ---------------------------------------------------------------------------
