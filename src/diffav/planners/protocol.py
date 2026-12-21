@@ -181,7 +181,45 @@ def rollout_bicycle_controls(
     return trajectory
 
 
-def pure_pursuit_steering(
+def compute_route_left_normals(
+    route_waypoints: jax.Array,
+    route_valid: jax.Array,
+) -> jax.Array:
+    """Compute unit left-hand normals for valid route waypoints.
+
+    Precomputing normals once outside a candidate ``vmap`` or closed-loop
+    ``lax.scan`` avoids recomputing finite differences and vector norms on every
+    proposal and rollout timestep.
+
+    Args:
+        route_waypoints: Route centerline waypoints ``(M, 2)``.
+        route_valid: Boolean mask ``(M,)`` of valid waypoints.
+
+    Returns:
+        Unit left-hand normals ``(M, 2)`` (zeros when ``M < 2`` or invalid).
+    """
+    dtype = route_waypoints.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    if route_waypoints.shape[0] < 2:
+        return jnp.zeros_like(route_waypoints)
+
+    valid = route_valid.astype(bool)
+    safe_waypoints = jnp.where(valid[:, None], route_waypoints, zero)
+    fwd_diffs = jnp.diff(safe_waypoints, axis=0, append=safe_waypoints[-1:])
+    fwd_valid = jnp.concatenate([valid[:-1] & valid[1:], jnp.array([False])])
+    bwd_diffs = jnp.diff(safe_waypoints, axis=0, prepend=safe_waypoints[:1])
+    bwd_valid = jnp.concatenate([jnp.array([False]), valid[:-1] & valid[1:]])
+    tangents = jnp.where(
+        fwd_valid[:, None],
+        fwd_diffs,
+        jnp.where(bwd_valid[:, None], bwd_diffs, zero),
+    )
+    seg_norm = safe_norm(tangents, axis=-1, keepdims=True)
+    unit_t = safe_divide(tangents, seg_norm, fill_value=0.0)
+    return jnp.stack([-unit_t[:, 1], unit_t[:, 0]], axis=-1)
+
+
+def pure_pursuit_steering(  # noqa: PLR0913
     ego_state: jax.Array,
     route_waypoints: jax.Array,
     route_valid: jax.Array,
@@ -190,6 +228,7 @@ def pure_pursuit_steering(
     lookahead_distance: float,
     max_steering_angle: float,
     lateral_offset: jax.Array | float = 0.0,
+    shifted_route: jax.Array | None = None,
 ) -> jax.Array:
     """Compute Pure-Pursuit steering toward a lookahead target along ``route_waypoints``.
 
@@ -201,6 +240,8 @@ def pure_pursuit_steering(
         lookahead_distance: Geometric lookahead distance in metres.
         max_steering_angle: Steering clamp in radians.
         lateral_offset: Optional lateral offset (m, positive = left of centerline).
+        shifted_route: Optional precomputed laterally shifted route ``(M, 2)``
+            hoisted outside ``lax.scan`` / ``vmap`` when invariant across steps.
 
     Returns:
         Clipped steering angle scalar (rad).
@@ -214,24 +255,13 @@ def pure_pursuit_steering(
     ego_xy = ego_state[:2]
     heading = ego_state[2]
     valid = route_valid.astype(bool)
-    safe_waypoints = jnp.where(valid[:, None], route_waypoints, zero)
-
-    if num_waypoints >= 2:
-        fwd_diffs = jnp.diff(safe_waypoints, axis=0, append=safe_waypoints[-1:])
-        fwd_valid = jnp.concatenate([valid[:-1] & valid[1:], jnp.array([False])])
-        bwd_diffs = jnp.diff(safe_waypoints, axis=0, prepend=safe_waypoints[:1])
-        bwd_valid = jnp.concatenate([jnp.array([False]), valid[:-1] & valid[1:]])
-        tangents = jnp.where(
-            fwd_valid[:, None],
-            fwd_diffs,
-            jnp.where(bwd_valid[:, None], bwd_diffs, zero),
-        )
-        seg_norm = safe_norm(tangents, axis=-1, keepdims=True)
-        unit_t = safe_divide(tangents, seg_norm, fill_value=0.0)
-        left_normal = jnp.stack([-unit_t[:, 1], unit_t[:, 0]], axis=-1)
-        shifted_route = safe_waypoints + jnp.asarray(lateral_offset, dtype=dtype) * left_normal
-    else:
-        shifted_route = safe_waypoints
+    if shifted_route is None:
+        safe_waypoints = jnp.where(valid[:, None], route_waypoints, zero)
+        if num_waypoints >= 2:
+            left_normal = compute_route_left_normals(route_waypoints, route_valid).astype(dtype)
+            shifted_route = safe_waypoints + jnp.asarray(lateral_offset, dtype=dtype) * left_normal
+        else:
+            shifted_route = safe_waypoints
 
     rel = jnp.where(valid[:, None], shifted_route - ego_xy[None, :], zero)
     cos_h = jnp.cos(heading)

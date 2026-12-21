@@ -270,9 +270,7 @@ class LiDARRayCaster:
         hit_density = jnp.sum(weights_norm * densities, axis=1)  # (B,)
 
         # Clip beams with insufficient cumulated density to max_range (no hit).
-        hit_mask = (
-            jnp.sum(weights, axis=1) > cfg.density_threshold * LIDAR_HIT_WEIGHT_THRESHOLD_FACTOR
-        )
+        hit_mask = weights_sum[:, 0] > cfg.density_threshold * LIDAR_HIT_WEIGHT_THRESHOLD_FACTOR
         hit_t = jnp.where(hit_mask, hit_t, cfg.max_range)
 
         # Gaussian range noise.

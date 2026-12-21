@@ -110,7 +110,7 @@ def _signed_distance_chunk(
     polylines: jax.Array,
     is_polyline_cyclic: jax.Array,
     z_stretch: float,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Closest-segment reduction over one chunk of polylines.
 
     The per-query search core of :func:`signed_distance_to_polylines`, kept
@@ -128,9 +128,10 @@ def _signed_distance_chunk(
         z_stretch: Factor scaling vertical distances during association.
 
     Returns:
-        A triple of ``(min_distance_3d, sign, distance_2d)``, each shape
-        ``(num_points,)``: the minimum scaled 3D distance and, at that segment,
-        the signed convention and the planar 2D distance.
+        A 4-tuple of ``(has_valid, min_distance_sq_3d, sign, distance_2d)``,
+        each shape ``(num_points,)``: whether the winning segment is valid, the
+        minimum squared scaled 3D distance, the signed convention, and the
+        planar 2D distance.
     """
     num_points = xyzs.shape[0]
     num_polylines = polylines.shape[0]
@@ -154,97 +155,70 @@ def _signed_distance_chunk(
         _dot_2d(start_to_end[..., :2], start_to_end[..., :2]),
     )
 
-    # Negative on the port side of a segment, positive on starboard.
-    n = jnp.sign(_cross_2d(start_to_point[..., :2], start_to_end[..., :2]))
-
-    # Distance to each segment: 3D (z-stretched) for association, 2D for the
-    # returned magnitude.
+    # Squared 3D (z-stretched) distance for association (0 sqrts across P*S).
     segment_to_point = start_to_point - (start_to_end * jnp.clip(rel_t, 0.0, 1.0)[..., jnp.newaxis])
     stretch_vector = jnp.array([1.0, 1.0, z_stretch], dtype=xyzs.dtype)
-    distance_to_segment_3d = safe_norm(segment_to_point * stretch_vector, axis=-1)
-    distance_to_segment_2d = safe_norm(segment_to_point[..., :2], axis=-1)
+    stretched = segment_to_point * stretch_vector
+    dist_sq_3d = jnp.sum(stretched * stretched, axis=-1)
 
-    # Local convexity of consecutive segment pairs, with edge segments
-    # wrapped so the first/last pair is well defined.
-    # shape: (num_points, num_polylines, num_segments+2, 2)
-    start_to_end_padded = jnp.concatenate(
-        [
-            start_to_end[:, :, -1:, :2],
-            start_to_end[..., :2],
-            start_to_end[:, :, :1, :2],
-        ],
-        axis=-2,
-    )
-    # shape: (num_points, num_polylines, num_segments+1)
-    is_locally_convex = (
-        _cross_2d(start_to_end_padded[:, :, :-1], start_to_end_padded[:, :, 1:]) > 0.0
-    )
-
-    # Shifted views of `n` and segment validity: rolled for cyclic
-    # polylines, edge-padded otherwise.
-    cyclic_pn = is_polyline_cyclic[jnp.newaxis, :, jnp.newaxis]
-    n_prior = jnp.concatenate(
-        [jnp.where(cyclic_pn, n[:, :, -1:], n[:, :, :1]), n[:, :, :-1]], axis=-1
-    )
-    n_next = jnp.concatenate(
-        [n[:, :, 1:], jnp.where(cyclic_pn, n[:, :, :1], n[:, :, -1:])], axis=-1
-    )
-    cyclic_p = is_polyline_cyclic[:, jnp.newaxis]
-    is_prior_segment_valid = jnp.concatenate(
-        [
-            jnp.where(cyclic_p, is_segment_valid[:, -1:], is_segment_valid[:, :1]),
-            is_segment_valid[:, :-1],
-        ],
-        axis=-1,
-    )
-    is_next_segment_valid = jnp.concatenate(
-        [
-            is_segment_valid[:, 1:],
-            jnp.where(cyclic_p, is_segment_valid[:, :1], is_segment_valid[:, -1:]),
-        ],
-        axis=-1,
-    )
-
-    # Sign selection: projection within the segment keeps `n`; beyond an end
-    # it follows the convexity of the adjacent pair.
-    sign_if_before = jnp.where(
-        is_locally_convex[:, :, :-1], jnp.maximum(n, n_prior), jnp.minimum(n, n_prior)
-    )
-    sign_if_after = jnp.where(
-        is_locally_convex[:, :, 1:], jnp.maximum(n, n_next), jnp.minimum(n, n_next)
-    )
-    sign_to_segment = jnp.where(
-        (rel_t < 0.0) & is_prior_segment_valid,
-        sign_if_before,
-        jnp.where((rel_t > 1.0) & is_next_segment_valid, sign_if_after, n),
-    )
-
-    # Flatten polylines together and mask invalid segments out of the search.
     flat = (num_points, num_polylines * num_segments)
-    distance_to_segment_3d = distance_to_segment_3d.reshape(flat)
-    distance_to_segment_2d = distance_to_segment_2d.reshape(flat)
-    sign_to_segment = sign_to_segment.reshape(flat)
+    dist_sq_3d_flat = dist_sq_3d.reshape(flat)
     is_segment_valid_flat = is_segment_valid.reshape(num_polylines * num_segments)
-
-    distance_to_segment_3d = jnp.where(
-        is_segment_valid_flat[jnp.newaxis], distance_to_segment_3d, EXTREMELY_LARGE_DISTANCE
-    )
-    distance_to_segment_2d = jnp.where(
-        is_segment_valid_flat[jnp.newaxis], distance_to_segment_2d, EXTREMELY_LARGE_DISTANCE
+    large_dist = jnp.asarray(EXTREMELY_LARGE_DISTANCE, dtype=xyzs.dtype)
+    large_dist_sq = large_dist * large_dist
+    masked_dist_sq_3d = jnp.where(
+        is_segment_valid_flat[jnp.newaxis], dist_sq_3d_flat, large_dist_sq
     )
 
-    # Closest segment by (z-stretched) 3D distance; signed 2D result.
-    closest_segment_index = jnp.argmin(distance_to_segment_3d, axis=-1)
-    min_distance_3d = jnp.take_along_axis(
-        distance_to_segment_3d, closest_segment_index[:, jnp.newaxis], axis=-1
-    )[:, 0]
-    distance_sign = jnp.take_along_axis(
-        sign_to_segment, closest_segment_index[:, jnp.newaxis], axis=-1
-    )[:, 0]
-    distance_2d = jnp.take_along_axis(
-        distance_to_segment_2d, closest_segment_index[:, jnp.newaxis], axis=-1
-    )[:, 0]
-    return min_distance_3d, distance_sign, distance_2d
+    # Closest segment by squared (z-stretched) 3D distance.
+    closest_segment_index = jnp.argmin(masked_dist_sq_3d, axis=-1)
+    point_idx = jnp.arange(num_points)
+    p_idx = closest_segment_index // num_segments
+    s_idx = closest_segment_index % num_segments
+    best_valid = is_segment_valid_flat[closest_segment_index]
+    min_dist_sq_3d = masked_dist_sq_3d[point_idx, closest_segment_index]
+
+    # Evaluate planar Euclidean norm only on the winning segment (N sqrts total).
+    best_seg_to_pt_2d = segment_to_point[point_idx, p_idx, s_idx, :2]
+    distance_2d = jnp.where(best_valid, safe_norm(best_seg_to_pt_2d, axis=-1), large_dist)
+
+    # Polyline-only local convexity (independent of num_points): shape (P, S+1).
+    seg_vecs_2d = polylines[:, 1:, :2] - polylines[:, :-1, :2]
+    seg_starts_2d = polylines[:, :-1, :2]
+    seg_vecs_padded = jnp.concatenate(
+        [seg_vecs_2d[:, -1:, :], seg_vecs_2d, seg_vecs_2d[:, :1, :]], axis=-2
+    )
+    is_locally_convex = _cross_2d(seg_vecs_padded[:, :-1], seg_vecs_padded[:, 1:]) > 0.0
+
+    # Compute sign only on the winning segment and its two adjacent neighbours.
+    win_cyclic = is_polyline_cyclic[p_idx]
+    prior_s = jnp.where(s_idx > 0, s_idx - 1, jnp.where(win_cyclic, num_segments - 1, 0))
+    next_s = jnp.where(
+        s_idx < num_segments - 1, s_idx + 1, jnp.where(win_cyclic, 0, num_segments - 1)
+    )
+    pts_2d = xyzs[:, :2]
+    n_win = jnp.sign(_cross_2d(pts_2d - seg_starts_2d[p_idx, s_idx], seg_vecs_2d[p_idx, s_idx]))
+    n_prior = jnp.sign(
+        _cross_2d(pts_2d - seg_starts_2d[p_idx, prior_s], seg_vecs_2d[p_idx, prior_s])
+    )
+    n_next = jnp.sign(_cross_2d(pts_2d - seg_starts_2d[p_idx, next_s], seg_vecs_2d[p_idx, next_s]))
+
+    rel_t_win = rel_t[point_idx, p_idx, s_idx]
+    prior_valid = is_segment_valid[p_idx, prior_s]
+    next_valid = is_segment_valid[p_idx, next_s]
+    convex_before = is_locally_convex[p_idx, s_idx]
+    convex_after = is_locally_convex[p_idx, s_idx + 1]
+
+    sign_if_before = jnp.where(
+        convex_before, jnp.maximum(n_win, n_prior), jnp.minimum(n_win, n_prior)
+    )
+    sign_if_after = jnp.where(convex_after, jnp.maximum(n_win, n_next), jnp.minimum(n_win, n_next))
+    distance_sign = jnp.where(
+        (rel_t_win < 0.0) & prior_valid,
+        sign_if_before,
+        jnp.where((rel_t_win > 1.0) & next_valid, sign_if_after, n_win),
+    )
+    return best_valid, min_dist_sq_3d, distance_sign, distance_2d
 
 
 def signed_distance_to_polylines(
@@ -290,7 +264,7 @@ def signed_distance_to_polylines(
         is_polyline_cyclic = jnp.zeros((num_polylines,), dtype=bool)
 
     if chunk_size is None or chunk_size >= num_polylines:
-        _, distance_sign, distance_2d = _signed_distance_chunk(
+        _, _, distance_sign, distance_2d = _signed_distance_chunk(
             xyzs, polylines, is_polyline_cyclic, z_stretch
         )
         return distance_sign * distance_2d
@@ -311,29 +285,34 @@ def signed_distance_to_polylines(
     cyclic_chunks = is_polyline_cyclic.reshape(num_chunks, chunk_size)
 
     num_points = xyzs.shape[0]
+    large_dist = jnp.asarray(EXTREMELY_LARGE_DISTANCE, dtype=xyzs.dtype)
     init = (
-        jnp.full((num_points,), EXTREMELY_LARGE_DISTANCE, dtype=xyzs.dtype),
+        jnp.zeros((num_points,), dtype=bool),
+        jnp.full((num_points,), large_dist * large_dist, dtype=xyzs.dtype),
         jnp.zeros((num_points,), dtype=xyzs.dtype),
         jnp.zeros((num_points,), dtype=xyzs.dtype),
     )
 
     def _fold(
-        carry: tuple[jax.Array, jax.Array, jax.Array],
+        carry: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
         chunk: tuple[jax.Array, jax.Array],
-    ) -> tuple[tuple[jax.Array, jax.Array, jax.Array], None]:
-        best_3d, best_sign, best_2d = carry
+    ) -> tuple[tuple[jax.Array, jax.Array, jax.Array, jax.Array], None]:
+        best_valid, best_sq_3d, best_sign, best_2d = carry
         chunk_polylines, chunk_cyclic = chunk
-        min_3d, sign, dist_2d = _signed_distance_chunk(
+        chunk_valid, min_sq_3d, sign, dist_2d = _signed_distance_chunk(
             xyzs, chunk_polylines, chunk_cyclic, z_stretch
         )
-        is_closer = min_3d < best_3d
+        is_closer = chunk_valid & ((~best_valid) | (min_sq_3d < best_sq_3d))
         return (
-            jnp.where(is_closer, min_3d, best_3d),
+            best_valid | chunk_valid,
+            jnp.where(is_closer, min_sq_3d, best_sq_3d),
             jnp.where(is_closer, sign, best_sign),
             jnp.where(is_closer, dist_2d, best_2d),
         ), None
 
-    (_, distance_sign, distance_2d), _ = jax.lax.scan(_fold, init, (polyline_chunks, cyclic_chunks))
+    (_, _, distance_sign, distance_2d), _ = jax.lax.scan(
+        _fold, init, (polyline_chunks, cyclic_chunks)
+    )
     return distance_sign * distance_2d
 
 

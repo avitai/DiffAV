@@ -25,6 +25,7 @@ from diffav.physics.kinematics import BicycleModelConfig
 from diffav.planners.idm import idm_acceleration, IDMConfig
 from diffav.planners.protocol import (
     bicycle_rollout_step,
+    compute_route_left_normals,
     PlannerAction,
     PlannerObservation,
     pure_pursuit_steering,
@@ -104,7 +105,7 @@ def _forecast_agents(agent_states: jax.Array, horizon_steps: int, dt: float) -> 
     return jnp.stack([xs, ys, headings, speeds], axis=-1)
 
 
-def _rollout_single_proposal(
+def _rollout_single_proposal(  # noqa: PLR0913
     obs: PlannerObservation,
     target_speed: jax.Array,
     lateral_offset: jax.Array,
@@ -112,26 +113,35 @@ def _rollout_single_proposal(
     *,
     config: PDMClosedConfig,
     idm_cfg: IDMConfig,
+    route_left_normals: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Roll out one ``(target_speed, lateral_offset)`` candidate with actuator lag."""
     dtype = obs.ego_state.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
     alpha = jnp.asarray(
         1.0
         if config.actuator_tau == 0.0
         else config.bicycle.dt / (config.actuator_tau + config.bicycle.dt),
         dtype=dtype,
     )
-    init_carry = (
-        obs.ego_state,
-        jnp.asarray(0.0, dtype=dtype),
-        jnp.asarray(0.0, dtype=dtype),
-    )
+    init_carry = (obs.ego_state, zero, zero)
 
     effective_valid = jnp.where(
         jnp.abs(lateral_offset) < 1e-3,
         obs.agent_valid,
         jnp.zeros_like(obs.agent_valid),
     )
+    route_valid = obs.route_valid.astype(bool)
+    safe_waypoints = jnp.where(route_valid[:, None], obs.route_waypoints, zero)
+    if obs.route_waypoints.shape[0] >= 2:
+        left_normal = (
+            route_left_normals
+            if route_left_normals is not None
+            else compute_route_left_normals(obs.route_waypoints, obs.route_valid)
+        ).astype(dtype)
+        shifted_route = safe_waypoints + jnp.asarray(lateral_offset, dtype=dtype) * left_normal
+    else:
+        shifted_route = safe_waypoints
 
     def _step(
         carry: tuple[jax.Array, jax.Array, jax.Array],
@@ -156,6 +166,7 @@ def _rollout_single_proposal(
             lookahead_distance=config.lookahead_distance,
             max_steering_angle=config.bicycle.max_steering_angle,
             lateral_offset=lateral_offset,
+            shifted_route=shifted_route,
         )
         eff_a = prev_a + alpha * (cmd_a - prev_a)
         eff_steer = prev_steer + alpha * (cmd_steer - prev_steer)
@@ -284,6 +295,7 @@ class PDMClosedPlanner:
         )
         safe_agents = jnp.where(obs.agent_valid[:, jnp.newaxis], obs.agent_states, 0.0)
         agent_forecast = _forecast_agents(safe_agents, cfg.horizon_steps, cfg.bicycle.dt)
+        route_left_normals = compute_route_left_normals(obs.route_waypoints, obs.route_valid)
 
         def _eval_one(
             v_target: jax.Array, lat_off: jax.Array
@@ -295,6 +307,7 @@ class PDMClosedPlanner:
                 agent_forecast,
                 config=cfg,
                 idm_cfg=self._idm_config,
+                route_left_normals=route_left_normals,
             )
             score = _score_proposal(traj, accels, steers, lat_off, agent_forecast, obs, config=cfg)
             return score, accels, steers, traj
