@@ -5,6 +5,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import pytest
+from substrax.testing.accuracy import assert_forward_error
 
 from diffav.occupancy.flow_model import OccupancyGridPrediction
 from diffav.occupancy.losses import FlowConsistencyLoss, FlowConsistencyLossConfig
@@ -192,7 +193,13 @@ class TestLossTransformCompatibility:
         pred = self._random_pred()
         eager = compute(pred.occupancy, pred.flow)
         jitted = jax.jit(compute)(pred.occupancy, pred.flow)
-        assert jnp.allclose(eager, jitted, rtol=1e-6)
+        assert_forward_error(
+            jitted,
+            eager,
+            condition=1.0,
+            threshold=15.0,
+            what="jitted vs eager FlowConsistencyLoss",
+        )
 
     def test_gradient_flows_to_flow_field(self) -> None:
         """d(loss)/d(flow) is finite and non-zero for a generic prediction."""

@@ -314,7 +314,12 @@ class TestSignedDistanceToPolylines:
         points, polylines, cyclic = self._multi_polyline()
         monolithic = signed_distance_to_polylines(points, polylines, cyclic)
         chunked = signed_distance_to_polylines(points, polylines, cyclic, chunk_size=chunk_size)
-        assert jnp.allclose(chunked, monolithic, atol=1e-6)
+        assert_forward_error(
+            chunked,
+            monolithic,
+            condition=1.0,
+            what="chunked vs monolithic signed_distance_to_polylines",
+        )
 
     def test_chunk_size_none_matches_default(self) -> None:
         """chunk_size=None is the unchunked monolithic path."""

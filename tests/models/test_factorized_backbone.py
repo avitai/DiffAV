@@ -142,7 +142,12 @@ class TestGradientCheckpointing:
         traj, t, ctx = _inputs()
         standard = _conditioned_backbone(seed=0, gradient_checkpointing=False)
         remat = _conditioned_backbone(seed=0, gradient_checkpointing=True)
-        assert jnp.allclose(standard(traj, t, ctx), remat(traj, t, ctx), atol=1e-5)
+        assert_forward_error(
+            remat(traj, t, ctx),
+            standard(traj, t, ctx),
+            condition=1.0,
+            what="gradient-checkpointed vs standard backbone forward",
+        )
 
     def test_gradients_match_standard(self) -> None:
         """Checkpointing recomputes the same parameter gradients."""
@@ -156,10 +161,13 @@ class TestGradientCheckpointing:
         leaves_standard = jax.tree_util.tree_leaves(grad_standard)
         leaves_remat = jax.tree_util.tree_leaves(grad_remat)
         assert len(leaves_standard) == len(leaves_remat)
-        assert all(
-            jnp.allclose(a, b, atol=1e-5)
-            for a, b in zip(leaves_standard, leaves_remat, strict=True)
-        )
+        for leaf_std, leaf_remat in zip(leaves_standard, leaves_remat, strict=True):
+            assert_forward_error(
+                leaf_remat,
+                leaf_std,
+                condition=1.0,
+                what="gradient-checkpointed vs standard backbone parameter gradient",
+            )
 
 
 class TestPerAgentConditioning:
@@ -262,7 +270,12 @@ class TestPermutationEquivariance:
         perm = jnp.array([2, 0, 1])
         permuted = backbone(traj[perm], t, ctx[perm])
 
-        assert jnp.allclose(permuted, base[perm], rtol=1e-4, atol=1e-5)
+        assert_forward_error(
+            permuted,
+            base[perm],
+            condition=1.0,
+            what="agent-row permutation equivariance",
+        )
 
     def test_permuting_only_context_changes_outputs(self) -> None:
         """Misaligning ctx rows re-binds conditioning and changes outputs."""

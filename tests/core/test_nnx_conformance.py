@@ -474,6 +474,34 @@ model.eval()
 pred = model.sample(ctx, key=jax.random.key(4))
 assert pred.trajectories.shape == (2, 3, 4)
 assert bool(jnp.isfinite(pred.trajectories).all())
+
+flow_cfg = TrajectoryFlowConfig(
+    hidden_dim=8,
+    num_heads=2,
+    num_blocks=1,
+    mlp_ratio=2.0,
+    dropout_rate=0.1,
+    future_steps=3,
+    num_agents_max=2,
+    state_dim=4,
+    context_dim=8,
+    schedule=FlowScheduleConfig(num_steps=3),
+)
+flow_model = TrajectoryFlowModel(flow_cfg, rngs=nnx.Rngs(params=jax.random.key(10)))
+
+@nnx.jit
+def flow_step_loss(m: TrajectoryFlowModel, k: jax.Array) -> jax.Array:
+    loss_val, _ = m.compute_loss(traj, ctx, key=k)
+    return loss_val
+
+flow_loss, flow_grads = nnx.value_and_grad(flow_step_loss)(flow_model, jax.random.key(11))
+assert bool(jnp.isfinite(flow_loss))
+assert any(bool(jnp.any(g != 0)) for g in jax.tree.leaves(flow_grads))
+
+flow_model.eval()
+flow_pred = flow_model.sample(ctx, key=jax.random.key(12))
+assert flow_pred.trajectories.shape == (2, 3, 4)
+assert bool(jnp.isfinite(flow_pred.trajectories).all())
 """
     result = run_python(
         program,

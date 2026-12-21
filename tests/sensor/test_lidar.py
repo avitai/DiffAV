@@ -5,6 +5,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import pytest
+from substrax.testing.accuracy import assert_forward_error
 
 from diffav.sensor.lidar import LiDARConfig, LiDARRayCaster, PointCloud
 
@@ -70,8 +71,12 @@ class TestHorizontalFovWiring:
 
         eager = points(voxel)
         jitted = jax.jit(points)(voxel)
-        # f32 tolerance: XLA fuses the ray-march arithmetic differently under jit
-        assert jnp.allclose(eager, jitted, rtol=1e-5, atol=1e-5)
+        assert_forward_error(
+            jitted,
+            eager,
+            condition=1.0,
+            what="jitted vs eager partial-FOV LiDAR cast",
+        )
 
 
 class TestLiDARRayCaster:
@@ -186,10 +191,12 @@ class TestTransformCompatibility:
 
         eager = points(_VOXEL)
         jitted = jax.jit(points)(_VOXEL)
-        # float32 tolerance: XLA fuses the ray-march arithmetic differently
-        # under jit (observed max |diff| ~8e-7 on CPU); near-zero coordinate
-        # components need the absolute term.
-        assert jnp.allclose(eager, jitted, rtol=1e-5, atol=1e-5)
+        assert_forward_error(
+            jitted,
+            eager,
+            condition=1.0,
+            what="jitted vs eager LiDAR ray cast",
+        )
 
     def test_gradient_flows_to_voxel_density(self) -> None:
         cfg = LiDARConfig(num_beams=16, max_range=10.0, noise_std=0.0)

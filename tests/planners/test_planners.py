@@ -96,13 +96,13 @@ class TestBicycleRolloutAndProtocol:
         assert_forward_error(
             traj[:, 0],
             np.asarray(expected_x, dtype=np.float64),
-            condition=float(steps),
+            condition=1.0,
             what="constant-acceleration longitudinal position",
         )
         assert_forward_error(
             traj[:, 3],
             np.asarray(expected_v, dtype=np.float64),
-            condition=float(steps),
+            condition=1.0,
             what="constant-acceleration speed",
         )
 

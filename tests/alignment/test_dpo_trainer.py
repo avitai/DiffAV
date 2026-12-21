@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import nnx
+from substrax.testing.accuracy import assert_forward_error
 
 from diffav.alignment.dpo_trainer import (
     create_reference_model,
@@ -806,7 +807,12 @@ class TestReferenceAlignedBehaviour:
         eager_after, _ = trainer.compute_dpo_loss(dpo_batch, key)
         jit_after = trainer.train_step(dpo_batch, key)
         assert abs(float(eager_after) - float(before.dpo_loss)) > 1e-3
-        assert float(jit_after.dpo_loss) == pytest.approx(float(eager_after), rel=1e-4, abs=1e-5)
+        assert_forward_error(
+            jnp.asarray(jit_after.dpo_loss, dtype=jnp.float32),
+            eager_after,
+            condition=1.0,
+            what="jitted vs eager DPO loss after reference update",
+        )
 
         # Ensure module-level @nnx.jit holds no reference cycle back to trainer.
         trainer_ref = weakref.ref(trainer)

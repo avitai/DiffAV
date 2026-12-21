@@ -11,6 +11,7 @@ import optax
 import pytest
 from flax import nnx
 from substrax.optim import OptimizerConfig
+from substrax.testing.accuracy import assert_forward_error
 
 from diffav.core.constants import SCENE_BACKBONE_ARCHITECTURE_VERSION
 from diffav.models.checkpointing import CheckpointConfig, CheckpointCorruptError
@@ -1019,15 +1020,25 @@ class TestPhysicsAlphaBarAnnealing:
         )
         scan_summary = t_scan.train_epoch_scanned(traj_batches, ctx_batches, key=key)
 
-        expected_mean = float(np.mean([m.total_loss for m in seq_metrics]))
-        assert float(scan_summary["total_loss"]) == pytest.approx(expected_mean, rel=1e-4, abs=1e-5)
+        expected_mean = np.float64(np.mean([m.total_loss for m in seq_metrics]))
+        assert_forward_error(
+            scan_summary["total_loss"],
+            expected_mean,
+            condition=1.0,
+            what="scanned vs sequential epoch mean loss",
+        )
         assert not bool(scan_summary["any_nan"])
         for p_scan, p_seq in zip(
             jax.tree.leaves(nnx.state(t_scan.model, nnx.Param)),
             jax.tree.leaves(nnx.state(t_seq.model, nnx.Param)),
             strict=True,
         ):
-            np.testing.assert_allclose(np.asarray(p_scan), np.asarray(p_seq), rtol=1e-4, atol=1e-5)
+            assert_forward_error(
+                p_scan,
+                p_seq,
+                condition=1.0,
+                what="scanned vs sequential epoch parameter update",
+            )
         next_scan = t_scan.train_step(traj, ctx, key=jax.random.key(100))
         next_seq = t_seq.train_step(traj, ctx, key=jax.random.key(100))
         assert next_scan.step == next_seq.step == 3
