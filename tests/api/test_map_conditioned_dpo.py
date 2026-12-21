@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 from artifex.generative_models.training.rl import GeneratedSequenceBatch
 from flax import nnx
+from substrax.testing.accuracy import assert_forward_error
 
 from diffav.alignment.dpo_trainer import DPOAlignmentConfig
 from diffav.api.map_conditioned import (
@@ -315,7 +316,12 @@ class TestSceneGroupedLogProbs:
                         num_samples=_NUM_SAMPLES,
                         freeze_tokenizer=True,
                     )
-                    assert jnp.allclose(chosen_lp[scene_index, pair_index], expected, rtol=1e-4)
+                    assert_forward_error(
+                        chosen_lp[scene_index, pair_index],
+                        expected,
+                        condition=1.0,
+                        what="batched vs single-pair map-conditioned denoising log-prob",
+                    )
 
             # Distinct pairs on identical inputs draw independent Monte Carlo keys.
             assert not bool(jnp.allclose(chosen_lp[0, 0], chosen_lp[0, 1], rtol=1e-4))
@@ -445,8 +451,18 @@ class TestMapConditionedDpoStep:
 
         assert accum_changed  # accumulation actually applied an update
         assert full_margin != 0.0  # the distinct reference makes the weighting matter
-        assert full_loss == pytest.approx(accum_loss, rel=1e-4)
-        assert full_margin == pytest.approx(accum_margin, rel=1e-4, abs=1e-5)
+        assert_forward_error(
+            jnp.asarray(accum_loss, dtype=jnp.float32),
+            np.float64(full_loss),
+            condition=1.0,
+            what="microbatch-accumulated vs full-batch map-conditioned DPO loss",
+        )
+        assert_forward_error(
+            jnp.asarray(accum_margin, dtype=jnp.float32),
+            np.float64(full_margin),
+            condition=1.0,
+            what="microbatch-accumulated vs full-batch map-conditioned DPO reward margin",
+        )
 
     def test_build_dpo_arm_optimizer_skips_nonfinite_gradients(self) -> None:
         """build_dpo_arm wraps its optimizer in apply_if_finite so NaN grads leave params intact."""

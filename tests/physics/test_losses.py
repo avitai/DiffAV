@@ -8,6 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from substrax.testing.accuracy import assert_forward_error
 
 from diffav.core.geometry import RoadEdges
 from diffav.physics.losses import (
@@ -175,7 +176,12 @@ class TestDiffAVPhysicsLoss:
 
         eager = loss_fn.compute_loss(traj, epoch=0)[0]
         jitted = jitted_loss(traj)
-        assert jnp.allclose(eager, jitted, atol=1e-6)
+        assert_forward_error(
+            jitted,
+            eager,
+            condition=1.0,
+            what="jitted vs eager DiffAVPhysicsLoss",
+        )
 
     def test_collision_separated_agents_zero(self) -> None:
         """Well-separated agents have zero collision loss."""
@@ -361,17 +367,26 @@ class TestValidityAwarePhysics:
         traj = _straight_trajectories(num_agents=3, future_steps=6)
         chunked = DiffAVPhysicsLoss(DiffAVPhysicsConfig(offroad_chunk_size=2))
         unchunked = DiffAVPhysicsLoss(DiffAVPhysicsConfig())
-        _, chunked_components = chunked.compute_loss(traj, epoch=0, road_edges=edges)
-        _, unchunked_components = unchunked.compute_loss(traj, epoch=0, road_edges=edges)
-        assert float(chunked_components["boundary_loss"]) == pytest.approx(
-            float(unchunked_components["boundary_loss"]), rel=1e-6
+        _, chunked_on = chunked.compute_loss(traj, epoch=0, road_edges=edges)
+        _, unchunked_on = unchunked.compute_loss(traj, epoch=0, road_edges=edges)
+        assert float(chunked_on["boundary_loss"]) == 0.0
+        assert float(unchunked_on["boundary_loss"]) == 0.0
+
+        offroad_traj = _trajectories_at_y(-5.0, num_agents=3, future_steps=6)
+        _, chunked_off = chunked.compute_loss(offroad_traj, epoch=0, road_edges=edges)
+        _, unchunked_off = unchunked.compute_loss(offroad_traj, epoch=0, road_edges=edges)
+        assert float(unchunked_off["boundary_loss"]) > 0.0
+        assert_forward_error(
+            chunked_off["boundary_loss"],
+            unchunked_off["boundary_loss"],
+            condition=1.0,
+            threshold=15.0,
+            what="chunked vs unchunked off-road physics boundary loss",
         )
 
     def test_safe_norm_analytical_and_origin_gradients(self) -> None:
         """Double-where safe_norm gives exact [0.6, 0.8] on [3, 4] and exact [0, 0] at origin."""
-        import numpy as np
         from substrax.math import safe_norm
-        from substrax.testing.accuracy import assert_forward_error
 
         grad_fn = jax.grad(lambda v: safe_norm(v, axis=-1))
         grad_nonzero = grad_fn(jnp.array([3.0, 4.0], dtype=jnp.float32))

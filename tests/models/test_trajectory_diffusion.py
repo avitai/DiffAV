@@ -1187,7 +1187,12 @@ class TestTemperatureSampling:
         full = spread(1.0)
         half = spread(0.5)
         assert full > 0.0
-        assert half == pytest.approx(0.5 * full, rel=0.25)
+        assert_forward_error(
+            jnp.asarray(half, dtype=jnp.float32),
+            np.float64(0.5 * full),
+            condition=1.0,
+            what="temperature=0.5 scales paired-key spread linearly",
+        )
 
     def test_negative_temperature_raises(self) -> None:
         """A negative temperature is rejected."""

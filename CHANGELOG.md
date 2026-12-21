@@ -27,6 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Deduplicate Beer-Lambert volume-rendering transmittance quadrature into shared
+  `diffav.sensor._transmittance.beer_lambert_weights` for `LiDARRayCaster` and
+  `NeRFRenderer`, add `chunk_size` to `diffav.core.geometry.mean_offroad_penalty`
+  and delegate `DiffAVPhysicsLoss._compute_boundary_loss` to it, and delegate
+  `mean_average_precision` to `calibrax.metrics.functional.classification.average_precision`
+  for tie-invariant ranking.
 - Pin Avitai foundation dependencies to `substrax>=0.1.46,<0.1.47`,
   `calibrax>=0.1.34,<0.1.35`, `datarax>=0.1.22,<0.1.23`,
   `avitai-artifex>=0.1.24,<0.1.25`, and `opifex>=0.2.27,<0.2.28`, and lift `jax`
@@ -46,6 +52,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Filter channel-3 padded polyline vertices and `< 2`-point rows in
+  `wosac_oracle._build_wod_protos`; score `PDMClosedPlanner` road-edge off-road
+  penalties through `signed_distances_to_road_edges` (`ROAD_EDGE_Z_STRETCH = 3.0`);
+  compute paired candidate-minus-baseline differences in `float64` on host before
+  converting to `float32` in `diffav.evaluation.promotion`; enforce
+  `TrajectoryTrainer._enforce_stability` before checkpoint persistence so unstable
+  steps roll back without writing exploded weights to disk; guard
+  `idm_acceleration` fractional-exponent powers and `stl.maxish` masked `exp`
+  inputs with double-where for finite reverse-mode gradients; and implement
+  config-based `__eq__`/`__hash__` on `SafetyReward` for JAX static-argument cache
+  reuse.
 - Read float64-derived complement schedule arrays (`one_minus_alphas_cumprod`,
   `sqrt_one_minus_alphas_cumprod`, `sqrt_alphas_cumprod`) directly in
   `TrajectoryDiffusionModel.ddim_step` to eliminate `1 - alpha_t` floating-point

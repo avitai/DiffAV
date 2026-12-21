@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from substrax.testing.accuracy import assert_forward_error
 
 from diffav.core.stl import (
     Always,
@@ -168,15 +169,23 @@ class TestSTLQuantitativeSemantics:
 
         actual = formula.robustness(sig, approx_method=method, temperature=5.0)
         expected = ref_until(sig)
-        np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), rtol=1e-5, atol=1e-5)
+        assert_forward_error(
+            actual,
+            expected,
+            condition=1.0,
+            what="prefix-scan Until vs 3-D reference robustness",
+        )
 
         grad_actual = jax.grad(
             lambda s: jnp.sum(formula.robustness(s, approx_method=method, temperature=5.0))
         )(sig)
         grad_expected = jax.grad(lambda s: jnp.sum(ref_until(s)))(sig)
         assert bool(jnp.all(jnp.isfinite(grad_actual)))
-        np.testing.assert_allclose(
-            np.asarray(grad_actual), np.asarray(grad_expected), rtol=1e-4, atol=1e-4
+        assert_forward_error(
+            grad_actual,
+            grad_expected,
+            condition=1.0,
+            what="prefix-scan Until vs 3-D reference gradient",
         )
 
     @pytest.mark.parametrize("method", ["logsumexp", "softmax"])

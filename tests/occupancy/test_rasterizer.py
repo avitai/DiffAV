@@ -18,6 +18,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import pytest
+from substrax.testing.accuracy import assert_forward_error
 
 from diffav.core.types import (
     AgentState,
@@ -408,7 +409,13 @@ class TestBackwardFlow:
             return jnp.sum(self.rasterizer.rasterize_backward_flow(now, prev))
 
         pos = jnp.array([10.0, 0.0])
-        assert jnp.allclose(flow_sum(pos), jax.jit(flow_sum)(pos), rtol=1e-6)
+        assert_forward_error(
+            jax.jit(flow_sum)(pos),
+            flow_sum(pos),
+            condition=1.0,
+            threshold=15.0,
+            what="jitted vs eager backward-flow rasterization",
+        )
 
 
 class TestRasterizerVectorized:
@@ -434,7 +441,13 @@ class TestRasterizerVectorized:
             return jnp.sum(rasterizer.rasterize(_make_scene(agent_pos=pos)).occupancy)
 
         pos = jnp.array([2.0, -3.0])
-        assert jnp.allclose(occupancy_sum(pos), jax.jit(occupancy_sum)(pos), rtol=1e-6)
+        assert_forward_error(
+            jax.jit(occupancy_sum)(pos),
+            occupancy_sum(pos),
+            condition=1.0,
+            threshold=15.0,
+            what="jitted vs eager vectorized occupancy rasterization",
+        )
 
     def test_vmap_over_positions(self) -> None:
         rasterizer = SceneRasterizer(RasterizerConfig(grid_resolution=32))
