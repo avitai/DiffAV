@@ -19,6 +19,7 @@ from substrax.math import safe_divide, safe_norm
 
 from diffav.core.config import validate_positive
 from diffav.core.constants import NERF_CAMERA_HORIZONTAL_FOV_RAD
+from diffav.sensor._transmittance import beer_lambert_weights
 
 
 _COORD_DIM = 3
@@ -228,17 +229,7 @@ class NeRFRenderer(nnx.Module):
         rgb = rgb_flat.reshape(n_rays, cfg.num_samples, 3)
 
         deltas = jnp.concatenate([jnp.diff(t_vals), jnp.array([1e10], dtype=t_vals.dtype)], axis=0)
-        optical_depth_step = density * deltas[None, :]
-        alpha = -jnp.expm1(-optical_depth_step)
-        exclusive_depth = jnp.concatenate(
-            [
-                jnp.zeros((n_rays, 1), dtype=optical_depth_step.dtype),
-                jnp.cumsum(optical_depth_step[:, :-1], axis=1),
-            ],
-            axis=1,
-        )
-        transmittance = jnp.exp(-exclusive_depth)
-        weights = alpha * transmittance
+        weights = beer_lambert_weights(density * deltas[None, :])
 
         pixels_flat = jnp.clip(jnp.sum(weights[:, :, None] * rgb, axis=1), 0.0, 1.0)
         depth_flat = jnp.sum(weights * t_vals[None, :], axis=1)
