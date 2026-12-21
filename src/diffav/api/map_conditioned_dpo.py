@@ -31,11 +31,11 @@ from artifex.generative_models.training.rl import (
     PreferenceBatch,
 )
 from flax import nnx
-from substrax.optim import OptimizerConfig
+from substrax.optim import create_optimizer, OptimizerConfig
 
 from diffav.alignment.dpo_trainer import DPOAlignmentConfig, evaluate_dpo_preference_loss
 from diffav.api.map_conditioned import MapConditionedTrajectoryModel
-from diffav.core.training_utils import create_finite_guarded_optimizer, nan_safe_gradients
+from diffav.core.training_utils import nan_safe_gradients
 from diffav.evaluation.map_conditioned_evaluator import ValidationScene
 
 
@@ -284,10 +284,13 @@ def build_dpo_arm(
     """
     policy = nnx.clone(model, arrays=True)
     reference = nnx.clone(model, arrays=True)
-    optimizer = create_finite_guarded_optimizer(
+    optimizer = create_optimizer(
         policy,
         OptimizerConfig(
-            optimizer_type="adam", learning_rate=learning_rate, gradient_clip_norm=gradient_clip
+            optimizer_type="adam",
+            learning_rate=learning_rate,
+            gradient_clip_norm=gradient_clip,
+            max_consecutive_nonfinite=10,
         ),
     )
     return policy, reference, optimizer

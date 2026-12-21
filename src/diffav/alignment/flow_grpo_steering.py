@@ -30,12 +30,11 @@ from artifex.generative_models.training.rl.types import (
     IterativeGenerationBatch,
 )
 from flax import nnx
-from substrax.optim import OptimizerConfig
+from substrax.optim import create_optimizer, OptimizerConfig
 
 from diffav.alignment.rewards import compute_scenario_reward, SafetyReward
 from diffav.core.config import validate_positive
 from diffav.core.geometry import RoadEdges
-from diffav.core.training_utils import create_finite_guarded_optimizer
 from diffav.models.trajectory_flow import TrajectoryFlowModel
 
 
@@ -279,9 +278,13 @@ class FlowGRPOSteeringTrainer:
             nnx.clone(model, arrays=True) if reference_model is None else reference_model
         )
         self.safety_reward = SafetyReward() if safety_reward is None else safety_reward
-        self.optimizer = create_finite_guarded_optimizer(
+        self.optimizer = create_optimizer(
             self.model.flow_model,
-            OptimizerConfig(optimizer_type="adam", learning_rate=config.learning_rate),
+            OptimizerConfig(
+                optimizer_type="adam",
+                learning_rate=config.learning_rate,
+                max_consecutive_nonfinite=10,
+            ),
         )
         self.policy_adapter = FlowGRPOPolicyAdapter(
             self.model.flow_model,
