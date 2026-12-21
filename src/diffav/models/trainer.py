@@ -650,7 +650,7 @@ class TrajectoryTrainer:
         self._counters.step = snapshot.step
         self._counters.epoch = snapshot.epoch
 
-    def _enforce_stability(self, total_loss: float, grad_norm: float) -> None:
+    def _enforce_stability(self, total_loss: float, grad_norm: float) -> bool:
         """Run the opifex stability policy after a step.
 
         Checks loss explosion, gradient explosion, and NaN via
@@ -664,9 +664,13 @@ class TrajectoryTrainer:
         Args:
             total_loss: Materialized scalar loss of the step.
             grad_norm: Materialized global gradient norm of the step.
+
+        Returns:
+            ``True`` when the step is stable (or stability recovery is
+            disabled), ``False`` after rolling back an unstable step.
         """
         if self._recovery is None:
-            return
+            return True
         is_stable, issue = self._recovery.check_training_stability(
             total_loss,
             [jnp.asarray(grad_norm)],
@@ -674,7 +678,7 @@ class TrajectoryTrainer:
         )
         if is_stable:
             self._recovery.update_stable_state(self._snapshot())
-            return
+            return True
         logger.warning(
             "Training instability '%s' at step %d; rolling back to last stable state",
             issue,
@@ -685,6 +689,7 @@ class TrajectoryTrainer:
             self._snapshot(),
         )
         self._restore(recovered)
+        return False
 
     def _measure_flops_if_due(
         self,
@@ -794,9 +799,12 @@ class TrajectoryTrainer:
             )
 
         step = self._counters.step
+        epoch = self._counters.epoch
         self._counters.step += 1
 
-        if self._checkpoint is not None:
+        is_stable = self._enforce_stability(loss_value, grad_norm)
+
+        if is_stable and self._checkpoint is not None:
             self._checkpoint.save_if_due(
                 self.model,
                 self._counters.step,
@@ -808,9 +816,9 @@ class TrajectoryTrainer:
 
         wall_clock = time.perf_counter() - start
 
-        metrics = TrainingMetrics(
+        return TrainingMetrics(
             step=step,
-            epoch=self._counters.epoch,
+            epoch=epoch,
             total_loss=loss_value,
             diffusion_loss=float(host_scalars["diffusion_loss"]),
             physics_loss=float(host_scalars["physics_loss"]),
@@ -824,8 +832,6 @@ class TrajectoryTrainer:
             has_nan=has_nan,
             profile=StepProfile(wall_clock_sec=wall_clock, flops_per_step=flops),
         )
-        self._enforce_stability(loss_value, grad_norm)
-        return metrics
 
     def _ensure_replicated_on_mesh(self, mesh: jax.sharding.Mesh) -> None:
         """Place model and optimizer NNX state onto ``mesh`` once per mesh."""

@@ -153,10 +153,15 @@ def idm_acceleration(
     b_comf = jnp.asarray(config.comfortable_deceleration, dtype=dtype)
 
     # Free-road term: when v0 == 0 (stop target), brake smoothly to rest.
+    # Double-where guards v_ratio**delta_exponent against singular d/dv at v <= 0
+    # when 0 < delta_exponent < 1.
     v_ratio = safe_divide(v, v0, fill_value=0.0)
+    pos_ratio = v_ratio > 0.0
+    safe_v_ratio = jnp.where(pos_ratio, v_ratio, jnp.asarray(1.0, dtype=dtype))
+    v_pow = jnp.where(pos_ratio, jnp.power(safe_v_ratio, config.delta_exponent), 0.0)
     free_term = jnp.where(
         v0 > 0.0,
-        a_max * (1.0 - jnp.power(v_ratio, config.delta_exponent)),
+        a_max * (1.0 - v_pow),
         -b_comf * jnp.tanh(v),
     )
 

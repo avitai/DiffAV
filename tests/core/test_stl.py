@@ -178,3 +178,16 @@ class TestSTLQuantitativeSemantics:
         np.testing.assert_allclose(
             np.asarray(grad_actual), np.asarray(grad_expected), rtol=1e-4, atol=1e-4
         )
+
+    @pytest.mark.parametrize("method", ["logsumexp", "softmax"])
+    def test_maxish_masked_negative_values_keep_grad_nan_free(self, method: ApproxMethod) -> None:
+        """Masked lanes never evaluate 0 * exp(+inf) = NaN in reverse-mode AD."""
+        vals = jnp.array([-20.0, -20.0, 0.0], dtype=jnp.float32)
+        mask = jnp.array([True, True, False])
+        out = maxish(vals, axis=-1, approx_method=method, temperature=10.0, mask=mask)
+        grad = jax.grad(
+            lambda x: maxish(x, axis=-1, approx_method=method, temperature=10.0, mask=mask)
+        )(vals)
+        assert bool(jnp.isfinite(out))
+        assert bool(jnp.all(jnp.isfinite(grad)))
+        assert float(grad[2]) == 0.0

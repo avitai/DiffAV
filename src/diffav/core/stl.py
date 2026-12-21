@@ -107,7 +107,11 @@ def maxish(
             zero,
         )
     )
-    exp_terms = jnp.where(is_finite, jnp.exp(scaled - shifted_max), zero)
+    exp_terms = jnp.where(
+        is_finite,
+        jnp.exp(jnp.where(is_finite, scaled - shifted_max, zero)),
+        zero,
+    )
     denom = jnp.sum(exp_terms, axis=axis)
     safe_denom = jnp.where(has_finite, denom, jnp.ones((), dtype=work_dtype))
 
