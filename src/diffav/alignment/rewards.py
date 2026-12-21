@@ -326,6 +326,27 @@ class SafetyReward:
         """
         return dict(self._components)
 
+    def __eq__(self, other: object) -> bool:
+        """Compare reward instances by their immutable configuration.
+
+        Args:
+            other: Object to compare against.
+
+        Returns:
+            ``True`` when ``other`` has the same type and equal ``config``.
+        """
+        if not isinstance(other, SafetyReward) or type(self) is not type(other):
+            return NotImplemented
+        return self.config == other.config
+
+    def __hash__(self) -> int:
+        """Hash by immutable configuration for JAX static-argument caching.
+
+        Returns:
+            Hash derived from the class and frozen configuration.
+        """
+        return hash((type(self), self.config))
+
     def __call__(
         self,
         samples: jax.Array,

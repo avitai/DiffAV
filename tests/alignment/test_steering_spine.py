@@ -150,6 +150,35 @@ class TestSampleAndScore:
         assert jnp.array_equal(first.trajectories, second.trajectories)
         assert jnp.array_equal(first.rewards, second.rewards)
 
+    def test_safety_reward_value_hashing_reuses_jit_cache(self) -> None:
+        """Fresh SafetyReward instances with equal config share one JAX static cache entry."""
+        from diffav.alignment.rewards import SafetyReward, SafetyRewardConfig
+
+        cfg_a = SafetyRewardConfig(collision_weight=2.0)
+        cfg_b = SafetyRewardConfig(collision_weight=2.0)
+        cfg_c = SafetyRewardConfig(collision_weight=3.0)
+        r_a = SafetyReward(cfg_a)
+        r_b = SafetyReward(cfg_b)
+        r_c = SafetyReward(cfg_c)
+
+        assert r_a == r_b
+        assert hash(r_a) == hash(r_b)
+        assert r_a != r_c
+
+        traces = 0
+
+        def _score(trajs: jax.Array, *, reward: SafetyReward) -> jax.Array:
+            nonlocal traces
+            traces += 1
+            return reward(trajs)
+
+        jitted = jax.jit(_score, static_argnames=("reward",))
+        trajs = jnp.zeros((2, NUM_AGENTS, FUTURE_STEPS, 4), dtype=jnp.float32)
+        out_a = jitted(trajs, reward=r_a)
+        out_b = jitted(trajs, reward=r_b)
+        assert traces == 1
+        assert jnp.array_equal(out_a, out_b)
+
     def test_too_few_candidates_raises(
         self, small_diffusion_model: TrajectoryDiffusionModel
     ) -> None:

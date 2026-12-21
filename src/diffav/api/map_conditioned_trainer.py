@@ -5,7 +5,7 @@ exponential moving average of the parameters, periodic held-out validation, and
 the caller's checkpointing. The loop is house-style: a jitted step over
 ``(model, optimizer, ema, batch)`` with ``nnx.value_and_grad``,
 ``optimizer.update``, and :meth:`flax.nnx.EMA.update` fused inside ``nnx.jit``;
-and validation runs against the smoothed weights via ``nnx.view(ema.apply_to(model))``.
+and validation runs against the smoothed weights via ``inference_view(ema.apply_to(model))``.
 Validation is an injected callback, so this module does not depend on the evaluation
 layer.
 

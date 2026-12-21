@@ -698,6 +698,34 @@ class TestStabilityPolicy:
         )
         assert all(leaves_equal)
 
+    def test_unstable_checkpoint_step_rolls_back_without_persisting_exploded_weights(
+        self, tmp_path: object
+    ) -> None:
+        """An exploding step at a checkpoint interval rolls back without writing to disk."""
+        config = TrainerConfig(
+            checkpoint_config=CheckpointConfig(
+                checkpoint_dir=str(tmp_path),
+                save_interval_steps=2,
+            )
+        )
+        with TrajectoryTrainer(_make_model(), config) as trainer:
+            traj, ctx = _sample_data()
+            trainer.train_step(traj, ctx, key=jax.random.key(0))
+            assert trainer.checkpoint_manager is not None
+            assert trainer.checkpoint_manager.latest_step() is None
+
+            assert trainer.recovery_manager is not None
+            orig_threshold = trainer.recovery_manager.loss_explosion_threshold
+            trainer.recovery_manager.loss_explosion_threshold = 1e-12
+            trainer.train_step(traj, ctx, key=jax.random.key(1))
+            # Step 2 would have hit save_interval_steps=2, but instability rolled back first.
+            assert trainer.checkpoint_manager.latest_step() is None
+
+            # A subsequent stable step reaches step 2 cleanly and persists the healthy checkpoint.
+            trainer.recovery_manager.loss_explosion_threshold = orig_threshold
+            trainer.train_step(traj, ctx, key=jax.random.key(2))
+            assert trainer.checkpoint_manager.latest_step() == 2
+
     def test_nan_detection_true_keeps_params_finite(self) -> None:
         """With nan_detection on, a NaN batch zeroes gradients (params stay finite)."""
         trainer = TrajectoryTrainer(

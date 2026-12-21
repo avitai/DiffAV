@@ -197,6 +197,18 @@ class TestIDMRoutePlanner:
         )(obs.ego_state)
         assert bool(jnp.all(jnp.isfinite(grad_ego)))
 
+    @pytest.mark.parametrize("speed", [0.0, -1.0])
+    def test_idm_grad_finite_at_nonpositive_speed_with_fractional_delta(self, speed: float) -> None:
+        """Fractional delta_exponent (< 1) keeps IDM ego gradients finite at v <= 0."""
+        from diffav.planners.idm import idm_acceleration
+
+        cfg = IDMConfig(delta_exponent=0.5, target_speed=15.0)
+        ego = jnp.array([0.0, 0.0, 0.0, speed], dtype=jnp.float32)
+        agents = jnp.zeros((1, 4), dtype=jnp.float32)
+        valid = jnp.zeros((1,), dtype=bool)
+        grad_ego = jax.grad(lambda e: idm_acceleration(e, agents, valid, config=cfg))(ego)
+        assert bool(jnp.all(jnp.isfinite(grad_ego)))
+
 
 class TestPDMClosedPlanner:
     """Pure-JAX PDM-Closed candidate-set scoring planner."""
