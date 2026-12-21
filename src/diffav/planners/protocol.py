@@ -242,8 +242,10 @@ def pure_pursuit_steering(
 
     # Prefer valid waypoints ahead of ego closest to lookahead_distance.
     ahead = valid & (local_x > 0.0)
-    score = jnp.where(ahead, jnp.abs(dists - lookahead_distance), jnp.inf)
-    fallback_score = jnp.where(valid, jnp.abs(dists - lookahead_distance), jnp.inf)
+    raw_score = jnp.abs(dists - lookahead_distance)
+    invalid_score = jnp.max(jnp.where(valid, raw_score, zero)) + jnp.asarray(1.0, dtype=dtype)
+    score = jnp.where(ahead, raw_score, invalid_score)
+    fallback_score = jnp.where(valid, raw_score, invalid_score)
     use_ahead = jnp.any(ahead)
     idx = jnp.argmin(jnp.where(use_ahead, score, fallback_score))
 

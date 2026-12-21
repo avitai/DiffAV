@@ -19,6 +19,7 @@ import jax
 import jax.numpy as jnp
 from calibrax.metrics.functional.classification import average_precision
 from substrax.math import safe_norm
+from substrax.solver import nan_when_false
 
 from diffav.core.constants import WOSAC_2025_KINEMATIC_ENVELOPE
 from diffav.core.geometry import RoadEdges, signed_distances_to_road_edges
@@ -192,7 +193,7 @@ def benchmark_min_ade(
     active = jnp.stack(horizon_active)
     active_count = jnp.sum(active.astype(dtype))
     active_sum = jnp.sum(jnp.where(active, mins, 0.0))
-    return jnp.where(active_count > 0.0, active_sum / jnp.maximum(active_count, 1.0), jnp.nan)
+    return nan_when_false(active_count > 0.0, active_sum / jnp.maximum(active_count, 1.0))
 
 
 def min_fde(pred_k: jax.Array, gt: jax.Array, valid: jax.Array) -> jax.Array:
@@ -543,7 +544,8 @@ def _jit_sim_agent_metrics(
         pos_j = rollout_xy[jnp.newaxis, :, :, :]  # (1, N, T, 2)
         pairwise = safe_norm(pos_i - pos_j, axis=-1)  # (N, N, T)
         eye = jnp.eye(num_agents, dtype=bool)[:, :, jnp.newaxis]
-        pairwise_masked = jnp.where(eye, jnp.full_like(pairwise, jnp.inf), pairwise)
+        invalid_dist = jnp.maximum(jnp.max(pairwise), collision_threshold) + 1.0
+        pairwise_masked = jnp.where(eye, invalid_dist, pairwise)
         nearest = jnp.min(pairwise_masked, axis=1)  # (N, T)
         return jnp.mean((nearest < collision_threshold).astype(jnp.float32))
 

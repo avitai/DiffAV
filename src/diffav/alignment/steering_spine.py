@@ -23,6 +23,7 @@ from artifex.generative_models.core.sampling.inference import inference_view
 from calibrax.statistics.ranks import decimal_fraction, midranks, screening_cutoff_count
 from flax import nnx
 from substrax.math import safe_norm
+from substrax.solver import nan_when_false
 
 from diffav.alignment.rewards import compute_scenario_reward, SafetyReward
 from diffav.core.geometry import (
@@ -83,12 +84,13 @@ def _rank01(values: jax.Array, *, mask: jax.Array | None = None) -> jax.Array:
 
     included = ~jnp.isnan(ranks)
     n_valid = jnp.sum(included).astype(ranks.dtype)
+    safe_ranks = jnp.where(included, ranks, jnp.ones((), dtype=ranks.dtype))
     normalized = jnp.where(
         n_valid > 1.0,
-        (ranks - 1.0) / jnp.maximum(n_valid - 1.0, 1.0),
+        (safe_ranks - 1.0) / jnp.maximum(n_valid - 1.0, 1.0),
         jnp.asarray(0.5, dtype=ranks.dtype),
     )
-    return jnp.where(included, normalized, jnp.nan)
+    return nan_when_false(included, normalized)
 
 
 def candidate_offroad_fractions(

@@ -25,6 +25,7 @@ from dataclasses import dataclass
 import jax
 import jax.numpy as jnp
 from substrax.math import safe_divide, safe_norm, safe_sqrt
+from substrax.solver import nan_when_false
 
 from diffav.core.constants import (
     EXTREMELY_LARGE_DISTANCE,
@@ -399,7 +400,9 @@ def _nearest_lane_for_points(
         t_clamped = jnp.clip(proj, 0.0, 1.0)
         closest = p0 + t_clamped[..., jnp.newaxis] * seg_vec
         dist_sq = jnp.sum((pt[jnp.newaxis, jnp.newaxis, :] - closest) ** 2, axis=-1)
-        dist_sq = jnp.where(seg_valid, dist_sq, jnp.inf)
+        safe_dist_sq = jnp.where(seg_valid, dist_sq, 0.0)
+        invalid_dist_sq = jnp.max(safe_dist_sq) + 1.0
+        dist_sq = jnp.where(seg_valid, dist_sq, invalid_dist_sq)
         per_lane_sq = jnp.min(dist_sq, axis=-1)  # (L,)
         lane_idx = jnp.argmin(per_lane_sq, axis=-1)
         min_dist = safe_sqrt(jnp.maximum(jnp.min(per_lane_sq, axis=-1), 0.0))
@@ -637,7 +640,7 @@ def _masked_mean(values: jax.Array, validity: jax.Array) -> jax.Array:
     valid_bool = jnp.asarray(validity).astype(bool)
     count = jnp.sum(valid_bool.astype(jnp.float32))
     total = jnp.sum(jnp.where(valid_bool, values, 0.0))
-    return jnp.where(count > 0.0, total / jnp.maximum(count, 1.0), jnp.asarray(jnp.nan))
+    return nan_when_false(count > 0.0, total / jnp.maximum(count, 1.0))
 
 
 def _aggregate_metametric_scores(

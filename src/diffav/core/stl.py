@@ -14,9 +14,33 @@ from typing import Literal, Protocol
 
 import jax
 import jax.numpy as jnp
+from substrax.solver import nan_when_false
 
 
 ApproxMethod = Literal["true", "logsumexp", "softmax"]
+
+
+def _signed_inf_when(
+    condition: jax.Array,
+    fallback: jax.Array,
+    *,
+    sign: float,
+) -> jax.Array:
+    """Emit ``sign * inf`` where ``condition`` holds without materializing eager ``inf``."""
+    dtype = fallback.dtype
+    zero = jnp.zeros((), dtype=dtype)
+    one = jnp.ones((), dtype=dtype)
+    denom = jnp.where(condition, zero, one)
+    return jnp.where(condition, jnp.asarray(sign, dtype=dtype) / denom, fallback)
+
+
+def _strict_lower_floor(values: jax.Array, *, axis: int) -> jax.Array:
+    """Return a stop-gradient finite floor strictly below every entry along ``axis``."""
+    dtype = values.dtype
+    one = jnp.ones((), dtype=dtype)
+    min_val = jnp.min(values, axis=axis, keepdims=True)
+    margin = jnp.maximum(jnp.abs(min_val) * jnp.asarray(1e-6, dtype=dtype), one)
+    return jax.lax.stop_gradient(min_val - margin)
 
 
 def _validate_interval(interval: tuple[int, int] | None) -> None:
@@ -78,8 +102,8 @@ def maxish(
         else jnp.broadcast_to(mask.astype(bool), vals.shape)
     )
     is_nan = active & jnp.isnan(vals)
-    is_pos_inf = active & jnp.isposinf(vals)
     is_finite = active & jnp.isfinite(vals)
+    is_pos_inf = active & (~is_finite) & (~is_nan) & (vals > 0.0)
     has_nan = jnp.any(is_nan, axis=axis)
     has_pos_inf = jnp.any(is_pos_inf, axis=axis)
     has_finite = jnp.any(is_finite, axis=axis)
@@ -89,21 +113,26 @@ def maxish(
     # substituted with 0.0 before arithmetic so 0 * (-inf) never produces NaN
     # values or NaN gradients in nested formulas (e.g. Or(Eventually, Always)).
     zero = jnp.zeros((), dtype=work_dtype)
-    pos_inf = jnp.asarray(jnp.inf, dtype=work_dtype)
-    neg_inf = jnp.asarray(-jnp.inf, dtype=work_dtype)
+    one = jnp.ones((), dtype=work_dtype)
     safe_vals = jnp.where(is_finite, vals, zero)
 
     if approx_method == "true":
-        safe_for_max = jnp.where(has_finite_kd, jnp.where(is_finite, safe_vals, neg_inf), zero)
+        floor = _strict_lower_floor(safe_vals, axis=axis)
+        safe_for_max = jnp.where(has_finite_kd, jnp.where(is_finite, safe_vals, floor), zero)
         raw = jnp.max(safe_for_max, axis=axis)
-        out = jnp.where(has_pos_inf, pos_inf, jnp.where(has_finite, raw, neg_inf))
-        return jnp.where(has_nan, jnp.asarray(jnp.nan, dtype=work_dtype), out)
+        out = _signed_inf_when(
+            has_pos_inf,
+            _signed_inf_when(~has_finite, raw, sign=-1.0),
+            sign=1.0,
+        )
+        return nan_when_false(~has_nan, out)
 
     scaled = temperature * safe_vals
+    scaled_floor = _strict_lower_floor(scaled, axis=axis)
     shifted_max = jax.lax.stop_gradient(
         jnp.where(
             has_finite_kd,
-            jnp.max(jnp.where(is_finite, scaled, neg_inf), axis=axis, keepdims=True),
+            jnp.max(jnp.where(is_finite, scaled, scaled_floor), axis=axis, keepdims=True),
             zero,
         )
     )
@@ -113,14 +142,18 @@ def maxish(
         zero,
     )
     denom = jnp.sum(exp_terms, axis=axis)
-    safe_denom = jnp.where(has_finite, denom, jnp.ones((), dtype=work_dtype))
+    safe_denom = jnp.where(has_finite, denom, one)
 
     if approx_method == "logsumexp":
         reduced = (jnp.squeeze(shifted_max, axis=axis) + jnp.log(safe_denom)) / temperature
     else:
         reduced = jnp.sum(exp_terms * safe_vals, axis=axis) / safe_denom
-    out = jnp.where(has_pos_inf, pos_inf, jnp.where(has_finite, reduced, neg_inf))
-    return jnp.where(has_nan, jnp.asarray(jnp.nan, dtype=work_dtype), out)
+    out = _signed_inf_when(
+        has_pos_inf,
+        _signed_inf_when(~has_finite, reduced, sign=-1.0),
+        sign=1.0,
+    )
+    return nan_when_false(~has_nan, out)
 
 
 def minish(
@@ -360,8 +393,8 @@ def _prefix_minish_matrix(
     active = jnp.broadcast_to(tri, u_grid.shape)
 
     is_nan = active & jnp.isnan(u_grid)
-    is_pos_inf = active & jnp.isposinf(u_grid)
     is_finite = active & jnp.isfinite(u_grid)
+    is_pos_inf = active & (~is_finite) & (~is_nan) & (u_grid > 0.0)
 
     has_nan = jax.lax.associative_scan(jnp.logical_or, is_nan, axis=-1)
     has_pos_inf = jax.lax.associative_scan(jnp.logical_or, is_pos_inf, axis=-1)
@@ -369,46 +402,50 @@ def _prefix_minish_matrix(
 
     zero = jnp.zeros((), dtype=work_dtype)
     one = jnp.ones((), dtype=work_dtype)
-    pos_inf = jnp.asarray(jnp.inf, dtype=work_dtype)
-    neg_inf = jnp.asarray(-jnp.inf, dtype=work_dtype)
     safe_u = jnp.where(is_finite, u_grid, zero)
 
     if approx_method == "true":
-        raw = jax.lax.associative_scan(jnp.maximum, jnp.where(is_finite, safe_u, neg_inf), axis=-1)
-        out = jnp.where(has_pos_inf, pos_inf, jnp.where(has_finite, raw, neg_inf))
-        return -jnp.where(has_nan, jnp.asarray(jnp.nan, dtype=work_dtype), out)
+        floor_u = _strict_lower_floor(safe_u, axis=-1)
+        raw = jax.lax.associative_scan(jnp.maximum, jnp.where(is_finite, safe_u, floor_u), axis=-1)
+        out = _signed_inf_when(
+            has_pos_inf,
+            _signed_inf_when(active & (~has_finite), raw, sign=-1.0),
+            sign=1.0,
+        )
+        return -nan_when_false(~has_nan, out)
 
     scaled = temperature * safe_u
-    m0 = jax.lax.stop_gradient(jnp.where(is_finite, scaled, neg_inf))
-    m0_safe = jnp.where(is_finite, m0, zero)
-    w0 = jnp.where(is_finite, jnp.exp(scaled - m0_safe), zero)
+    m0 = jax.lax.stop_gradient(jnp.where(is_finite, scaled, zero))
+    w0 = jnp.where(is_finite, jnp.exp(jnp.where(is_finite, scaled - m0, zero)), zero)
     wu0 = w0 * safe_u
 
     def _combine(
-        left: tuple[jax.Array, jax.Array, jax.Array],
-        right: tuple[jax.Array, jax.Array, jax.Array],
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Associative online-softmax monoid over shifted ``(max, sum_w, sum_wu)``."""
-        m1, w1, wu1 = left
-        m2, w2, wu2 = right
-        m = jnp.maximum(m1, m2)
-        m_safe = jnp.where(jnp.isfinite(m), m, zero)
-        e1 = jnp.where(
-            jnp.isfinite(m1), jnp.exp(jnp.where(jnp.isfinite(m1), m1 - m_safe, zero)), zero
-        )
-        e2 = jnp.where(
-            jnp.isfinite(m2), jnp.exp(jnp.where(jnp.isfinite(m2), m2 - m_safe, zero)), zero
-        )
-        return m, w1 * e1 + w2 * e2, wu1 * e1 + wu2 * e2
+        left: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+        right: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        """Associative online-softmax monoid over ``(valid, max, sum_w, sum_wu)``."""
+        v1, m1, w1, wu1 = left
+        v2, m2, w2, wu2 = right
+        v = v1 | v2
+        m = jnp.where(v1 & v2, jnp.maximum(m1, m2), jnp.where(v1, m1, m2))
+        e1 = jnp.where(v1, jnp.exp(jnp.where(v1, m1 - m, zero)), zero)
+        e2 = jnp.where(v2, jnp.exp(jnp.where(v2, m2 - m, zero)), zero)
+        return v, m, w1 * e1 + w2 * e2, wu1 * e1 + wu2 * e2
 
-    m_scan, w_scan, wu_scan = jax.lax.associative_scan(_combine, (m0, w0, wu0), axis=-1)
+    _, m_scan, w_scan, wu_scan = jax.lax.associative_scan(
+        _combine, (is_finite, m0, w0, wu0), axis=-1
+    )
     safe_w = jnp.where(has_finite, w_scan, one)
     if approx_method == "logsumexp":
         reduced = (jnp.where(has_finite, m_scan, zero) + jnp.log(safe_w)) / temperature
     else:
         reduced = wu_scan / safe_w
-    out = jnp.where(has_pos_inf, pos_inf, jnp.where(has_finite, reduced, neg_inf))
-    return -jnp.where(has_nan, jnp.asarray(jnp.nan, dtype=work_dtype), out)
+    out = _signed_inf_when(
+        has_pos_inf,
+        _signed_inf_when(active & (~has_finite), reduced, sign=-1.0),
+        sign=1.0,
+    )
+    return -nan_when_false(~has_nan, out)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

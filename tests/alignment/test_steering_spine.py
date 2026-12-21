@@ -194,6 +194,24 @@ class TestSampleAndScore:
                 key=jax.random.key(0),
             )
 
+    def test_rank01_debug_nans_safe_on_valid_and_masked_inputs(self) -> None:
+        """_rank01 emits no eager NaN on all-valid inputs and guards masked division."""
+        from diffav.alignment.steering_spine import (
+            _rank01,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        vals = jnp.array([1.0, 2.0, 3.0], dtype=jnp.float32)
+        all_valid = jnp.array([True, True, True])
+        with jax.debug_nans(True):
+            ranks_all = jax.jit(_rank01)(vals, mask=all_valid)
+        assert bool(jnp.all(jnp.isfinite(ranks_all)))
+
+        partial_mask = jnp.array([True, False, True])
+        ranks_partial = jax.jit(_rank01)(vals, mask=partial_mask)
+        assert bool(jnp.isfinite(ranks_partial[0]))
+        assert bool(jnp.isnan(ranks_partial[1]))
+        assert bool(jnp.isfinite(ranks_partial[2]))
+
 
 class TestBuildSteeringPairs:
     def test_chosen_outranks_rejected(self) -> None:

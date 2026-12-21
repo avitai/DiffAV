@@ -299,7 +299,7 @@ def smooth_se2_trajectory(
         problem = _build_dense_problem(t_ref, unary_w, zero_delta, cfg, lower, upper)
 
     eps = float(jnp.finfo(dtype).eps)
-    tol = max(1e-8, eps**0.5)
+    tol = max(100.0 * eps, 1e-12)
     method = LevenbergMarquardt(
         max_iterations=cfg.max_iterations,
         gtol=tol,
