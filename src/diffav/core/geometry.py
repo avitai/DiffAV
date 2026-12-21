@@ -502,6 +502,8 @@ def mean_offroad_penalty(
     positions: jax.Array,
     road_edges: RoadEdges,
     valid_mask: jax.Array | None = None,
+    *,
+    chunk_size: int | None = None,
 ) -> jax.Array:
     """Mean squared hinge on the signed distance to road edges.
 
@@ -518,16 +520,18 @@ def mean_offroad_penalty(
             Masked entries are zero-substituted before distance evaluation
             (double-where) so padded ``NaN`` positions never leak ``NaN``
             gradients into valid entries.
+        chunk_size: Optional polyline-chunk size forwarded to
+            :func:`signed_distances_to_road_edges` to bound peak memory.
 
     Returns:
         Scalar mean penalty over all valid positions.
     """
     if valid_mask is None:
-        signed = signed_distances_to_road_edges(positions, road_edges)
+        signed = signed_distances_to_road_edges(positions, road_edges, chunk_size=chunk_size)
         return jnp.mean(jnp.maximum(signed, 0.0) ** 2)
     mask = jnp.asarray(valid_mask, dtype=bool)
     safe_positions = jnp.where(mask[..., jnp.newaxis], positions, 0.0)
-    signed = signed_distances_to_road_edges(safe_positions, road_edges)
+    signed = signed_distances_to_road_edges(safe_positions, road_edges, chunk_size=chunk_size)
     mask_flat = mask.reshape(-1)
     penalties = jnp.where(mask_flat, jnp.maximum(signed, 0.0) ** 2, 0.0)
     denom = jnp.maximum(jnp.sum(mask_flat.astype(penalties.dtype)), 1.0)

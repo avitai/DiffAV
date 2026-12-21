@@ -16,9 +16,9 @@ from opifex.core.physics.losses import AdaptiveWeightScheduler
 
 from diffav.core.config import validate_positive
 from diffav.core.geometry import (
+    mean_offroad_penalty,
     pairwise_collision_penalty,
     RoadEdges,
-    signed_distances_to_road_edges,
 )
 from diffav.core.types import PhysicsScheduleType
 from diffav.physics.kinematics import BicycleModelConfig, BicycleModelConstraint
@@ -251,19 +251,12 @@ class DiffAVPhysicsLoss:
         if road_edges is None:
             return jnp.array(0.0)
 
-        positions = trajectories[:, :, :2]
-        if valid_mask is not None:
-            step_bool = valid_mask.astype(bool)
-            positions = jnp.where(step_bool[:, :, jnp.newaxis], positions, 0.0)
-        signed = signed_distances_to_road_edges(
-            positions, road_edges, chunk_size=self.config.offroad_chunk_size
+        return mean_offroad_penalty(
+            trajectories[:, :, :2],
+            road_edges,
+            valid_mask=valid_mask,
+            chunk_size=self.config.offroad_chunk_size,
         )
-        penalty = jnp.maximum(signed, 0.0) ** 2
-        if valid_mask is None:
-            return jnp.mean(penalty)
-        mask_bool = valid_mask.reshape(-1).astype(bool)
-        mask = mask_bool.astype(penalty.dtype)
-        return jnp.sum(jnp.where(mask_bool, penalty, 0.0)) / jnp.maximum(jnp.sum(mask), 1.0)
 
     def _compute_momentum_loss(
         self,

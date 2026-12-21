@@ -40,6 +40,7 @@ from substrax.math import safe_divide, safe_norm
 
 from diffav.core.config import validate_positive
 from diffav.core.constants import LIDAR_HIT_WEIGHT_THRESHOLD_FACTOR
+from diffav.sensor._transmittance import beer_lambert_weights
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -259,16 +260,7 @@ class LiDARRayCaster:
         # absorption profile is invariant to num_steps.
         step_size = cfg.max_range / (cfg.num_steps - 1) if cfg.num_steps > 1 else cfg.max_range
         optical_depth_step = jnp.clip(densities, 0.0, None) * step_size
-        alpha = -jnp.expm1(-optical_depth_step)
-        exclusive_depth = jnp.concatenate(
-            [
-                jnp.zeros((n_beams, 1), dtype=optical_depth_step.dtype),
-                jnp.cumsum(optical_depth_step[:, :-1], axis=1),
-            ],
-            axis=1,
-        )
-        transmittance = jnp.exp(-exclusive_depth)  # (B, S), strictly in (0, 1]
-        weights = alpha * transmittance  # (B, S)
+        weights = beer_lambert_weights(optical_depth_step)  # (B, S)
 
         weights_sum = jnp.sum(weights, axis=1, keepdims=True)
         weights_norm = safe_divide(weights, weights_sum)  # (B, S)
