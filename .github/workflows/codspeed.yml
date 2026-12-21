@@ -16,7 +16,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: avitai/substrax/.github/workflows/codspeed.yml@7e4073fad0d00b5db71aae2d39a81c83f8e80727
+    uses: avitai/substrax/.github/workflows/codspeed.yml@c085aa3ba397546bee6bcec9bd14f001a8b59360
     with:
       benchmarks: tests/benchmarks/test_core_microbenchmarks.py
       sync-args: --extra test --extra performance
