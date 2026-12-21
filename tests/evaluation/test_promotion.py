@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 from calibrax.analysis import pareto_nondominated_indices
+from calibrax.statistics.bootstrap import bootstrap_p_value
 from calibrax.statistics.noninferiority import PromotionDecision
+from substrax.testing.accuracy import assert_forward_error
 
 from diffav.evaluation.promotion import (
     BinaryGuardrailSpec,
@@ -260,6 +263,70 @@ class TestEvaluateCandidatePromotion:
             1e-3, rel=1e-5
         )
         assert report.policy.decision == PromotionDecision.PROMOTE
+
+    def test_bca_p_values_delegate_to_calibrax_bca_inversion(self) -> None:
+        """BCa promotion p-values invert the BCa CI directly via calibrax.bootstrap_p_value."""
+        rng = np.random.default_rng(7)
+        base = np.zeros(80, dtype=np.float64)
+        # Right-skewed positive differences so BCa bias/acceleration differs from raw percentile.
+        diffs_64 = rng.exponential(scale=0.1, size=80) - 0.03
+        cand = base + diffs_64
+        key = jax.random.key(17)
+        margin = 0.01
+        alpha = 0.05
+        report = evaluate_candidate_promotion(
+            binary_metrics={},
+            continuous_metrics={
+                "skewed_score": (
+                    ContinuousMetricSpec(
+                        name="skewed_score",
+                        margin=margin,
+                        alpha=alpha,
+                        higher_is_better=True,
+                        num_resamples=600,
+                        bootstrap_method="bca",
+                    ),
+                    cand,
+                    base,
+                )
+            },
+            key=key,
+            alpha_promote=alpha,
+        )
+        res = report.continuous_results["skewed_score"]
+        diffs_f32 = jnp.asarray(diffs_64, dtype=jnp.float32)
+        step_key = jax.random.fold_in(key, 0)
+        expected_ni = bootstrap_p_value(
+            jnp.mean,
+            diffs_f32,
+            null_value=-margin,
+            key=step_key,
+            alternative="greater",
+            num_resamples=600,
+            method="bca",
+        )
+        expected_reg = bootstrap_p_value(
+            jnp.mean,
+            diffs_f32,
+            null_value=0.0,
+            key=step_key,
+            alternative="less",
+            num_resamples=600,
+            method="bca",
+        )
+        assert_forward_error(
+            jnp.asarray(res.p_value, dtype=jnp.float32),
+            expected_ni,
+            condition=1.0,
+            what="BCa non-inferiority p-value matches calibrax bootstrap_p_value",
+        )
+        assert_forward_error(
+            jnp.asarray(res.regression_p_value, dtype=jnp.float32),
+            expected_reg,
+            condition=1.0,
+            what="BCa regression p-value matches calibrax bootstrap_p_value",
+        )
+        assert (float(res.interval.lower) > -margin) == (res.p_value <= alpha)
 
 
 class TestParetoNondominatedIndices:

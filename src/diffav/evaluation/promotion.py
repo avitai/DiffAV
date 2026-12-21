@@ -3,7 +3,8 @@
 Composes ``calibrax.statistics.noninferiority`` (Tango paired non-inferiority,
 Berger's 1982 Intersection-Union Test for promotion, Holm's 1979 FWER step-down
 for rollback) and ``calibrax.statistics.bootstrap`` (i.i.d. and block bootstrap
-intervals) to gate model, soup, and planner promotions without ad-hoc thresholds.
+intervals and CI-inverted p-values) to gate model, soup, and planner promotions
+without ad-hoc thresholds.
 """
 
 from __future__ import annotations
@@ -16,7 +17,12 @@ from typing import Literal
 import jax
 import jax.numpy as jnp
 import numpy as np
-from calibrax.statistics.bootstrap import bootstrap_interval, BootstrapInterval, DEFAULT_RESAMPLES
+from calibrax.statistics.bootstrap import (
+    bootstrap_interval,
+    bootstrap_p_value,
+    BootstrapInterval,
+    DEFAULT_RESAMPLES,
+)
 from calibrax.statistics.noninferiority import (
     evaluate_promotion_policy,
     PopulationMetricOutcome,
@@ -281,10 +287,34 @@ def _evaluate_continuous_metric(
         block_length=spec.block_length,
         block_method=spec.block_method,
     )
-    samples = np.asarray(interval.samples, dtype=np.float64)
-    num_samples = samples.shape[0]
-    ni_p_value = float((1 + int(np.sum(samples <= -spec.margin))) / (num_samples + 1))
-    reg_p_value = float((1 + int(np.sum(samples >= 0.0))) / (num_samples + 1))
+    ni_p_value = float(
+        bootstrap_p_value(
+            jnp.mean,
+            diffs,
+            null_value=-spec.margin,
+            key=key,
+            alternative="greater",
+            num_resamples=spec.num_resamples,
+            batch_size=spec.batch_size,
+            method=effective_method,
+            block_length=spec.block_length,
+            block_method=spec.block_method,
+        )
+    )
+    reg_p_value = float(
+        bootstrap_p_value(
+            jnp.mean,
+            diffs,
+            null_value=0.0,
+            key=key,
+            alternative="less",
+            num_resamples=spec.num_resamples,
+            batch_size=spec.batch_size,
+            method=effective_method,
+            block_length=spec.block_length,
+            block_method=spec.block_method,
+        )
+    )
     passed_ni = float(interval.lower) > -spec.margin and ni_p_value <= spec.alpha
 
     evaluation = ContinuousMetricEvaluation(
