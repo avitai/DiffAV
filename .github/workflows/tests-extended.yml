@@ -9,14 +9,29 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: tests-extended-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  main_moved:
+    name: Main moved since the last green night
+    runs-on: ubuntu-slim
+    outputs:
+      unchanged: ${{ steps.compare.outputs.unchanged }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - id: compare
+        uses: avitai/substrax/.github/actions/main-moved@c085aa3ba397546bee6bcec9bd14f001a8b59360
+        with:
+          workflow: tests-extended.yml
+
   full-suite:
     name: Full Suite (shard ${{ matrix.group }}/4)
+    needs: main_moved
+    if: needs.main_moved.outputs.unchanged != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -30,6 +45,7 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
+          version: "0.13.4"
           prune-cache: true
           enable-cache: true
           cache-suffix: "extended"
@@ -63,7 +79,7 @@ jobs:
   coverage:
     name: Combined Coverage Gate
     needs: full-suite
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 15
 
     steps:
@@ -72,12 +88,8 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
-          prune-cache: true
-          enable-cache: true
-          cache-suffix: "extended"
-
-      - name: Install dependencies
-        run: uv sync --locked --extra dev --extra test --extra wod
+          version: "0.13.4"
+          enable-cache: false
 
       - name: Download shard coverage files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -88,9 +100,9 @@ jobs:
 
       - name: Combine coverage and enforce floor
         run: |
-          uv run --no-sync coverage combine shards
-          uv run --no-sync coverage html
-          uv run --no-sync coverage report --show-missing --fail-under=94
+          uvx --from "coverage[toml]>=7" coverage combine shards
+          uvx --from "coverage[toml]>=7" coverage html
+          uvx --from "coverage[toml]>=7" coverage report --show-missing --fail-under=94
 
       - name: Upload coverage report
         if: always()
