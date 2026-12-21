@@ -27,6 +27,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Pin Avitai foundation dependencies to `substrax>=0.1.47,<0.1.48`,
+  `calibrax>=0.1.35,<0.1.36`, `datarax>=0.1.23,<0.1.24`,
+  `avitai-artifex>=0.1.25,<0.1.26`, and `opifex>=0.2.28,<0.2.29` (inheriting
+  cancellation-free pure-`float32` cosine noise schedules and `orbax-checkpoint`
+  `0.12.13`), and delegate continuous promotion non-inferiority and regression
+  p-values in `diffav.evaluation.promotion` to
+  `calibrax.statistics.bootstrap.bootstrap_p_value` for exact BCa and percentile
+  CI/p-value duality.
 - Deduplicate Beer-Lambert volume-rendering transmittance quadrature into shared
   `diffav.sensor._transmittance.beer_lambert_weights` for `LiDARRayCaster` and
   `NeRFRenderer`, add `chunk_size` to `diffav.core.geometry.mean_offroad_penalty`
