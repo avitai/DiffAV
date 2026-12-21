@@ -193,10 +193,31 @@ class TestSTLQuantitativeSemantics:
         """Masked lanes never evaluate 0 * exp(+inf) = NaN in reverse-mode AD."""
         vals = jnp.array([-20.0, -20.0, 0.0], dtype=jnp.float32)
         mask = jnp.array([True, True, False])
-        out = maxish(vals, axis=-1, approx_method=method, temperature=10.0, mask=mask)
-        grad = jax.grad(
-            lambda x: maxish(x, axis=-1, approx_method=method, temperature=10.0, mask=mask)
-        )(vals)
+        with jax.debug_nans(True), jax.debug_infs(True):
+            out = maxish(vals, axis=-1, approx_method=method, temperature=10.0, mask=mask)
+            grad = jax.grad(
+                lambda x: maxish(x, axis=-1, approx_method=method, temperature=10.0, mask=mask)
+            )(vals)
         assert bool(jnp.isfinite(out))
         assert bool(jnp.all(jnp.isfinite(grad)))
         assert float(grad[2]) == 0.0
+
+    @pytest.mark.parametrize("method", ["true", "logsumexp", "softmax"])
+    def test_stl_operators_run_cleanly_under_debug_nans_and_debug_infs(
+        self, method: ApproxMethod
+    ) -> None:
+        """Finite masked maxish, minish, and Until materialize no eager NaN or Inf."""
+        sig = jnp.array([[1.0, -0.5, 0.2, 0.8], [0.3, 0.6, -0.2, 0.9]], dtype=jnp.float32)
+        mask = jnp.array([[True, True, True, False], [True, False, True, True]])
+        formula = Until(
+            left=Predicate(fn=lambda s: s[:, 0]),
+            right=Predicate(fn=lambda s: s[:, 1]),
+            interval=(0, 2),
+        )
+        with jax.debug_nans(True), jax.debug_infs(True):
+            mx = maxish(sig, axis=-1, approx_method=method, temperature=5.0, mask=mask)
+            mn = minish(sig, axis=-1, approx_method=method, temperature=5.0, mask=mask)
+            rob = formula.robustness(sig.T, approx_method=method, temperature=5.0)
+        assert bool(jnp.all(jnp.isfinite(mx)))
+        assert bool(jnp.all(jnp.isfinite(mn)))
+        assert bool(jnp.all(jnp.isfinite(rob)))

@@ -19,6 +19,7 @@ from typing import Any, Protocol, runtime_checkable
 import jax
 import jax.numpy as jnp
 from flax import nnx
+from substrax.solver import nan_when_false
 
 from diffav.core.geometry import RoadEdges
 from diffav.core.types import TrajectoryPrediction
@@ -151,10 +152,9 @@ def _scene_metrics(
     score_mask = jnp.any(valid, axis=-1) & tracks_to_predict & jnp.isfinite(per_agent_min_ade)
     score_count = jnp.sum(score_mask.astype(per_agent_min_ade.dtype))
     safe_agent_min_ade = jnp.where(score_mask, per_agent_min_ade, 0.0)
-    scene_min_ade = jnp.where(
+    scene_min_ade = nan_when_false(
         score_count > 0.0,
         jnp.sum(safe_agent_min_ade) / jnp.maximum(score_count, 1.0),
-        jnp.nan,
     )
     scene_offroad = offroad_rate(rollouts, road_edges, valid, chunk_size=chunk_size)
     scene_kinematic = jnp.mean(
@@ -226,10 +226,9 @@ def _jit_score_batched_scenes(
     )
     valid_scenes = jnp.isfinite(min_ades)
     valid_count = jnp.sum(valid_scenes.astype(min_ades.dtype))
-    mean_min_ade = jnp.where(
+    mean_min_ade = nan_when_false(
         valid_count > 0.0,
         jnp.sum(jnp.where(valid_scenes, min_ades, 0.0)) / jnp.maximum(valid_count, 1.0),
-        jnp.nan,
     )
     return jnp.stack([mean_min_ade, jnp.mean(offroads), jnp.mean(kinematics)])
 

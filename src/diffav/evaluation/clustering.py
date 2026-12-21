@@ -73,13 +73,14 @@ def select_representative_modes(
         # un-covered rollout, so the next pick prefers a fresh mode; an exhausted
         # set still yields a distinct index because picks are excluded outright.
         suppression = density.max() + 1.0
+        excluded = -(modes + 1) * suppression
         available = density
         selected = []
         for _ in range(modes):
             index = jnp.argmax(available)
             selected.append(index)
             available = available - suppression * within[index]
-            available = available.at[index].set(-jnp.inf)
+            available = available.at[index].set(excluded)
         return jnp.stack(selected)
 
     indices = jax.vmap(representative_indices)(endpoints)  # (num_agents, modes)

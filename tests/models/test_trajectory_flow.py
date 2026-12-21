@@ -200,3 +200,29 @@ class TestTrajectoryFlowModel:
         assert vel_det_1.shape == traj_b.shape
         assert bool(jnp.all(jnp.isfinite(vel_det_1)))
         assert bool(jnp.array_equal(vel_det_1, vel_det_2))
+
+    def test_compute_loss_time_valid_mask_blocks_nan_before_normalization(self) -> None:
+        """time_valid_mask masks invalid NaN slots prior to normalization and loss reduction."""
+        cfg = _small_flow_config(
+            state_normalizer=StateNormalizationConfig(
+                scales=(50.0, 50.0, 3.14, 20.0),
+                offsets=(1.0, -1.0, 0.0, 0.5),
+            ),
+        )
+        model = TrajectoryFlowModel(cfg, rngs=nnx.Rngs(params=jax.random.key(0)))
+        traj, ctx = _make_scene_data()
+        time_mask = jnp.ones(traj.shape[:2], dtype=bool).at[1, 2:].set(False)
+        traj_with_nan = traj.at[1, 2:, :].set(jnp.nan)
+
+        def loss_fn(m: TrajectoryFlowModel) -> jax.Array:
+            val, _ = m.compute_loss(
+                traj_with_nan,
+                ctx,
+                key=jax.random.key(9),
+                time_valid_mask=time_mask,
+            )
+            return val
+
+        loss_val, grads = nnx.value_and_grad(loss_fn)(model)
+        assert bool(jnp.isfinite(loss_val))
+        assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree.leaves(grads))

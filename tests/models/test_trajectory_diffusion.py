@@ -1415,6 +1415,37 @@ class TestDDIMSampling:
             what="DDIM early-timestep t=1->0 step",
         )
 
+    def test_ddim_high_timestep_eta_one_avoids_dir_coeff_cancellation(self) -> None:
+        """At t=999->998 with eta=1.0 on a cosine schedule, dir_coeff stays accurate in float32."""
+        cfg = _small_config(
+            num_timesteps=1000,
+            noise_schedule_type="cosine",
+            prediction_type=PredictionType.EPSILON,
+        )
+        model = TrajectoryDiffusionModel(cfg, rngs=nnx.Rngs(params=jax.random.key(0)))
+        traj, ctx = _sample_data()
+        x0_pred = model._predict_guided_x0(traj, 999, ctx)  # pyright: ignore[reportPrivateUsage]
+        step_f32 = model.ddim_step(
+            traj, 999, 998, ctx, key=jax.random.key(0), eta=1.0, temperature=0.0
+        )
+
+        betas_64 = np.asarray(model.noise_schedule.betas, dtype=np.float64)
+        alphas_64 = np.cumprod(1.0 - betas_64)
+        oma_64 = 1.0 - alphas_64
+        x_t_64 = np.asarray(traj, dtype=np.float64)
+        x0_64 = np.asarray(x0_pred, dtype=np.float64)
+        eps_64 = (x_t_64 - np.sqrt(alphas_64[999]) * x0_64) / np.sqrt(oma_64[999])
+        dir_64 = np.sqrt(
+            oma_64[998] * (alphas_64[999] / alphas_64[998]) * (oma_64[998] / oma_64[999])
+        )
+        mean_64 = np.sqrt(alphas_64[998]) * x0_64 + dir_64 * eps_64
+        assert_forward_error(
+            step_f32,
+            mean_64,
+            condition=1.0,
+            what="DDIM t=999->998 cosine eta=1.0 step",
+        )
+
     def test_sample_compiles_once_across_calls_and_distinct_models(self) -> None:
         """Both DDPM and DDIM sample loops compile once per model structure (zero recompiles)."""
         from substrax.testing.compiles import expect_compiles

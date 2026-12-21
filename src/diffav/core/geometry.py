@@ -788,7 +788,8 @@ def _origin_signed_distance_to_ccw_polygon(polygon: jax.Array) -> jax.Array:
     proj = jnp.sum(tangents * to_origin, axis=-1)
     prop = safe_divide(proj, edge_lengths, fill_value=-1.0)
     on_edge = (edge_lengths > 0.0) & (prop >= 0.0) & (prop <= 1.0)
-    edge_dists = jnp.where(on_edge, jnp.abs(edge_signed_perp), jnp.inf)
+    off_edge_bound = jax.lax.stop_gradient(jnp.max(vertex_dists, axis=-1, keepdims=True) + 1.0)
+    edge_dists = jnp.where(on_edge, jnp.abs(edge_signed_perp), off_edge_bound)
 
     min_dist = jnp.min(jnp.concatenate([edge_dists, vertex_dists], axis=-1), axis=-1)
     return jnp.where(is_inside, -min_dist, min_dist)

@@ -419,6 +419,47 @@ class TrajectoryFlowModel(nnx.Module):
         agent_ids = tuple(f"agent_{i}" for i in range(num_agents))
         return TrajectoryPrediction(trajectories=x_final, agent_ids=agent_ids)
 
+    def _mask_and_normalize(
+        self,
+        traj_b: jax.Array,
+        resolved_tm: jax.Array | None,
+    ) -> jax.Array:
+        """Zero invalid trajectory slots before and after state normalization."""
+        if resolved_tm is None:
+            return self._normalize_states(traj_b)
+        mask = resolved_tm[..., None]
+        safe_traj = jnp.where(mask, traj_b, jnp.zeros_like(traj_b))
+        traj_norm = self._normalize_states(safe_traj)
+        return jnp.where(mask, traj_norm, jnp.zeros_like(traj_norm))
+
+    @staticmethod
+    def _resolve_loss_masks(
+        valid_mask: jax.Array | None,
+        agent_valid_mask: jax.Array | None,
+        time_valid_mask: jax.Array | None,
+        *,
+        unbatched: bool,
+        dtype: jnp.dtype,
+    ) -> tuple[jax.Array | None, jax.Array | None, jax.Array | None]:
+        """Resolve batched ``(agent_mask, time_mask, loss_mask)`` for flow loss evaluation."""
+        mask_b = _maybe_add_batch(valid_mask, unbatched)
+        resolved_tm = (
+            (mask_b > 0)
+            if (time_valid_mask is None and mask_b is not None)
+            else _maybe_add_batch(time_valid_mask, unbatched)
+        )
+        resolved_ag = (
+            jnp.any(resolved_tm, axis=-1)
+            if (agent_valid_mask is None and resolved_tm is not None)
+            else _maybe_add_batch(agent_valid_mask, unbatched)
+        )
+        loss_mask = (
+            mask_b
+            if mask_b is not None
+            else (resolved_tm.astype(dtype) if resolved_tm is not None else None)
+        )
+        return resolved_ag, resolved_tm, loss_mask
+
     def compute_loss(
         self,
         trajectories: jax.Array,
@@ -435,21 +476,14 @@ class TrajectoryFlowModel(nnx.Module):
         unbatched = trajectories.ndim == 3
         traj_b = trajectories[None] if unbatched else trajectories
         ctx_b = scene_context[None] if unbatched else scene_context
-        mask_b = _maybe_add_batch(valid_mask, unbatched)
-        resolved_tm = (
-            (mask_b > 0)
-            if (time_valid_mask is None and mask_b is not None)
-            else _maybe_add_batch(time_valid_mask, unbatched)
+        resolved_ag, resolved_tm, loss_mask = self._resolve_loss_masks(
+            valid_mask,
+            agent_valid_mask,
+            time_valid_mask,
+            unbatched=unbatched,
+            dtype=traj_b.dtype,
         )
-        resolved_ag = (
-            jnp.any(resolved_tm, axis=-1)
-            if (agent_valid_mask is None and resolved_tm is not None)
-            else _maybe_add_batch(agent_valid_mask, unbatched)
-        )
-
-        traj_norm = self._normalize_states(traj_b)
-        if mask_b is not None:
-            traj_norm = jnp.where(mask_b[..., None] > 0, traj_norm, jnp.zeros_like(traj_norm))
+        traj_norm = self._mask_and_normalize(traj_b, resolved_tm)
 
         flow_key, dropout_key = jax.random.split(key)
         dropout_keys = (
@@ -466,8 +500,8 @@ class TrajectoryFlowModel(nnx.Module):
             dropout_keys=dropout_keys,
         )
         batch: dict[str, Any] = {"x": traj_norm, "conditioning": cond}
-        if mask_b is not None:
-            batch["loss_mask"] = mask_b[..., None]
+        if loss_mask is not None:
+            batch["loss_mask"] = loss_mask[..., None]
         return self._flow_trainer.compute_loss(self.flow_model, batch, flow_key)
 
 

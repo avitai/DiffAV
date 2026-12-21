@@ -608,6 +608,7 @@ class TrajectoryDiffusionModel(nnx.Module):
         one_minus_alphas = self.noise_schedule.one_minus_alphas_cumprod
         sqrt_alphas = self.noise_schedule.sqrt_alphas_cumprod
 
+        alpha_t = alphas[t_idx].astype(x_t.dtype)
         one_minus_alpha_t = one_minus_alphas[t_idx].astype(x_t.dtype)
         alpha_prev = jnp.where(
             is_non_terminal_bool,
@@ -628,12 +629,21 @@ class TrajectoryDiffusionModel(nnx.Module):
             x_t, jnp.atleast_1d(t_idx), x_0_pred
         )
         ratio_prev = jnp.maximum(safe_divide(one_minus_alpha_prev, one_minus_alpha_t), 0.0)
-        ratio_step = jnp.maximum(
-            safe_divide(one_minus_alpha_t - one_minus_alpha_prev, alpha_prev, fill_value=0.0),
-            0.0,
+        # Complementary-representation switching avoids catastrophic cancellation at both
+        # ends of the schedule (alpha_prev near 1 vs near 0) in pure float32.
+        alpha_delta = jnp.where(
+            alpha_prev > 0.5,
+            one_minus_alpha_t - one_minus_alpha_prev,
+            alpha_prev - alpha_t,
         )
+        ratio_step = jnp.maximum(safe_divide(alpha_delta, alpha_prev, fill_value=0.0), 0.0)
         sigma_t = eta * safe_sqrt(ratio_prev * ratio_step)
-        dir_coeff = safe_sqrt(jnp.maximum(one_minus_alpha_prev - jnp.square(sigma_t), 0.0))
+        # Exact algebraic factorization of (1 - alpha_prev) - sigma_t^2 eliminates
+        # catastrophic cancellation near t = T - 1 when eta = 1 in pure float32.
+        dir_factor = (1.0 - eta) * (1.0 + eta) + (eta * eta) * safe_divide(
+            alpha_t, alpha_prev
+        ) * ratio_prev
+        dir_coeff = safe_sqrt(jnp.maximum(one_minus_alpha_prev * dir_factor, 0.0))
 
         mean = sqrt_alpha_prev * x_0_pred + dir_coeff * eps_pred
         if eta > 0.0 and temperature > 0.0:
