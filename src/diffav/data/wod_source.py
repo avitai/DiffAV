@@ -1151,16 +1151,66 @@ class WODSource(DataSourceModule):
         raw = io_callback(_host_read, result_spec, indices)
         return {k: jax.lax.stop_gradient(rows) for k, rows in zip(keys, raw, strict=True)}
 
-    def get_records(self, indices: jax.Array) -> dict[str, jax.Array]:
+    def device_columns(self) -> dict[str, jax.Array]:
+        """Return a device copy of the stacked in-memory scenario columns for traced gathers.
+
+        Matches :meth:`datarax.sources.MemorySource.device_columns` so callers can pass
+        ``columns = source.device_columns()`` into compiled transforms without embedding
+        the full dataset as compile-time XLA HLO constants.
+
+        Returns:
+            Mapping of numeric scenario column names to device-resident JAX arrays.
+
+        Raises:
+            NotImplementedError: If called on a streaming source without in-memory scenarios.
+        """
+        if not self._scenarios:
+            msg = (
+                f"{type(self).__name__}.device_columns() requires eager in-memory scenarios; "
+                "streaming sources read rows from disk on demand."
+            )
+            raise NotImplementedError(msg)
+        return {
+            key_name: jax.device_put(value)
+            for key_name, value in self._ensure_indexed_cache().items()
+        }
+
+    def _get_indexed_cache_via_callback(self, rows: jax.Array) -> dict[str, jax.Array]:
+        """Gather in-memory scenario rows inside ``jax.jit`` without embedding HLO constants."""
+        stacked = self._ensure_indexed_cache()
+        keys = tuple(stacked.keys())
+        dtypes = tuple(jax.dtypes.canonicalize_dtype(np.dtype(stacked[k].dtype)) for k in keys)
+        result_spec = tuple(
+            jax.ShapeDtypeStruct((rows.shape[0], *stacked[k].shape[1:]), dt)
+            for k, dt in zip(keys, dtypes, strict=True)
+        )
+
+        def _host_read(row_idx: np.ndarray) -> tuple[np.ndarray, ...]:
+            host_idx = np.asarray(row_idx, dtype=np.intp)
+            return tuple(
+                np.asarray(stacked[k][host_idx], dtype=dt)
+                for k, dt in zip(keys, dtypes, strict=True)
+            )
+
+        raw = io_callback(_host_read, result_spec, rows)
+        return {k: jax.lax.stop_gradient(vals) for k, vals in zip(keys, raw, strict=True)}
+
+    def get_records(
+        self,
+        indices: jax.Array,
+        *,
+        columns: Mapping[str, jax.Array] | None = None,
+    ) -> dict[str, jax.Array]:
         """Stateless JAX-traceable gather of numeric scenario columns at ``indices``."""
         if self._scenarios:
-            stacked = self._ensure_indexed_cache()
             rows = low_words(indices, len(self._scenarios))
-            if isinstance(rows, Tracer):
+            if columns is not None:
                 return {
-                    key_name: jnp.take(jnp.asarray(value), rows, axis=0)
-                    for key_name, value in stacked.items()
+                    key_name: jnp.take(value, rows, axis=0) for key_name, value in columns.items()
                 }
+            if isinstance(rows, Tracer):
+                return self._get_indexed_cache_via_callback(rows)
+            stacked = self._ensure_indexed_cache()
             host_idx = np.asarray(rows)
             return {key_name: jnp.asarray(value[host_idx]) for key_name, value in stacked.items()}
         if self._stream.tfrecord_store is not None:
@@ -1175,6 +1225,8 @@ class WODSource(DataSourceModule):
         start: int | jax.Array,
         size: int,
         key: jax.Array | None = None,
+        *,
+        columns: Mapping[str, jax.Array] | None = None,
     ) -> dict[str, jax.Array]:
         """Stateless indexed batch access for Pipeline-driven iteration."""
         del key
@@ -1187,7 +1239,7 @@ class WODSource(DataSourceModule):
         if total == 0:
             raise ValueError("WODSource is empty; get_batch_at has nothing to serve.")
         indices = resolve_wrapped_indices(start, size, total, key=None)
-        return self.get_records(indices)
+        return self.get_records(indices, columns=columns)
 
     def _sample_record_for_spec(self) -> dict[str, Any]:
         """Decode one representative scenario for ``element_spec`` derivation."""

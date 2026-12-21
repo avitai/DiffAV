@@ -360,7 +360,7 @@ class TestTemporalStackingOperator:
         }
         config = TemporalStackingConfig(
             history_steps=11,
-            feature_fields=["state/all/x", "state/all/y"],
+            feature_fields=("state/all/x", "state/all/y"),
         )
         op = TemporalStackingOperator(config, rngs=nnx.Rngs(0))
         result = op.apply(Element(data=data)).data
@@ -378,7 +378,7 @@ class TestTemporalStackingOperator:
         }
         config = TemporalStackingConfig(
             history_steps=11,
-            feature_fields=["state/all/x"],
+            feature_fields=("state/all/x",),
         )
         op = TemporalStackingOperator(config, rngs=nnx.Rngs(0))
         result = op.apply(Element(data=data)).data
@@ -400,7 +400,7 @@ class TestTemporalStackingOperator:
         }
         config = TemporalStackingConfig(
             history_steps=5,
-            feature_fields=["state/all/x", "state/all/y"],
+            feature_fields=("state/all/x", "state/all/y"),
         )
         op = TemporalStackingOperator(config, rngs=nnx.Rngs(0))
         result = op.apply(Element(data=data)).data
@@ -414,7 +414,7 @@ class TestTemporalStackingOperator:
         data = {"state/all/x": x_data}
         config = TemporalStackingConfig(
             history_steps=5,
-            feature_fields=["state/all/x"],
+            feature_fields=("state/all/x",),
         )
         op = TemporalStackingOperator(config, rngs=nnx.Rngs(0))
         result = op.apply(Element(data=data)).data
@@ -425,7 +425,7 @@ class TestTemporalStackingOperator:
         """Default config has expected values."""
         config = TemporalStackingConfig()
         assert config.history_steps == 11
-        assert config.feature_fields == ["state/all/x", "state/all/y"]
+        assert config.feature_fields == ("state/all/x", "state/all/y")
 
     def test_batch_call(self) -> None:
         """Operator __call__ works with datarax Batch."""
@@ -438,7 +438,7 @@ class TestTemporalStackingOperator:
         batch = batch_ops.from_arrays(data)
         config = TemporalStackingConfig(
             history_steps=5,
-            feature_fields=["state/all/x", "state/all/y"],
+            feature_fields=("state/all/x", "state/all/y"),
         )
         op = TemporalStackingOperator(config, rngs=nnx.Rngs(0))
         result = op(batch)
@@ -452,7 +452,7 @@ class TestTemporalStackingOperator:
         x_data = jnp.ones((2, 8), dtype=jnp.float32).at[0, 0].set(jnp.nan)
         valid = jnp.ones((2, 8), dtype=jnp.int32).at[0, 0].set(0)
         op = TemporalStackingOperator(
-            TemporalStackingConfig(history_steps=4, feature_fields=["state/all/x"]),
+            TemporalStackingConfig(history_steps=4, feature_fields=("state/all/x",)),
             rngs=nnx.Rngs(0),
         )
         out = op.apply(Element(data={"state/all/x": x_data, "state/all/valid": valid})).data

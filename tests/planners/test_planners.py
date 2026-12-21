@@ -542,6 +542,53 @@ class TestCBFQPAndPiecewiseJerkAndMRM:
                 method="crc",
             )
 
+        # Tighter RCPS bounds: Hoeffding-Bentkus succeeds at n=30 (floor 22 vs Hoeffding 116),
+        # while rejecting n=20 < 22.
+        hb_confs = jnp.linspace(0.0, 1.0, 30, dtype=jnp.float32)
+        hb_losses = jnp.zeros((30,), dtype=jnp.float32)
+        hb_guard = calibrate_mrm_guard(
+            calibration_confidences=hb_confs,
+            calibration_losses=hb_losses,
+            alpha=0.1,
+            delta=0.1,
+            bound="hoeffding_bentkus",
+        )
+        assert bool(jnp.isfinite(hb_guard.confidence_threshold))
+        with pytest.raises(ValueError, match="Hoeffding-Bentkus"):
+            calibrate_mrm_guard(
+                calibration_confidences=jnp.linspace(0.0, 1.0, 20, dtype=jnp.float32),
+                calibration_losses=jnp.zeros((20,), dtype=jnp.float32),
+                alpha=0.1,
+                delta=0.1,
+                bound="hoeffding_bentkus",
+            )
+
+        # WSR betting bound succeeds at n=55 where Hoeffding rejects, and fails closed on loss=1.
+        wsr_guard = calibrate_mrm_guard(
+            calibration_confidences=jnp.linspace(0.0, 1.0, 55, dtype=jnp.float32),
+            calibration_losses=jnp.zeros((55,), dtype=jnp.float32),
+            alpha=0.1,
+            delta=0.1,
+            bound="wsr",
+        )
+        assert bool(jnp.isfinite(wsr_guard.confidence_threshold))
+        with pytest.raises(ValueError, match="No RCPS threshold"):
+            calibrate_mrm_guard(
+                calibration_confidences=jnp.ones((55,), dtype=jnp.float32),
+                calibration_losses=jnp.ones((55,), dtype=jnp.float32),
+                alpha=0.1,
+                delta=0.1,
+                bound="wsr",
+            )
+        with pytest.raises(ValueError, match="bound"):
+            calibrate_mrm_guard(
+                calibration_confidences=hb_confs,
+                calibration_losses=hb_losses,
+                alpha=0.1,
+                delta=0.1,
+                bound="invalid",  # type: ignore[arg-type]
+            )
+
     def test_multi_obstacle_exact_curvature_cbf_and_receding_horizon_tracking(self) -> None:
         """CBF-QP handles multiple obstacles simultaneously with exact curvature kappa=tan(d)/L."""
         # Two simultaneous close obstacles: one ahead (+x) and one ahead-left (+x, +y).

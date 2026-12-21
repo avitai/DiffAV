@@ -11,7 +11,7 @@ datarax CompositeOperatorModule DAG. Config values accessed via
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import jax
@@ -201,7 +201,7 @@ class TemporalStackingConfig(OperatorConfig):
     """
 
     history_steps: int = WOD_HISTORY_STEPS
-    feature_fields: list[str] = field(default_factory=lambda: [STATE_X, STATE_Y])
+    feature_fields: tuple[str, ...] = (STATE_X, STATE_Y)
 
 
 class TemporalStackingOperator(OperatorModule):
