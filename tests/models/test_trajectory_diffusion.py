@@ -1451,6 +1451,46 @@ class TestDDIMSampling:
             what="DDIM t=999->998 cosine eta=1.0 step",
         )
 
+    def test_ddim_eta_zero_fast_path_matches_float64_including_terminal(self) -> None:
+        """Deterministic eta=0.0 fast path matches float64 ODE at t=999->998 and t=0->-1."""
+        cfg = _small_config(
+            num_timesteps=1000,
+            noise_schedule_type="cosine",
+            prediction_type=PredictionType.EPSILON,
+        )
+        model = TrajectoryDiffusionModel(cfg, rngs=nnx.Rngs(params=jax.random.key(0)))
+        traj, ctx = _sample_data()
+        betas_64 = np.asarray(model.noise_schedule.betas, dtype=np.float64)
+        alphas_64 = np.cumprod(1.0 - betas_64)
+        oma_64 = 1.0 - alphas_64
+        x_t_64 = np.asarray(traj, dtype=np.float64)
+
+        x0_999 = np.asarray(
+            model._predict_guided_x0(traj, 999, ctx),  # pyright: ignore[reportPrivateUsage]
+            dtype=np.float64,
+        )
+        eps_999 = (x_t_64 - np.sqrt(alphas_64[999]) * x0_999) / np.sqrt(oma_64[999])
+        expected_998 = np.sqrt(alphas_64[998]) * x0_999 + np.sqrt(oma_64[998]) * eps_999
+        step_998 = model.ddim_step(traj, 999, 998, ctx, key=jax.random.key(0), eta=0.0)
+        assert_forward_error(
+            step_998,
+            expected_998,
+            condition=1.0,
+            what="DDIM eta=0.0 single-rounding fast path (t=999->998)",
+        )
+
+        x0_0 = np.asarray(
+            model._predict_guided_x0(traj, 0, ctx),  # pyright: ignore[reportPrivateUsage]
+            dtype=np.float64,
+        )
+        step_term = model.ddim_step(traj, 0, -1, ctx, key=jax.random.key(0), eta=0.0)
+        assert_forward_error(
+            step_term,
+            x0_0,
+            condition=1.0,
+            what="DDIM eta=0.0 terminal transition (t=0->-1)",
+        )
+
     def test_sample_compiles_once_across_calls_and_distinct_models(self) -> None:
         """Both DDPM and DDIM sample loops compile once per model structure (zero recompiles)."""
         from substrax.testing.compiles import expect_compiles

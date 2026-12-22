@@ -604,9 +604,26 @@ class TrajectoryDiffusionModel(nnx.Module):
         t_prev_idx = jnp.asarray(t_prev, dtype=jnp.int32)
         safe_prev = jnp.maximum(t_prev_idx, 0)
         is_non_terminal_bool = t_prev_idx >= 0
+        eps_pred = self.noise_schedule.predict_noise_from_start(
+            x_t, jnp.atleast_1d(t_idx), x_0_pred
+        )
+        sqrt_alphas = self.noise_schedule.sqrt_alphas_cumprod
+        sqrt_alpha_prev = jnp.where(
+            is_non_terminal_bool,
+            sqrt_alphas[safe_prev].astype(x_t.dtype),
+            jnp.ones((), dtype=x_t.dtype),
+        )
+        if eta == 0.0:
+            sqrt_one_minus_alphas = self.noise_schedule.sqrt_one_minus_alphas_cumprod
+            sqrt_one_minus_prev = jnp.where(
+                is_non_terminal_bool,
+                sqrt_one_minus_alphas[safe_prev].astype(x_t.dtype),
+                jnp.zeros((), dtype=x_t.dtype),
+            )
+            return sqrt_alpha_prev * x_0_pred + sqrt_one_minus_prev * eps_pred
+
         alphas = self.noise_schedule.alphas_cumprod
         one_minus_alphas = self.noise_schedule.one_minus_alphas_cumprod
-        sqrt_alphas = self.noise_schedule.sqrt_alphas_cumprod
 
         alpha_t = alphas[t_idx].astype(x_t.dtype)
         one_minus_alpha_t = one_minus_alphas[t_idx].astype(x_t.dtype)
@@ -619,14 +636,6 @@ class TrajectoryDiffusionModel(nnx.Module):
             is_non_terminal_bool,
             one_minus_alphas[safe_prev].astype(x_t.dtype),
             jnp.zeros((), dtype=x_t.dtype),
-        )
-        sqrt_alpha_prev = jnp.where(
-            is_non_terminal_bool,
-            sqrt_alphas[safe_prev].astype(x_t.dtype),
-            jnp.ones((), dtype=x_t.dtype),
-        )
-        eps_pred = self.noise_schedule.predict_noise_from_start(
-            x_t, jnp.atleast_1d(t_idx), x_0_pred
         )
         ratio_prev = jnp.maximum(safe_divide(one_minus_alpha_prev, one_minus_alpha_t), 0.0)
         # Complementary-representation switching avoids catastrophic cancellation at both

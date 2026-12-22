@@ -74,7 +74,42 @@ def test_calibrax_symbols_importable() -> None:
     """Representative calibrax interfaces should remain importable."""
     from calibrax.exporters import PublicationGenerator
     from calibrax.profiling import ResourceMonitor, TimingCollector
+    from calibrax.statistics.bootstrap import bootstrap_p_value_from_interval
 
     assert PublicationGenerator is not None
     assert TimingCollector is not None
     assert ResourceMonitor is not None
+    assert bootstrap_p_value_from_interval is not None
+
+
+def test_sister_repo_module_graphdefs_are_hashable() -> None:
+    """Wrappers around CrossModalOperator and MultiScaleFNO have hashable GraphDefs."""
+    import jax
+    from flax import nnx
+
+    from diffav.core.types import FusionStrategy
+    from diffav.data.encoders import SceneFusionConfig, SceneFusionOperator
+    from diffav.occupancy.flow_model import OccupancyFlowConfig, OccupancyFlowModel
+
+    fusion_op = SceneFusionOperator(
+        SceneFusionConfig(
+            input_fields=["agent_emb", "ego_emb"],
+            output_fields=["scene_embedding"],
+            embed_dim=16,
+            fusion_strategy=FusionStrategy.EARLY,
+            num_heads=2,
+        ),
+        rngs=nnx.Rngs(params=jax.random.key(0)),
+    )
+    flow_model = OccupancyFlowModel(
+        OccupancyFlowConfig(
+            grid_resolution=32,
+            modes_per_scale=(2, 1, 1),
+            num_layers_per_scale=(1, 1, 1),
+            hidden_channels=4,
+            use_gradient_checkpointing=False,
+        ),
+        rngs=nnx.Rngs(params=jax.random.key(1)),
+    )
+    assert isinstance(hash(nnx.graphdef(fusion_op)), int)
+    assert isinstance(hash(nnx.graphdef(flow_model)), int)

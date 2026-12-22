@@ -19,7 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 from calibrax.statistics.bootstrap import (
     bootstrap_interval,
-    bootstrap_p_value,
+    bootstrap_p_value_from_interval,
     BootstrapInterval,
     DEFAULT_RESAMPLES,
 )
@@ -289,31 +289,19 @@ def _evaluate_continuous_metric(
         block_method=spec.block_method,
     )
     ni_p_value = float(
-        bootstrap_p_value(
-            jnp.mean,
-            diffs,
+        bootstrap_p_value_from_interval(
+            interval,
             null_value=-spec.margin,
-            key=key,
             alternative="greater",
-            num_resamples=spec.num_resamples,
-            batch_size=spec.batch_size,
             method=effective_method,
-            block_length=spec.block_length,
-            block_method=spec.block_method,
         )
     )
     reg_p_value = float(
-        bootstrap_p_value(
-            jnp.mean,
-            diffs,
+        bootstrap_p_value_from_interval(
+            interval,
             null_value=0.0,
-            key=key,
             alternative="less",
-            num_resamples=spec.num_resamples,
-            batch_size=spec.batch_size,
             method=effective_method,
-            block_length=spec.block_length,
-            block_method=spec.block_method,
         )
     )
     passed_ni = float(interval.lower) > -spec.margin and ni_p_value <= spec.alpha
