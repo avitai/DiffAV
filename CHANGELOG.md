@@ -27,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Advance sibling dependency pins to `substrax>=0.1.50,<0.1.51`, `calibrax>=0.1.37,<0.1.38`,
+  `datarax>=0.1.25,<0.1.26`, `avitai-artifex>=0.1.26,<0.1.27`, and `opifex>=0.2.29,<0.2.30`;
+  reuse single-pass `bootstrap_p_value_from_interval` in `evaluation/promotion.py` (3x fewer
+  bootstrap/BCa jackknife passes) and add a single-rounding `eta == 0.0` fast path in
+  `TrajectoryDiffusionModel.ddim_step`.
 - `core/geometry.py`: select nearest road-edge segments by squared z-stretched 3D
   distance and evaluate planar `safe_norm` and convexity sign only on the winning
   segment (`2*N*P*S -> N` square roots), with pre-arithmetic `double-where` masking

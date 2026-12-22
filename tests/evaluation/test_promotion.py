@@ -328,6 +328,54 @@ class TestEvaluateCandidatePromotion:
         )
         assert (float(res.interval.lower) > -margin) == (res.p_value <= alpha)
 
+    def test_continuous_metric_runs_single_bootstrap_pass_per_metric(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Non-inferiority and regression p-values reuse one bootstrap_interval pass."""
+        import diffav.evaluation.promotion as promotion_mod
+
+        calls = 0
+        orig_interval = promotion_mod.bootstrap_interval
+
+        def counted_interval(*args: object, **kwargs: object) -> object:
+            nonlocal calls
+            calls += 1
+            return orig_interval(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(promotion_mod, "bootstrap_interval", counted_interval)
+        rng = np.random.default_rng(19)
+        base = np.zeros(40, dtype=np.float64)
+        cand = base + rng.normal(loc=0.05, scale=0.02, size=40)
+        report = evaluate_candidate_promotion(
+            binary_metrics={},
+            continuous_metrics={
+                "bca_metric": (
+                    ContinuousMetricSpec(
+                        name="bca_metric",
+                        margin=0.01,
+                        num_resamples=300,
+                        bootstrap_method="bca",
+                    ),
+                    cand,
+                    base,
+                ),
+                "pct_metric": (
+                    ContinuousMetricSpec(
+                        name="pct_metric",
+                        margin=0.01,
+                        num_resamples=300,
+                        bootstrap_method="percentile",
+                    ),
+                    cand,
+                    base,
+                ),
+            },
+            key=jax.random.key(23),
+        )
+        assert calls == 2
+        assert report.continuous_results["bca_metric"].passed_noninferiority
+        assert report.continuous_results["pct_metric"].passed_noninferiority
+
 
 class TestParetoNondominatedIndices:
     """General M-objective Pareto skyline filtering."""
