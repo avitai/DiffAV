@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 from artifex.generative_models.training.rl import GeneratedSequenceBatch
 from flax import nnx
-from substrax.testing.accuracy import assert_forward_error
+from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 from diffav.alignment.dpo_trainer import DPOAlignmentConfig
 from diffav.api.map_conditioned import (
@@ -448,19 +448,69 @@ class TestMapConditionedDpoStep:
         with jax.default_matmul_precision("highest"):
             full_loss, full_margin, _ = run(0)
             accum_loss, accum_margin, accum_changed = run(1)
+            # Compute exact Gohberg-Koltracht mixed condition numbers of the
+            # analytical DPO loss and reward margin w.r.t. per-pair log-probs.
+            scene_keys = jax.vmap(lambda idx: jax.random.fold_in(key, idx))(jnp.arange(2))
+            policy_scorer = _build_map_elbo_scorer(
+                base,
+                batch["scene"],
+                batch["agent_rows"],
+                batch["reference_pose"],
+                scene_keys,
+                num_samples=_NUM_SAMPLES,
+                freeze_tokenizer=False,
+            )
+            ref_scorer = _build_map_elbo_scorer(
+                reference_source,
+                batch["scene"],
+                batch["agent_rows"],
+                batch["reference_pose"],
+                scene_keys,
+                num_samples=_NUM_SAMPLES,
+                freeze_tokenizer=False,
+            )
+            pi_w = policy_scorer.sequence_log_probs(
+                GeneratedSequenceBatch.from_sequences(batch["chosen"])
+            )
+            pi_l = policy_scorer.sequence_log_probs(
+                GeneratedSequenceBatch.from_sequences(batch["rejected"])
+            )
+            ref_w = ref_scorer.sequence_log_probs(
+                GeneratedSequenceBatch.from_sequences(batch["chosen"])
+            )
+            ref_l = ref_scorer.sequence_log_probs(
+                GeneratedSequenceBatch.from_sequences(batch["rejected"])
+            )
+
+        kappa_loss = mixed_condition_number(
+            lambda pw, pl, rw, rl: jnp.mean(
+                -jax.nn.log_sigmoid(config.beta * ((pw - rw) - (pl - rl)))
+            ),
+            pi_w,
+            pi_l,
+            ref_w,
+            ref_l,
+        )
+        kappa_margin = mixed_condition_number(
+            lambda pw, pl, rw, rl: jnp.mean(config.beta * ((pw - rw) - (pl - rl))),
+            pi_w,
+            pi_l,
+            ref_w,
+            ref_l,
+        )
 
         assert accum_changed  # accumulation actually applied an update
         assert full_margin != 0.0  # the distinct reference makes the weighting matter
         assert_forward_error(
             jnp.asarray(accum_loss, dtype=jnp.float32),
             np.float64(full_loss),
-            condition=1.0,
+            condition=kappa_loss,
             what="microbatch-accumulated vs full-batch map-conditioned DPO loss",
         )
         assert_forward_error(
             jnp.asarray(accum_margin, dtype=jnp.float32),
             np.float64(full_margin),
-            condition=1.0,
+            condition=kappa_margin,
             what="microbatch-accumulated vs full-batch map-conditioned DPO reward margin",
         )
 
