@@ -20,17 +20,17 @@ classifiers = [
   "Typing :: Typed"
 ]
 dependencies = [
-  "avitai-artifex>=0.1.25,<0.1.26",
-  "calibrax>=0.1.35,<0.1.36",
-  "datarax>=0.1.23,<0.1.24",
+  "avitai-artifex>=0.1.26,<0.1.27",
+  "calibrax>=0.1.37,<0.1.38",
+  "datarax>=0.1.25,<0.1.26",
   "flatbuffers>=25.12",
   "flax>=0.12.12",
   "google-crc32c>=1.8",
   "jax>=0.12.1",
   "numpy>=2.2,<2.4.0",
-  "opifex>=0.2.28,<0.2.29",
+  "opifex>=0.2.29,<0.2.30",
   "optax>=0.2.9",
-  "substrax>=0.1.47,<0.1.48"
+  "substrax>=0.1.50,<0.1.51"
 ]
 description = "Physics-informed, RL-aligned autonomous driving computation and evaluation engine in JAX and Flax NNX"
 dynamic = ["version"]
@@ -101,7 +101,7 @@ test = [
   "pytest-xdist>=3.6",
   "pytest>=8.3.5",
   "pyyaml>=6",
-  "substrax[notebooks,testing]>=0.1.47,<0.1.48"
+  "substrax[notebooks,testing]>=0.1.50,<0.1.51"
 ]
 wod = [
   "tensorflow>=2.20.0",
@@ -410,6 +410,9 @@ max-complexity = 10
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
+
+[tool.substrax.audit-lock.ignore]
+"CVE-2026-137940" = "pillow<=13.0.0 (ImageMath integer division/modulo hardware exception, GHSA-rr9w-vmjp-9cg9) has no fixed PyPI release yet (latest is 13.0.0). diffav never calls PIL.ImageMath. Remove once a fixed pillow release ships (audit-lock fails on stale ignores)."
 
 [tool.substrax.examples]
 budget_seconds = 120
