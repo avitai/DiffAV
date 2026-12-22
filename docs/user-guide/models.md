@@ -1,9 +1,10 @@
 # Trajectory Generation Models
 
 DiffAV generates multi-agent future trajectories using denoising diffusion
-probabilistic models (DDPM). This guide explains the architecture, how it
-connects to the rest of the pipeline, and how to configure it for different
-use cases.
+probabilistic models (DDPM/DDIM via `TrajectoryDiffusionModel`) and
+continuous-time flow matching (`TrajectoryFlowModel`). This guide explains the
+architecture, how it connects to the rest of the pipeline, and how to configure
+it for different use cases.
 
 ## Architecture Overview
 
@@ -181,10 +182,13 @@ prediction = model.sample(
 # prediction.agent_ids: ("agent_0", "agent_1", ..., "agent_31")
 ```
 
-With 1000 diffusion steps, inference requires 1000 sequential forward passes
-through the backbone. The loop runs under `jax.lax.scan`, so JIT compile time
-stays constant in `num_timesteps`. For faster sampling, reduce `num_timesteps`
-in the config (e.g., 50 steps for development).
+With 1000 diffusion steps, full DDPM inference requires 1000 sequential forward
+passes through the backbone. The loop runs under `substrax.control_flow.scan`,
+so JIT compile time stays constant in `num_timesteps`. For faster sampling, pass
+`num_sampling_steps` to `sample()` for strided DDIM sampling (with configurable
+`ddim_eta` — including a single-rounding `ddim_eta=0.0` ODE fast path — and
+`ddim_skip_type="uniform"` or `"quadratic"`), or reduce `num_timesteps` in the
+config (e.g., 50 steps for development).
 
 The model consumes trajectories at whatever scale the data pipeline emits —
 WOD scenarios are ego-centred metres, so the reverse process applies no
@@ -215,14 +219,19 @@ The model composes two artifex primitives:
 `TrajectoryDiffusionModel` composes artifex's `NoiseSchedule`, DiT layers, and
 `PotentialGuidanceExtension` directly rather than inheriting from `DDPMModel`
 because trajectory generation requires sampling `temperature` scaling,
-`jax.checkpoint`-rematerialized reverse scans for end-to-end adversarial
-backpropagation, stateless `fold_in(key, t)` sampling across dynamic unbatched
-`num_agents`, and structured `DiffusionLossOutputs` (`x_0_pred`, `alpha_bar_t`)
-with stratified timestep sampling and masked-slot zeroing.
+`substrax.control_flow.scan`-rematerialized reverse scans for end-to-end
+adversarial backpropagation, stateless `fold_in(key, t)` sampling across dynamic
+unbatched `num_agents`, and structured `DiffusionLossOutputs` (`x_0_pred`,
+`alpha_bar_t`) with stratified timestep sampling and masked-slot zeroing. For
+continuous-time generation, `TrajectoryFlowModel`
+(`diffav.models.trajectory_flow`) composes `FactorizedSceneBackbone` directly
+with artifex's `FlowMatchingModel` (supporting optional `x0_projection`
+clean-endpoint projection) and `FlowTrainer`.
 
 ## Related
 
 - [Trajectory Diffusion](../examples/models/trajectory_diffusion.md) — runnable example
 - [TrajectoryDiffusionModel API](../api/models/trajectory_diffusion.md)
+- [TrajectoryFlowModel API](../api/models/trajectory_flow.md)
 - [FactorizedSceneBackbone API](../api/models/factorized_backbone.md)
 - [TrajectoryPrediction](../api/core/types.md)
