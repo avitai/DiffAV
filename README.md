@@ -34,7 +34,7 @@ DiffAV generates and evaluates adversarial driving scenarios to stress-test auto
 
 ## Status & Results
 
-DiffAV is a working research scaffold: every pillar (diffusion world model, DPO/steering alignment, physics feasibility, occupancy flow, evaluation metrics) is built, and its core has been exercised on real Waymo Open Dataset data. It is not a leaderboard-tuned system, and results are reported honestly.
+DiffAV is a working research scaffold: every pillar (diffusion and flow-matching world models, DPO/Flow-GRPO steering alignment, physics feasibility, occupancy flow, evaluation metrics) is built, and its core has been exercised on real Waymo Open Dataset data. It is not a leaderboard-tuned system, and results are reported honestly.
 
 - **Trajectory prediction.** A map-conditioned diffusion baseline trained on real WOD reaches **minADE₆ ≈ 5.6 m** on held-out validation (`tracks_to_predict`, WOMD 2 Hz). It is scored with the JAX-native proxies above, so it is not comparable with the official WOSAC leaderboard. The model is **over-dispersed** (best-of-64 ≈ 2.5 m) and **under-fit**, trained on ~1.6% of WOMD. The map is load-bearing: zeroing the scene tokens degrades minADE ~8.6× (4.4 → 38 m).
 - **Adversarial steering (the differentiator).** Test-time reward guidance on the frozen baseline steers a real scene's adversary from **7.30 m → 2.88 m** from its victim while *improving* off-road feasibility (0.21 → 0.08) and holding WOSAC realism (0.673 → 0.653). A map-conditioned Diffusion-DPO fine-tune reproduces this at training time.
@@ -87,7 +87,7 @@ DiffAV builds on five companion libraries in the Avitai JAX ecosystem:
 | [Substrax](https://github.com/avitai/substrax) | JAX runtime, numerics & checkpoints | Singularity-safe math (`substrax.math`), SPMD sharding, `substrax` format-3 checkpoints, optimizers, managed environments, notebook tooling |
 | [Calibrax](https://github.com/avitai/calibrax) | Profiling, statistics & benchmarking | Roofline/FLOPs analysis, Pareto fronts, statistical verification |
 | [Datarax](https://github.com/avitai/datarax) | Data pipelines | Operators, cross-modal fusion operators, streaming sources |
-| [Artifex](https://github.com/avitai/artifex) | Generative models & RL | Diffusion schedules, DiT layers, EGNN, DPO/RL alignment trainers and constraint extensions |
+| [Artifex](https://github.com/avitai/artifex) | Generative models & RL | Diffusion schedules, flow matching, DiT layers, EGNN, DPO/GRPO alignment trainers and constraint extensions |
 | [Opifex](https://github.com/avitai/opifex) | Scientific ML & physics | Adaptive physics-weight scheduling, multi-scale Fourier neural operators, Lie groups (`SE2Group`), Coleman-Li `LevenbergMarquardt`, `PrimalDualQP` (`solve_qp`), RCPS/CRC conformal risk control, selective abstention, and error recovery |
 
 ## Installation
