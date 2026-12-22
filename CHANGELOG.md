@@ -27,19 +27,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Performance and resource-efficiency improvements across geometry, planners, alignment,
-  evaluation, sensors, and API workflows with exact mathematical parity: select nearest
-  road-edge segments by squared 3D distance before evaluating planar `safe_norm` and
-  convexity sign only on the winning segment (`2*N*P*S -> N` square roots); hoist route
-  normals outside `PDMClosedPlanner`'s `vmap` and shifted routes outside `lax.scan`;
-  eliminate the discarded reverse-diffusion pass and coalesce host syncs in
-  `ScenarioMiner.adversarial_search`; pass precomputed `linear_speed` into
-  `compute_time_to_collision`; gate `O(A^2 T)` pairwise distance computation in
-  `compute_scenario_reward` on `ScenarioType.ADVERSARIAL`; share road-edge signed
-  distances between `adversarial_victim_reward` and off-road fractions in
-  `map_conditioned_steering`; share the frozen tokenizer pass across policy and reference
-  in `map_conditioned_dpo` when tokenizer states match; check constant differences on
-  host in `evaluation/promotion.py`; and reuse `weights_sum[:, 0]` in `sensor/lidar.py`.
+- `core/geometry.py`: select nearest road-edge segments by squared z-stretched 3D
+  distance and evaluate planar `safe_norm` and convexity sign only on the winning
+  segment (`2*N*P*S -> N` square roots), with pre-arithmetic `double-where` masking
+  for invalid padded polyline vertices.
+- `planners/{protocol,pdm_closed,idm}.py`: add `compute_route_left_normals` and
+  optional `shifted_route` on `pure_pursuit_steering`, hoisting route normals outside
+  `PDMClosedPlanner`'s `vmap`, shifted routes outside `lax.scan` in both
+  `PDMClosedPlanner` and `IDMPlanner`, and short-circuiting static zero lateral offset.
+- `api/scenario_miner.py`: build `adversarial_search` candidate contexts directly
+  while preserving exact PRNG split parity, eliminating the discarded reverse-diffusion
+  pass and coalescing host transfers.
+- `alignment/{rewards,steering_spine}.py` & `api/{map_conditioned_steering,map_conditioned_dpo}.py`:
+  gate `O(A^2 T)` pairwise distance calculation in `compute_scenario_reward` on
+  `ScenarioType.ADVERSARIAL`, share adversary road-edge signed distances across reward
+  and off-road fractions, and share the frozen tokenizer pass across policy and
+  reference in `map_conditioned_dpo` when tokenizer GraphDef and state match.
+- `evaluation/{wosac_metametric,promotion}.py` & `sensor/lidar.py`: pass precomputed
+  `linear_speed` into `compute_time_to_collision`, check constant diffs on host without
+  redundant D2H transfers, and reuse `weights_sum[:, 0]` in `LiDARSimulator.cast_rays`.
 - Delegate `mpc_shield` QP fallback custom-JVP wrappers to
   `substrax.solver.select_converged_or_fallback`, SPMD state replication to
   `substrax.spmd.replicate_module_on_mesh`, finite-guarded optimizer creation to

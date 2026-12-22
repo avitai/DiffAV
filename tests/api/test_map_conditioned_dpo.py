@@ -559,3 +559,53 @@ class TestMapConditionedDpoStep:
             condition=1.0,
             what="shared vs unshared frozen-tokenizer DPO reward margin",
         )
+
+    def test_step_auto_disables_tokenizer_sharing_when_tokenizers_differ(self) -> None:
+        """map_conditioned_dpo_step encodes both models when policy/reference tokenizers differ."""
+        base = _model(0)
+        policy_auto, _, opt_auto = build_dpo_arm(base, learning_rate=1e-4)
+        policy_unshared, _, opt_unshared = build_dpo_arm(base, learning_rate=1e-4)
+        distinct_ref = _model(1)
+        batch = self._batch()
+        config = DPOAlignmentConfig(beta=1.0)
+
+        from diffav.api.map_conditioned_dpo import (
+            _tokenizers_have_identical_state,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        assert _tokenizers_have_identical_state(policy_auto, policy_unshared)
+        assert not _tokenizers_have_identical_state(policy_auto, distinct_ref)
+
+        loss_auto, aux_auto = map_conditioned_dpo_step(
+            policy_auto,
+            distinct_ref,
+            opt_auto,
+            batch,
+            jax.random.key(21),
+            config=config,
+            num_samples=_NUM_SAMPLES,
+            freeze_tokenizer=True,
+        )
+        loss_unshared, aux_unshared = map_conditioned_dpo_step(
+            policy_unshared,
+            distinct_ref,
+            opt_unshared,
+            batch,
+            jax.random.key(21),
+            config=config,
+            num_samples=_NUM_SAMPLES,
+            freeze_tokenizer=True,
+            share_frozen_tokenizer=False,
+        )
+        assert_forward_error(
+            loss_auto,
+            np.float64(float(loss_unshared)),
+            condition=1.0,
+            what="auto vs explicit unshared DPO step with distinct tokenizers",
+        )
+        assert_forward_error(
+            aux_auto["reward_margin"],
+            np.float64(float(aux_unshared["reward_margin"])),
+            condition=1.0,
+            what="auto vs explicit unshared DPO margin with distinct tokenizers",
+        )

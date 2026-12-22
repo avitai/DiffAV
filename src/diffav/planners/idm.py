@@ -207,6 +207,12 @@ class IDMRoutePlanner:
             :class:`PlannerAction` with first-step controls and ``(H, 4)`` rollout.
         """
         cfg = self.config
+        dtype = obs.ego_state.dtype
+        safe_route = jnp.where(
+            obs.route_valid.astype(bool)[:, jnp.newaxis],
+            obs.route_waypoints,
+            jnp.asarray(0.0, dtype=dtype),
+        )
 
         def _step(
             carry: tuple[jax.Array, jax.Array],
@@ -221,6 +227,7 @@ class IDMRoutePlanner:
                 wheelbase=cfg.bicycle.wheelbase,
                 lookahead_distance=cfg.lookahead_distance,
                 max_steering_angle=cfg.bicycle.max_steering_angle,
+                shifted_route=safe_route,
             )
             next_ego = bicycle_rollout_step(ego, accel, steer, config=cfg.bicycle)
             next_agents = _advance_agents_constant_velocity(agents, cfg.bicycle.dt)

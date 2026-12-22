@@ -901,3 +901,77 @@ class TestCBFQPAndPiecewiseJerkAndMRM:
             condition=1.0,
             what="unconverged speed QP forward-mode fallback gradient",
         )
+
+    def test_hoisted_route_normals_and_zero_offset_match_pure_pursuit(self) -> None:
+        """Precomputed shifted_route and static zero offset match pure_pursuit_steering."""
+        from diffav.planners.protocol import compute_route_left_normals, pure_pursuit_steering
+
+        route = jnp.array(
+            [[0.0, 0.0], [5.0, 0.5], [10.0, 2.0], [15.0, 4.5], [0.0, 0.0]],
+            dtype=jnp.float32,
+        )
+        valid = jnp.array([True, True, True, True, False])
+        ego = jnp.array([1.0, -0.2, 0.1, 8.0], dtype=jnp.float32)
+
+        # Degenerate single-waypoint route produces zero normals.
+        assert jnp.array_equal(
+            compute_route_left_normals(route[:1], valid[:1]),
+            jnp.zeros((1, 2), dtype=jnp.float32),
+        )
+
+        normals = compute_route_left_normals(route, valid)
+        safe_route = jnp.where(valid[:, None], route, jnp.asarray(0.0, dtype=jnp.float32))
+        lat_offset = jnp.asarray(1.5, dtype=jnp.float32)
+        shifted = safe_route + lat_offset * normals
+
+        steer_direct = pure_pursuit_steering(
+            ego,
+            route,
+            valid,
+            wheelbase=2.9,
+            lookahead_distance=8.0,
+            max_steering_angle=0.6,
+            lateral_offset=lat_offset,
+        )
+        steer_hoisted = pure_pursuit_steering(
+            ego,
+            route,
+            valid,
+            wheelbase=2.9,
+            lookahead_distance=8.0,
+            max_steering_angle=0.6,
+            lateral_offset=lat_offset,
+            shifted_route=shifted,
+        )
+        assert_forward_error(
+            steer_hoisted,
+            np.float64(float(steer_direct)),
+            condition=1.0,
+            what="pure_pursuit_steering with hoisted shifted_route",
+        )
+
+        # Static lateral_offset=0.0 short-circuit matches traced 0.0 offset.
+        steer_static_zero = pure_pursuit_steering(
+            ego,
+            route,
+            valid,
+            wheelbase=2.9,
+            lookahead_distance=8.0,
+            max_steering_angle=0.6,
+            lateral_offset=0.0,
+        )
+        steer_traced_zero = pure_pursuit_steering(
+            ego,
+            route,
+            valid,
+            wheelbase=2.9,
+            lookahead_distance=8.0,
+            max_steering_angle=0.6,
+            lateral_offset=jnp.asarray(0.0, dtype=jnp.float32),
+        )
+        assert_forward_error(
+            steer_static_zero,
+            np.float64(float(steer_traced_zero)),
+            condition=1.0,
+            what="pure_pursuit_steering static zero-offset short-circuit",
+        )

@@ -143,8 +143,9 @@ def _signed_distance_chunk(
     is_segment_valid = is_point_valid[:, :-1] & is_point_valid[:, 1:]
 
     # shape: (num_points, num_polylines, num_segments, 3)
-    xyz_starts = polylines[jnp.newaxis, :, :-1, :3]
-    xyz_ends = polylines[jnp.newaxis, :, 1:, :3]
+    polylines_xyz = polylines[:, :, :3]
+    xyz_starts = polylines_xyz[jnp.newaxis, :, :-1, :]
+    xyz_ends = polylines_xyz[jnp.newaxis, :, 1:, :]
     start_to_point = xyzs[:, jnp.newaxis, jnp.newaxis, :3] - xyz_starts
     start_to_end = xyz_ends - xyz_starts
 
@@ -178,13 +179,19 @@ def _signed_distance_chunk(
     best_valid = is_segment_valid_flat[closest_segment_index]
     min_dist_sq_3d = masked_dist_sq_3d[point_idx, closest_segment_index]
 
-    # Evaluate planar Euclidean norm only on the winning segment (N sqrts total).
+    # Evaluate planar Euclidean norm only on the winning segment (N sqrts total)
+    # with double-where input guarding when all segments are invalid.
     best_seg_to_pt_2d = segment_to_point[point_idx, p_idx, s_idx, :2]
-    distance_2d = jnp.where(best_valid, safe_norm(best_seg_to_pt_2d, axis=-1), large_dist)
+    safe_best_seg_to_pt_2d = jnp.where(
+        best_valid[:, jnp.newaxis],
+        best_seg_to_pt_2d,
+        jax.lax.stop_gradient(jnp.zeros_like(best_seg_to_pt_2d)),
+    )
+    distance_2d = jnp.where(best_valid, safe_norm(safe_best_seg_to_pt_2d, axis=-1), large_dist)
 
     # Polyline-only local convexity (independent of num_points): shape (P, S+1).
-    seg_vecs_2d = polylines[:, 1:, :2] - polylines[:, :-1, :2]
-    seg_starts_2d = polylines[:, :-1, :2]
+    seg_vecs_2d = polylines_xyz[:, 1:, :2] - polylines_xyz[:, :-1, :2]
+    seg_starts_2d = polylines_xyz[:, :-1, :2]
     seg_vecs_padded = jnp.concatenate(
         [seg_vecs_2d[:, -1:, :], seg_vecs_2d, seg_vecs_2d[:, :1, :]], axis=-2
     )
@@ -262,6 +269,16 @@ def signed_distance_to_polylines(
     num_polylines = polylines.shape[0]
     if is_polyline_cyclic is None:
         is_polyline_cyclic = jnp.zeros((num_polylines,), dtype=bool)
+
+    # Sanitize padded invalid vertices once before slicing/reshaping/arithmetic so
+    # NaN or overflow-scale padding never triggers debug_nans/debug_infs or leaks
+    # NaN gradients through unchunked or chunked scans.
+    is_point_valid = polylines[:, :, 3].astype(bool)
+    polylines = jnp.where(
+        is_point_valid[..., jnp.newaxis],
+        polylines,
+        jax.lax.stop_gradient(jnp.zeros_like(polylines)),
+    )
 
     if chunk_size is None or chunk_size >= num_polylines:
         _, _, distance_sign, distance_2d = _signed_distance_chunk(

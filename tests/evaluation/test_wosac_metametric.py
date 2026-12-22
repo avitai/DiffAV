@@ -280,3 +280,25 @@ class TestWosacMetametric:
             lambda p: jnp.sum(_nearest_lane_for_points(p, lanes, lane_valid=lane_valid)[1])
         )(pts)
         assert bool(jnp.all(jnp.isfinite(g_pts)))
+
+        # Passing precomputed linear_speed into compute_time_to_collision matches recomputation.
+        from diffav.evaluation.wosac_metametric import compute_time_to_collision
+        from diffav.physics.kinematics import compute_kinematic_features
+
+        t_grid = jnp.arange(6, dtype=jnp.float32) * 0.1
+        ego_x = 12.0 * t_grid
+        lead_x = 10.0 + 4.0 * t_grid
+        trajs = jnp.zeros((1, 2, 6, 4), dtype=jnp.float32)
+        trajs = trajs.at[0, 0, :, 0].set(ego_x).at[0, 1, :, 0].set(lead_x)
+        box_dims = jnp.array([[4.5, 2.0], [4.5, 2.0]], dtype=jnp.float32)
+        valid_agents = jnp.ones((2, 6), dtype=bool)
+        speed = compute_kinematic_features(
+            trajs[..., 0], trajs[..., 1], jnp.zeros_like(trajs[..., 0]), trajs[..., 2]
+        )[0]
+        ttc_recomputed = compute_time_to_collision(trajs, box_dims, valid_agents)
+        ttc_precomputed = compute_time_to_collision(
+            trajs, box_dims, valid_agents, linear_speed=speed
+        )
+        np.testing.assert_allclose(
+            np.asarray(ttc_precomputed), np.asarray(ttc_recomputed), rtol=1e-6, atol=1e-6
+        )

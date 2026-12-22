@@ -664,3 +664,59 @@ class TestRoundedBoxDistancesCore:
             jnp.zeros((0, 2), dtype=jnp.float32),
         )
         assert empty.shape == (0,)
+
+    def test_signed_distance_to_polylines_double_where_blocks_padded_nan_and_overflow(
+        self,
+    ) -> None:
+        """Padded NaN or 1e25 invalid vertices stay clean under debug_nans/infs and grad."""
+        from diffav.core.geometry import signed_distance_to_polylines
+
+        # Polyline 0 has valid segment (0,0)->(10,0) plus padded invalid vertices with NaN & 1e25.
+        polylines = jnp.array(
+            [
+                [
+                    [0.0, 0.0, 0.0, 1.0],
+                    [10.0, 0.0, 0.0, 1.0],
+                    [jnp.nan, jnp.nan, jnp.nan, 0.0],
+                    [1e25, 1e25, 1e25, 0.0],
+                ],
+                [
+                    [jnp.nan, 1e25, 0.0, 0.0],
+                    [1e25, jnp.nan, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ],
+            ],
+            dtype=jnp.float32,
+        )
+        pts = jnp.array([[5.0, 2.0, 0.0], [5.0, -3.0, 0.0]], dtype=jnp.float32)
+        invalid_polylines = polylines[1:]
+
+        with jax.debug_nans(True), jax.debug_infs(True):
+            dist_full = signed_distance_to_polylines(pts, polylines)
+            dist_chunked = signed_distance_to_polylines(pts, polylines, chunk_size=1)
+            grad_full = jax.grad(lambda p: jnp.sum(signed_distance_to_polylines(p, polylines)))(pts)
+            grad_chunked = jax.grad(
+                lambda p: jnp.sum(signed_distance_to_polylines(p, polylines, chunk_size=1))
+            )(pts)
+            # All-invalid polyline chunk must still produce finite gradients (zero).
+            grad_invalid = jax.grad(
+                lambda p: jnp.sum(signed_distance_to_polylines(p, invalid_polylines))
+            )(pts)
+
+        assert_forward_error(
+            dist_full,
+            np.array([-2.0, 3.0], dtype=np.float64),
+            condition=1.0,
+            what="signed_distance_to_polylines with padded NaN/1e25 vertices",
+        )
+        assert_forward_error(
+            dist_chunked,
+            np.array([-2.0, 3.0], dtype=np.float64),
+            condition=1.0,
+            what="chunked signed_distance_to_polylines with padded NaN/1e25 vertices",
+        )
+        assert bool(jnp.all(jnp.isfinite(grad_full)))
+        assert bool(jnp.all(jnp.isfinite(grad_chunked)))
+        assert bool(jnp.all(jnp.isfinite(grad_invalid)))
+        np.testing.assert_array_equal(np.asarray(grad_invalid), np.zeros_like(pts))

@@ -257,7 +257,8 @@ def pure_pursuit_steering(  # noqa: PLR0913
     valid = route_valid.astype(bool)
     if shifted_route is None:
         safe_waypoints = jnp.where(valid[:, None], route_waypoints, zero)
-        if num_waypoints >= 2:
+        is_zero_offset = isinstance(lateral_offset, (int, float)) and lateral_offset == 0.0
+        if num_waypoints >= 2 and not is_zero_offset:
             left_normal = compute_route_left_normals(route_waypoints, route_valid).astype(dtype)
             shifted_route = safe_waypoints + jnp.asarray(lateral_offset, dtype=dtype) * left_normal
         else:
