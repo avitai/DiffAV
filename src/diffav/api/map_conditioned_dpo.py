@@ -125,15 +125,31 @@ def _tokenizers_have_identical_state(
     policy_model: MapConditionedTrajectoryModel,
     reference_model: MapConditionedTrajectoryModel,
 ) -> bool:
-    """Return True when policy and reference tokenizers hold bit-identical state leaves."""
-    policy_leaves = jax.tree_util.tree_leaves(nnx.state(policy_model.tokenizer))
-    ref_leaves = jax.tree_util.tree_leaves(nnx.state(reference_model.tokenizer))
-    if len(policy_leaves) != len(ref_leaves):
+    """Return True when policy and reference tokenizers hold identical GraphDef and state.
+
+    Performs static GraphDef, PyTree structure, shape, and dtype checks on host,
+    then folds all leaf equality checks into a single device boolean (at most one
+    host synchronization rather than one per parameter leaf).
+    """
+    if nnx.graphdef(policy_model.tokenizer) != nnx.graphdef(reference_model.tokenizer):
         return False
-    return all(
-        a.shape == b.shape and a.dtype == b.dtype and bool(jnp.array_equal(a, b))
+    policy_state = nnx.state(policy_model.tokenizer)
+    ref_state = nnx.state(reference_model.tokenizer)
+    policy_leaves, policy_treedef = jax.tree_util.tree_flatten(policy_state)
+    ref_leaves, ref_treedef = jax.tree_util.tree_flatten(ref_state)
+    if policy_treedef != ref_treedef:
+        return False
+    if any(
+        a.shape != b.shape or a.dtype != b.dtype
         for a, b in zip(policy_leaves, ref_leaves, strict=True)
-    )
+    ):
+        return False
+    if not policy_leaves:
+        return True
+    all_equal = jnp.asarray(True)
+    for a, b in zip(policy_leaves, ref_leaves, strict=True):
+        all_equal = all_equal & jnp.array_equal(a, b)
+    return bool(all_equal)
 
 
 def map_conditioned_dpo_loss(  # noqa: PLR0913

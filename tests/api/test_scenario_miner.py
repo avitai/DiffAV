@@ -556,6 +556,24 @@ class TestAdversarialSearchSemantics:
             seeds[0].predictions.trajectories,
         )
 
+    def test_adversarial_search_skips_discarded_seed_diffusion_pass(
+        self, miner: ScenarioMiner, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """adversarial_search constructs contexts directly without calling generate()."""
+
+        def _forbid_generate(*args: object, **kwargs: object) -> object:
+            raise AssertionError("adversarial_search should not call generate()")
+
+        monkeypatch.setattr(ScenarioMiner, "generate", _forbid_generate)
+        cases = miner.adversarial_search(
+            _zero_planner(miner), budget=2, perturbation_steps=1, key=jax.random.key(9)
+        )
+        assert len(cases) == 2
+        assert {c.scenario.metadata.scenario_id for c in cases} == {
+            "adv_adversarial_000000",
+            "adv_adversarial_000001",
+        }
+
 
 @pytest.mark.slow
 class TestSteerGuidance:

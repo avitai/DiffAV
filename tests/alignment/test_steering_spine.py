@@ -511,3 +511,27 @@ class TestMakeAdversarialGuidance:
         assert bool(jnp.isfinite(reward))
         assert bool(jnp.all(jnp.isfinite(grad[:2])))
         assert bool(jnp.all(grad[2] == 0.0))
+
+        # Precomputed adversary_road_signed_distances matches inline road-edge scan.
+        from diffav.core.geometry import signed_distances_to_road_edges
+
+        edges = _square_road()
+        precomputed_signed = signed_distances_to_road_edges(pos[0], edges)
+        r_inline = adversarial_victim_reward(
+            pos,
+            adversary_index=0,
+            victim_index=1,
+            road_edges=edges,
+            valid_agents=valid_agents,
+            config=cfg,
+        )
+        r_shared = adversarial_victim_reward(
+            pos,
+            adversary_index=0,
+            victim_index=1,
+            road_edges=edges,
+            valid_agents=valid_agents,
+            config=cfg,
+            adversary_road_signed_distances=precomputed_signed,
+        )
+        assert float(r_shared) == pytest.approx(float(r_inline), rel=1e-6, abs=1e-6)
