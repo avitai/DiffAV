@@ -26,6 +26,7 @@ from artifex.generative_models.core.sampling.inference import (
 )
 from artifex.generative_models.extensions.base.constraints import PotentialGuidanceExtension
 from flax import nnx
+from substrax.control_flow import RematConfig, scan as remat_scan
 from substrax.control_flow.ad import filter_custom_jvp
 from substrax.control_flow.trees import combine, is_inexact_array, partition
 from substrax.math import safe_divide, safe_sqrt
@@ -976,7 +977,13 @@ def _ddpm_sample_loop(
         )
         return next_x, None
 
-    x_final, _ = jax.lax.scan(jax.checkpoint(denoise_step), x_init, timesteps)
+    x_final, _ = remat_scan(
+        denoise_step,
+        x_init,
+        timesteps,
+        kind="lax",
+        remat=RematConfig(prevent_cse=False),
+    )
     return x_final
 
 
@@ -1027,7 +1034,13 @@ def _ddim_sample_loop(
         )
         return next_x, None
 
-    x_final, _ = jax.lax.scan(jax.checkpoint(ddim_scan_step), x_init, (timesteps, t_prevs))
+    x_final, _ = remat_scan(
+        ddim_scan_step,
+        x_init,
+        (timesteps, t_prevs),
+        kind="lax",
+        remat=RematConfig(prevent_cse=False),
+    )
     return x_final
 
 

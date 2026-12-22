@@ -23,6 +23,7 @@ import jax.numpy as jnp
 from artifex.generative_models.core.sampling.inference import inference_view
 from datarax.core.element_batch import Element
 from flax import nnx
+from substrax.control_flow import RematConfig, scan as remat_scan
 
 from diffav.core.config import FactorizedBackboneHyperparams
 from diffav.core.constants import (
@@ -446,23 +447,25 @@ class MapConditionedTrajectoryModel(nnx.Module):
         local = to_agent_frame(trajectories, reference_pose)
         eval_diffusion = inference_view(self.diffusion)
 
-        @jax.checkpoint
-        def sample_loss(index: jax.Array, step_key: jax.Array) -> jax.Array:
-            """Denoising loss at the ``index``-th stratified timestep."""
-            return eval_diffusion.compute_loss_outputs(
+        def sample_step(carry: jax.Array, index: jax.Array) -> tuple[jax.Array, None]:
+            """Accumulate the denoising loss for one stratified sample."""
+            loss = eval_diffusion.compute_loss_outputs(
                 local,
                 anchor,
-                key=step_key,
+                key=jax.random.fold_in(key, index),
                 scene_tokens=scene_tokens,
                 scene_token_valid=scene_token_valid,
                 timestep_stratum=(index, num_samples),
             ).loss
+            return carry + loss, None
 
-        def body(index: jax.Array, carry: jax.Array) -> jax.Array:
-            """Accumulate the denoising loss for one stratified sample."""
-            return carry + sample_loss(index, jax.random.fold_in(key, index))
-
-        total = jax.lax.fori_loop(0, num_samples, body, jnp.array(0.0))
+        total, _ = remat_scan(
+            sample_step,
+            jnp.array(0.0, dtype=local.dtype),
+            jnp.arange(num_samples, dtype=jnp.int32),
+            kind="lax",
+            remat=RematConfig(prevent_cse=False),
+        )
         return -(total / num_samples)
 
 

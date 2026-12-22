@@ -232,3 +232,25 @@ class TestTrajectoryFlowModel:
         loss_val, grads = nnx.value_and_grad(loss_fn)(model)
         assert bool(jnp.isfinite(loss_val))
         assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree.leaves(grads))
+
+    def test_sample_forwards_x0_projection_to_flow_model_integrate(self) -> None:
+        """TrajectoryFlowModel.sample enforces clean-endpoint x0_projection constraints."""
+        from artifex.generative_models.core.configuration.projection_config import (
+            StaticThresholdConfig,
+        )
+
+        cfg = _small_flow_config()
+        model = TrajectoryFlowModel(cfg, rngs=nnx.Rngs(params=jax.random.key(0)))
+        _, ctx = _make_scene_data()
+        projection = StaticThresholdConfig(min_value=-0.25, max_value=0.25)
+        pred = model.sample(
+            ctx,
+            key=jax.random.key(5),
+            num_steps=4,
+            solver="euler",
+            x0_projection=projection,
+        )
+        assert pred.trajectories.shape == (_NUM_AGENTS, _FUTURE_STEPS, _STATE_DIM)
+        assert bool(jnp.all(jnp.isfinite(pred.trajectories)))
+        assert float(jnp.min(pred.trajectories)) >= -0.25 - 1e-6
+        assert float(jnp.max(pred.trajectories)) <= 0.25 + 1e-6
