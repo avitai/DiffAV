@@ -17,11 +17,13 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
+import jax
 from flax import nnx
 from substrax.checkpoint import (
     CheckpointMetadata,
     OrbaxCheckpointStore,
     Producer,
+    to_shape_dtype_struct,
     UnsupportedCheckpointError,
 )
 
@@ -141,6 +143,16 @@ class DiffAVCheckpointManager:
         if optimizer is not None:
             items[OPTIMIZER_ITEM] = nnx.state(optimizer)
         return items
+
+    @staticmethod
+    def _restore_templates(
+        model: nnx.Module, optimizer: nnx.Optimizer[Any] | None
+    ) -> dict[str, Any]:
+        """Zero-allocation sharding-preserving ``ShapeDtypeStruct`` restore templates."""
+        return jax.tree.map(
+            to_shape_dtype_struct,
+            DiffAVCheckpointManager._items(model, optimizer),
+        )
 
     def save(
         self,
@@ -316,7 +328,9 @@ class DiffAVCheckpointManager:
         record = self._record(latest)
         stored_version = self._architecture_version(latest, record, expected_architecture_version)
         try:
-            checkpoint = self._store.restore(latest, templates=self._items(model, optimizer))
+            checkpoint = self._store.restore(
+                latest, templates=self._restore_templates(model, optimizer)
+            )
         except (KeyError, ValueError, OSError, UnsupportedCheckpointError) as error:
             # A missing item, an array whose tree differs from the template, or
             # unreadable data on disk.

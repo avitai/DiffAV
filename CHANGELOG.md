@@ -27,6 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Adopt `substrax.control_flow.scan(..., kind="lax", remat=RematConfig(prevent_cse=False))`
+  across diffusion sampling (`models/trajectory_diffusion.py`) and stratified ELBO scans
+  (`alignment/dpo_trainer.py`, `api/map_conditioned.py`), zero-allocation
+  `substrax.checkpoint.to_shape_dtype_struct` restore templates (`models/checkpointing.py`),
+  and optional `x0_projection` forwarding in `TrajectoryFlowModel.sample`
+  (`models/trajectory_flow.py`).
 - Advance sibling dependency pins to `substrax>=0.1.50,<0.1.51`, `calibrax>=0.1.37,<0.1.38`,
   `datarax>=0.1.25,<0.1.26`, `avitai-artifex>=0.1.26,<0.1.27`, and `opifex>=0.2.29,<0.2.30`;
   reuse single-pass `bootstrap_p_value_from_interval` in `evaluation/promotion.py` (3x fewer

@@ -286,6 +286,19 @@ class TestDiffAVCheckpointManager:
         assert state.architecture_version == 1
         assert _params_equal(model, fresh_model)
 
+    def test_restore_templates_are_abstract_shape_dtype_structs(
+        self,
+        model: _SimpleModel,
+    ) -> None:
+        """Restore passes zero-allocation ShapeDtypeStruct templates rather than live arrays."""
+        optimizer = nnx.Optimizer(model, optax.adam(1e-3), wrt=nnx.Param)
+        templates = DiffAVCheckpointManager._restore_templates(  # pyright: ignore[reportPrivateUsage]
+            model, optimizer
+        )
+        leaves = jax.tree.leaves(templates)
+        assert leaves
+        assert all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in leaves)
+
     def test_restore_rejects_version_mismatch_before_loading(
         self,
         manager: DiffAVCheckpointManager,

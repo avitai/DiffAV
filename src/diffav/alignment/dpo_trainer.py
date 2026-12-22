@@ -35,6 +35,7 @@ from artifex.generative_models.training.rl import (
 )
 from flax import nnx
 from jax.sharding import NamedSharding, PartitionSpec
+from substrax.control_flow import RematConfig, scan as remat_scan
 from substrax.spmd import replicate_module_on_mesh
 from substrax.spmd.data_parallel import (
     create_data_parallel_sharding,
@@ -197,22 +198,24 @@ def _compute_single_log_prob(
     """
     eval_model = inference_view(model)
 
-    @jax.checkpoint
-    def sample_loss(sample_index: jax.Array, step_key: jax.Array) -> jax.Array:
+    def sample_step(carry: jax.Array, sample_index: jax.Array) -> tuple[jax.Array, None]:
+        """Accumulate denoising loss for one stratified (timestep, noise) draw."""
         outputs = eval_model.compute_loss_outputs(
             trajectory,
             scene_ctx,
-            key=step_key,
+            key=jax.random.fold_in(key, sample_index),
             valid_mask=valid_mask,
             timestep_stratum=(sample_index, num_samples),
         )
-        return outputs.loss
+        return carry + outputs.loss, None
 
-    def body_fn(i: jax.Array, carry: jax.Array) -> jax.Array:
-        """Accumulate denoising loss for one stratified (timestep, noise) draw."""
-        return carry + sample_loss(i, jax.random.fold_in(key, i))
-
-    total_loss = jax.lax.fori_loop(0, num_samples, body_fn, jnp.array(0.0, dtype=trajectory.dtype))
+    total_loss, _ = remat_scan(
+        sample_step,
+        jnp.array(0.0, dtype=trajectory.dtype),
+        jnp.arange(num_samples, dtype=jnp.int32),
+        kind="lax",
+        remat=RematConfig(prevent_cse=False),
+    )
     return -(total_loss / num_samples)
 
 

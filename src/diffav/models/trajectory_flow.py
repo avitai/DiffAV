@@ -21,7 +21,9 @@ from artifex.generative_models.core.configuration.flow_config import (
     VALID_FLOW_MATCHING_SOLVERS,
     VALID_FLOW_PREDICTION_TYPES,
 )
+from artifex.generative_models.core.configuration.projection_config import CleanEstimateProjection
 from artifex.generative_models.core.sampling.inference import inference_view
+from artifex.generative_models.core.sampling.projection import CleanEstimateProjector
 from artifex.generative_models.models.flow.flow_matching import (
     FlowMatchingModel,
     prediction_to_velocity,
@@ -388,6 +390,7 @@ class TrajectoryFlowModel(nnx.Module):
         scene_token_valid: jax.Array | None = None,
         agent_valid_mask: jax.Array | None = None,
         time_valid_mask: jax.Array | None = None,
+        x0_projection: CleanEstimateProjection | CleanEstimateProjector | None = None,
     ) -> TrajectoryPrediction:
         """Generate trajectories by ODE integration from ``t = 0`` Gaussian noise to ``t = 1``."""
         if temperature < 0.0:
@@ -413,6 +416,7 @@ class TrajectoryFlowModel(nnx.Module):
             x_init,
             num_steps=num_steps,
             solver=solver,
+            x0_projection=x0_projection,
             conditioning=cond,
         )[0]
         x_final = self.denormalize_states(x_final)
