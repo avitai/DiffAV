@@ -487,29 +487,20 @@ class TestBatchedGeneration:
 class TestAdversarialSearchSemantics:
     """budget = candidates explored; threshold filters; keys vary; predictions match."""
 
-    def test_explores_exactly_budget_candidates(
-        self, miner: ScenarioMiner, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """No 4x overgeneration: exactly budget candidates are generated."""
-        requested: dict[str, int] = {}
-        original = ScenarioMiner.generate
+    def test_explores_exactly_budget_candidates(self, miner: ScenarioMiner) -> None:
+        """No 4x overgeneration: exactly budget candidates are evaluated."""
+        evaluated: list[SceneContext] = []
+        base_planner = _zero_planner(miner)
 
-        def spy(
-            self: ScenarioMiner,
-            scenario_type: ScenarioType | str,
-            density: Density | str,
-            *,
-            count: int,
-            key: jax.Array,
-        ) -> list[Scenario]:
-            requested["count"] = count
-            return original(self, scenario_type, density, count=count, key=key)
+        def counting_planner(context: SceneContext) -> TrajectoryPrediction:
+            evaluated.append(context)
+            return base_planner(context)
 
-        monkeypatch.setattr(ScenarioMiner, "generate", spy)
-        miner.adversarial_search(
-            _zero_planner(miner), budget=2, perturbation_steps=1, key=jax.random.key(0)
+        cases = miner.adversarial_search(
+            counting_planner, budget=2, perturbation_steps=1, key=jax.random.key(0)
         )
-        assert requested["count"] == 2
+        assert len(evaluated) == 2
+        assert len(cases) == 2
 
     def test_severity_threshold_filters_healthy_planners(self, miner: ScenarioMiner) -> None:
         """Candidates below the severity threshold are not failure cases."""

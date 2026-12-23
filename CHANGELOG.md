@@ -114,6 +114,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Compute exact `O(N)` analytical Gohberg-Koltracht mixed condition numbers for
+  linear weight-soup combinations in `tests/alignment/test_weight_soup.py` (with a
+  small-matrix positive control against `substrax.testing.accuracy.mixed_condition_number`)
+  to avoid multi-gigabyte dense host Jacobian allocations, and count evaluated
+  `planner_fn` calls in `TestAdversarialSearchSemantics.test_explores_exactly_budget_candidates`.
 - Filter channel-3 padded polyline vertices and `< 2`-point rows in
   `wosac_oracle._build_wod_protos`; score `PDMClosedPlanner` road-edge off-road
   penalties through `signed_distances_to_road_edges` (`ROAD_EDGE_Z_STRETCH = 3.0`);
