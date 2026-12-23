@@ -30,6 +30,41 @@ def _param_leaves(model: TrajectoryDiffusionModel) -> list[jax.Array]:
     return jax.tree_util.tree_leaves(nnx.state(model, nnx.Param))
 
 
+def _linear_combination_condition(
+    weights: tuple[float, ...],
+    leaves: tuple[jax.Array, ...],
+    reference: np.ndarray,
+) -> float:
+    """Exact O(N) Gohberg-Koltracht mixed condition number for ``sum(w_k * x_k)``."""
+    ref_norm = float(np.max(np.abs(reference)))
+    if ref_norm == 0.0:
+        return 1.0
+    sensitivity = np.zeros(reference.shape, dtype=np.float64)
+    for weight, leaf in zip(weights, leaves, strict=True):
+        sensitivity += abs(float(weight)) * np.abs(np.asarray(leaf, dtype=np.float64))
+    return max(1.0, float(np.max(sensitivity)) / ref_norm)
+
+
+def _assert_soup_matches_linear_combination(
+    soup_leaves: list[jax.Array],
+    model_leaf_lists: tuple[list[jax.Array], ...],
+    weights: tuple[float, ...],
+    *,
+    what: str,
+) -> None:
+    """Verify every parameter leaf against its float64 linear combination."""
+    for s, *inputs in zip(soup_leaves, *model_leaf_lists, strict=True):
+        inputs_tuple = tuple(inputs)
+        ref = np.zeros(np.asarray(s).shape, dtype=np.float64)
+        for weight, leaf in zip(weights, inputs_tuple, strict=True):
+            ref += float(weight) * np.asarray(leaf, dtype=np.float64)
+        if float(np.max(np.abs(ref))) == 0.0:
+            np.testing.assert_array_equal(np.asarray(s), np.zeros_like(np.asarray(s)))
+        else:
+            cond = _linear_combination_condition(weights, inputs_tuple, ref)
+            assert_forward_error(s, ref, condition=cond, what=what)
+
+
 class TestMakeWeightSoup:
     def test_lambda_zero_equals_base(self) -> None:
         base, target = _make_model(0), _make_model(1)
@@ -46,18 +81,12 @@ class TestMakeWeightSoup:
     def test_lambda_half_is_exact_mean(self) -> None:
         base, target = _make_model(0), _make_model(1)
         soup = make_weight_soup(base, target, 0.5)
-        for s, b, t in zip(
-            _param_leaves(soup), _param_leaves(base), _param_leaves(target), strict=True
-        ):
-            with jax.enable_x64(True):
-                b64 = jnp.asarray(np.asarray(b, dtype=np.float64))
-                t64 = jnp.asarray(np.asarray(t, dtype=np.float64))
-                ref = 0.5 * b64 + 0.5 * t64
-            if float(np.max(np.abs(np.asarray(ref)))) == 0.0:
-                np.testing.assert_array_equal(np.asarray(s), np.zeros_like(np.asarray(s)))
-            else:
-                cond = mixed_condition_number(lambda x, y: 0.5 * x + 0.5 * y, b, t)
-                assert_forward_error(s, ref, condition=cond, what="midpoint weight soup")
+        _assert_soup_matches_linear_combination(
+            _param_leaves(soup),
+            (_param_leaves(base), _param_leaves(target)),
+            (0.5, 0.5),
+            what="midpoint weight soup",
+        )
 
     def test_invalid_lambda_raises(self) -> None:
         base, target = _make_model(0), _make_model(1)
@@ -100,29 +129,41 @@ class TestMakeRewardedSoup:
         models = (_make_model(0), _make_model(1), _make_model(2))
         weights = (0.2, 0.5, 0.3)
         soup = make_rewarded_soup(models, weights)
-        for s, p0, p1, p2 in zip(
+        _assert_soup_matches_linear_combination(
             _param_leaves(soup),
-            _param_leaves(models[0]),
-            _param_leaves(models[1]),
-            _param_leaves(models[2]),
-            strict=True,
-        ):
-            with jax.enable_x64(True):
-                ref = (
-                    0.2 * jnp.asarray(np.asarray(p0, dtype=np.float64))
-                    + 0.5 * jnp.asarray(np.asarray(p1, dtype=np.float64))
-                    + 0.3 * jnp.asarray(np.asarray(p2, dtype=np.float64))
-                )
-            if float(np.max(np.abs(np.asarray(ref)))) == 0.0:
-                np.testing.assert_array_equal(np.asarray(s), np.zeros_like(np.asarray(s)))
-            else:
-                cond = mixed_condition_number(
-                    lambda a, b, c: 0.2 * a + 0.5 * b + 0.3 * c,
-                    p0,
-                    p1,
-                    p2,
-                )
-                assert_forward_error(s, ref, condition=cond, what="3-model barycentric soup")
+            tuple(_param_leaves(m) for m in models),
+            weights,
+            what="3-model barycentric soup",
+        )
+
+    def test_linear_combination_condition_matches_mixed_condition_number(self) -> None:
+        """Positive control: analytical O(N) helper matches dense mixed_condition_number."""
+        rng = np.random.default_rng(42)
+        a = jnp.asarray(rng.standard_normal((4, 4)), dtype=jnp.float32)
+        b = jnp.asarray(rng.standard_normal((4, 4)), dtype=jnp.float32)
+        c = jnp.asarray(rng.standard_normal((4, 4)), dtype=jnp.float32)
+
+        convex_ref = (
+            0.2 * np.asarray(a, dtype=np.float64)
+            + 0.5 * np.asarray(b, dtype=np.float64)
+            + 0.3 * np.asarray(c, dtype=np.float64)
+        )
+        assert _linear_combination_condition(
+            (0.2, 0.5, 0.3), (a, b, c), convex_ref
+        ) == pytest.approx(
+            mixed_condition_number(lambda x, y, z: 0.2 * x + 0.5 * y + 0.3 * z, a, b, c),
+            rel=1e-14,
+        )
+
+        # Near-cancelling affine combination exercises kappa > 1.
+        b_near = a + jnp.asarray(1e-3, dtype=jnp.float32) * b
+        affine_ref = -0.5 * np.asarray(a, dtype=np.float64) + 1.5 * np.asarray(
+            b_near, dtype=np.float64
+        )
+        assert _linear_combination_condition((-0.5, 1.5), (a, b_near), affine_ref) == pytest.approx(
+            mixed_condition_number(lambda x, y: -0.5 * x + 1.5 * y, a, b_near),
+            rel=1e-14,
+        )
 
     def test_supports_arbitrary_nnx_module_hierarchy(self) -> None:
         """Works generically on composite NNX modules (e.g., tokenizer + backbone)."""
@@ -165,18 +206,12 @@ class TestMakeRewardedSoup:
         """Setting validate_simplex=False permits affine extrapolation weights."""
         m0, m1 = _make_model(0), _make_model(1)
         extrap = make_rewarded_soup((m0, m1), (-0.5, 1.5), validate_simplex=False)
-        for s, p0, p1 in zip(
-            _param_leaves(extrap), _param_leaves(m0), _param_leaves(m1), strict=True
-        ):
-            with jax.enable_x64(True):
-                ref = -0.5 * jnp.asarray(np.asarray(p0, dtype=np.float64)) + 1.5 * jnp.asarray(
-                    np.asarray(p1, dtype=np.float64)
-                )
-            if float(np.max(np.abs(np.asarray(ref)))) == 0.0:
-                np.testing.assert_array_equal(np.asarray(s), np.zeros_like(np.asarray(s)))
-            else:
-                cond = mixed_condition_number(lambda a, b: -0.5 * a + 1.5 * b, p0, p1)
-                assert_forward_error(s, ref, condition=cond, what="affine extrapolated soup")
+        _assert_soup_matches_linear_combination(
+            _param_leaves(extrap),
+            (_param_leaves(m0), _param_leaves(m1)),
+            (-0.5, 1.5),
+            what="affine extrapolated soup",
+        )
 
     def test_map_conditioned_trajectory_model_rewarded_soup(self) -> None:
         """Three-expert Rewarded Soup interpolates a full MapConditionedTrajectoryModel."""
@@ -218,23 +253,13 @@ class TestMakeRewardedSoup:
         )
         # Verify parameter leaves match convex combination.
         s_leaves = jax.tree_util.tree_leaves(nnx.state(soup, nnx.Param))
-        p_lists = [jax.tree_util.tree_leaves(nnx.state(m, nnx.Param)) for m in models]
-        for s, p0, p1, p2 in zip(s_leaves, p_lists[0], p_lists[1], p_lists[2], strict=True):
-            with jax.enable_x64(True):
-                ref = (
-                    0.2 * jnp.asarray(np.asarray(p0, dtype=np.float64))
-                    + 0.5 * jnp.asarray(np.asarray(p1, dtype=np.float64))
-                    + 0.3 * jnp.asarray(np.asarray(p2, dtype=np.float64))
-                )
-            if float(np.max(np.abs(np.asarray(ref)))) == 0.0:
-                np.testing.assert_array_equal(np.asarray(s), np.zeros_like(np.asarray(s)))
-            else:
-                cond = mixed_condition_number(
-                    lambda a, b, c: 0.2 * a + 0.5 * b + 0.3 * c, p0, p1, p2
-                )
-                assert_forward_error(
-                    s, ref, condition=cond, what="MapConditionedTrajectoryModel soup"
-                )
+        p_lists = tuple(jax.tree_util.tree_leaves(nnx.state(m, nnx.Param)) for m in models)
+        _assert_soup_matches_linear_combination(
+            s_leaves,
+            p_lists,
+            (0.2, 0.5, 0.3),
+            what="MapConditionedTrajectoryModel soup",
+        )
 
 
 class TestSimplexGrid:
