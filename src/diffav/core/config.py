@@ -6,6 +6,8 @@ reused by config dataclasses across the package.
 
 from __future__ import annotations
 
+import math
+import operator
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -130,18 +132,75 @@ class FactorizedBackboneHyperparams:
 
 
 def validate_positive(field_name: str, value: int | float) -> None:
-    """Validate that a numeric field is strictly positive.
+    """Validate that a numeric field is finite and strictly positive.
 
     Args:
         field_name: Name of the field (for error messages).
         value: Value to validate.
 
     Raises:
-        ValueError: If value is not positive.
+        TypeError: If ``value`` is a ``bool``.
+        ValueError: If ``value`` is non-finite or not positive.
     """
+    if isinstance(value, bool):
+        msg = f"{field_name} must be a real number, got bool"
+        raise TypeError(msg)
+    if not math.isfinite(value):
+        msg = f"{field_name} must be positive and finite, got {value}"
+        raise ValueError(msg)
     if value <= 0:
         msg = f"{field_name} must be positive, got {value}"
         raise ValueError(msg)
+
+
+def validate_non_negative(field_name: str, value: int | float) -> None:
+    """Validate that a numeric field is finite and non-negative.
+
+    Args:
+        field_name: Name of the field (for error messages).
+        value: Value to validate.
+
+    Raises:
+        TypeError: If ``value`` is a ``bool``.
+        ValueError: If ``value`` is non-finite or negative.
+    """
+    if isinstance(value, bool):
+        msg = f"{field_name} must be a real number, got bool"
+        raise TypeError(msg)
+    if not math.isfinite(value):
+        msg = f"{field_name} must be non-negative and finite, got {value}"
+        raise ValueError(msg)
+    if value < 0:
+        msg = f"{field_name} must be non-negative, got {value}"
+        raise ValueError(msg)
+
+
+def validate_positive_int(field_name: str, value: int) -> int:
+    """Validate a PEP 357 integer scalar as strictly positive, rejecting ``bool``.
+
+    Args:
+        field_name: Name of the field (for error messages).
+        value: Integer value to validate.
+
+    Returns:
+        Validated plain Python ``int``.
+
+    Raises:
+        TypeError: If ``value`` is a ``bool`` or does not implement ``__index__``.
+        ValueError: If ``value`` is less than ``1``.
+    """
+    if isinstance(value, bool):
+        msg = f"{field_name} must be a positive integer, got bool"
+        raise TypeError(msg)
+    try:
+        resolved = operator.index(value)
+    except TypeError as exc:
+        msg = f"{field_name} must be a positive integer, got {type(value).__name__}"
+        raise TypeError(msg) from exc
+    if resolved < 1:
+        msg = f"{field_name} must be a positive integer >= 1, got {resolved}"
+        raise ValueError(msg)
+    return resolved
 
 
 def validate_transformer_fields(
@@ -152,7 +211,7 @@ def validate_transformer_fields(
 ) -> None:
     """Validate fields common to transformer-based configs.
 
-    Checks ``hidden_dim`` and ``num_heads`` are positive and that
+    Checks ``hidden_dim`` and ``num_heads`` are positive integers and that
     ``hidden_dim`` is divisible by ``num_heads``.  Additional fields
     can be validated via *extra_positive*.
 
@@ -160,18 +219,19 @@ def validate_transformer_fields(
         hidden_dim: Transformer hidden dimension.
         num_heads: Number of attention heads.
         extra_positive: Optional mapping of field name to value, each
-            validated as strictly positive.
+            validated as finite and strictly positive.
 
     Raises:
+        TypeError: If ``hidden_dim`` or ``num_heads`` is not an integer or is a ``bool``.
         ValueError: If any constraint is violated.
     """
-    validate_positive("hidden_dim", hidden_dim)
-    validate_positive("num_heads", num_heads)
+    h_dim = validate_positive_int("hidden_dim", hidden_dim)
+    heads = validate_positive_int("num_heads", num_heads)
     if extra_positive:
         for name, value in extra_positive.items():
             validate_positive(name, value)
-    if hidden_dim % num_heads != 0:
-        msg = f"hidden_dim ({hidden_dim}) must be divisible by num_heads ({num_heads})"
+    if h_dim % heads != 0:
+        msg = f"hidden_dim ({h_dim}) must be divisible by num_heads ({heads})"
         raise ValueError(msg)
 
 
@@ -204,16 +264,17 @@ def validate_factorized_backbone_fields(
         mlp_ratio: Feed-forward width multiplier.
         extra_positive: Optional additional fields to validate as positive.
     """
-    positive_fields: dict[str, int | float] = {
-        "num_blocks": num_blocks,
-        "num_temporal_layers": num_temporal_layers,
-        "num_social_layers": num_social_layers,
-        "state_dim": state_dim,
-        "num_agents_max": num_agents_max,
-        "future_steps": future_steps,
-        "context_dim": context_dim,
-        "mlp_ratio": mlp_ratio,
-    }
+    for name, int_val in (
+        ("num_blocks", num_blocks),
+        ("num_temporal_layers", num_temporal_layers),
+        ("num_social_layers", num_social_layers),
+        ("state_dim", state_dim),
+        ("num_agents_max", num_agents_max),
+        ("future_steps", future_steps),
+        ("context_dim", context_dim),
+    ):
+        validate_positive_int(name, int_val)
+    positive_fields: dict[str, int | float] = {"mlp_ratio": mlp_ratio}
     if extra_positive:
         positive_fields.update(extra_positive)
 

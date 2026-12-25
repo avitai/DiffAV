@@ -58,6 +58,12 @@ class TestSE2SmootherConfig:
             SE2SmootherConfig(max_position_correction_m=0.0)
         with pytest.raises(ValueError, match="max_heading_correction_rad"):
             SE2SmootherConfig(max_heading_correction_rad=-0.1)
+        with pytest.raises(ValueError, match="lateral_slip_weight"):
+            SE2SmootherConfig(lateral_slip_weight=float("nan"))
+        with pytest.raises(ValueError, match="position_weight"):
+            SE2SmootherConfig(position_weight=float("inf"))
+        with pytest.raises(TypeError, match="max_iterations"):
+            SE2SmootherConfig(max_iterations=True)
 
 
 class TestSmoothSE2Trajectory:
