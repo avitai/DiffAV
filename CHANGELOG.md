@@ -114,6 +114,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Set `use_fast_variance=False` across all eight `nnx.LayerNorm` layers in
+  `data/encoders/{agent,ego,fusion,lidar}.py` and `models/factorized_backbone.py`
+  to avoid single-pass `float32` variance cancellation on shifted inputs; reject
+  `bool`, `NaN`, and `±Inf` in `core/config.py` and `planners/se2_smoother.py`
+  validators (with PEP 357 integer checks on integer config fields); and import
+  `datarax` indexed-source helpers in `data/wod_source.py` from public
+  `datarax.sources` rather than private `datarax.sources.eager_source`.
 - Compute exact `O(N)` analytical Gohberg-Koltracht mixed condition numbers for
   linear weight-soup combinations in `tests/alignment/test_weight_soup.py` (with a
   small-matrix positive control against `substrax.testing.accuracy.mixed_condition_number`)
