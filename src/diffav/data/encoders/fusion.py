@@ -103,7 +103,7 @@ class SceneFusionOperator(CrossModalOperator):
             )
 
         self.output_proj = nnx.Linear(dim, dim, rngs=rngs)
-        self.output_norm = nnx.LayerNorm(dim, rngs=rngs)
+        self.output_norm = nnx.LayerNorm(dim, use_fast_variance=False, rngs=rngs)
 
     def _gather_tokens(self, data: dict[str, Any]) -> jnp.ndarray:
         """Gather modality embeddings into a single token sequence.

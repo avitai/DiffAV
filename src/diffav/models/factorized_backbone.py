@@ -182,7 +182,7 @@ class _MapCrossAttentionSublayer(nnx.Module):
         rngs: nnx.Rngs,
     ) -> None:
         """Build the query norm and the cross-attention kernel."""
-        self.norm = nnx.LayerNorm(num_features=hidden_dim, rngs=rngs)
+        self.norm = nnx.LayerNorm(num_features=hidden_dim, use_fast_variance=False, rngs=rngs)
         self.attn = nnx.MultiHeadAttention(
             num_heads=num_heads,
             in_features=hidden_dim,
@@ -244,7 +244,7 @@ class _AdaLNAttentionSublayer(nnx.Module):
         rngs: nnx.Rngs,
     ) -> None:
         """Build the norm and attention kernel."""
-        self.norm = nnx.LayerNorm(num_features=hidden_dim, rngs=rngs)
+        self.norm = nnx.LayerNorm(num_features=hidden_dim, use_fast_variance=False, rngs=rngs)
         self.attn = nnx.MultiHeadAttention(
             num_heads=num_heads,
             in_features=hidden_dim,
@@ -306,7 +306,7 @@ class _FactorizedBlock(nnx.Module):
                 for _ in range(config.num_social_layers)
             ]
         )
-        self.ffn_norm = nnx.LayerNorm(num_features=hidden, rngs=rngs)
+        self.ffn_norm = nnx.LayerNorm(num_features=hidden, use_fast_variance=False, rngs=rngs)
         self.ffn = FeedForwardNetwork(
             in_features=hidden,
             hidden_features=int(hidden * config.mlp_ratio),
@@ -429,7 +429,7 @@ class FactorizedSceneBackbone(nnx.Module):
         self.blocks = nnx.List(
             [_FactorizedBlock(config, rngs=rngs) for _ in range(config.num_blocks)]
         )
-        self.output_norm = nnx.LayerNorm(num_features=hidden, rngs=rngs)
+        self.output_norm = nnx.LayerNorm(num_features=hidden, use_fast_variance=False, rngs=rngs)
         self.output_proj = nnx.Linear(hidden, config.state_dim, rngs=rngs)
         self.output_adaln = AdaptiveLayerNormModulation(
             AdaptiveLayerNormModulationConfig(

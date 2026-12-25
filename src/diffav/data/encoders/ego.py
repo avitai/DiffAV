@@ -58,7 +58,7 @@ class EgoEncoder(OperatorModule):
 
         self.mlp1 = nnx.Linear(config.mlp_hidden, config.mlp_hidden, rngs=rngs)
         self.mlp2 = nnx.Linear(config.mlp_hidden, config.embed_dim, rngs=rngs)
-        self.norm = nnx.LayerNorm(config.embed_dim, rngs=rngs)
+        self.norm = nnx.LayerNorm(config.embed_dim, use_fast_variance=False, rngs=rngs)
 
     def apply(
         self,
