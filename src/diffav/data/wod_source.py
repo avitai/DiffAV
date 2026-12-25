@@ -33,25 +33,28 @@ from datarax.core.block_order import BlockOrder, buffer_bytes
 from datarax.core.config import StructuralConfig
 from datarax.core.data_source import (
     DataSourceModule,
-    host_rows,
     HostRead,
     Provenance,
     record_words,
     RecordIdentity,
 )
 from datarax.core.element_batch import Batch, Element
-from datarax.core.index_words import from_words, low_words, to_words
+from datarax.core.index_words import from_words, to_words
 from datarax.core.prng import pass_seed
 from datarax.core.spec import array_to_spec, device_spec
 from datarax.sources import (
+    host_rows,
     iter_tfrecord_records,
+    low_words,
+    named_batch,
     payload as read_tfrecord_payload,
+    read_host_batch,
     record_index,
     resolve_wrapped_indices,
+    run_words,
     ShardIndex,
     StreamChunk,
 )
-from datarax.sources.eager_source import named_batch, read_host_batch, run_words
 from datarax.sources.stream_iterator import StreamBatches
 from flax import nnx
 from jax.core import Tracer
