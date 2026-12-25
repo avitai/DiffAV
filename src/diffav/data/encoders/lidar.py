@@ -76,7 +76,7 @@ class LiDAREncoder(OperatorModule):
         self._cfg = config
 
         self.point_proj = nnx.Linear(_POINT_COORDINATE_DIM, config.embed_dim, rngs=rngs)
-        self.point_norm = nnx.LayerNorm(config.embed_dim, rngs=rngs)
+        self.point_norm = nnx.LayerNorm(config.embed_dim, use_fast_variance=False, rngs=rngs)
 
         self.transformer_layers = nnx.List(
             [

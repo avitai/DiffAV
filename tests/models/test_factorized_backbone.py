@@ -12,9 +12,10 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from flax import nnx
-from substrax.testing.accuracy import assert_forward_error
+from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 from diffav.models.factorized_backbone import (
     FactorizedSceneBackbone,
@@ -562,3 +563,112 @@ class TestMapCrossAttention:
         block_chunks = backbone.blocks[0].adaln(cond)
         out_chunks = backbone.output_adaln(cond)
         assert all(float(jnp.max(chunk)) < -1.5 for chunk in (*block_chunks, *out_chunks))
+
+    def test_all_layernorms_disable_fast_variance_and_avoid_shifted_cancellation(self) -> None:
+        """All DiffAV nnx.LayerNorm layers use two-pass variance and pass shifted-input accuracy."""
+        from diffav.core.types import FusionStrategy
+        from diffav.data.encoders.agent import AgentEncoder, AgentEncoderConfig
+        from diffav.data.encoders.ego import EgoEncoder, EgoEncoderConfig
+        from diffav.data.encoders.fusion import SceneFusionConfig, SceneFusionOperator
+        from diffav.data.encoders.lidar import LiDAREncoder, LiDAREncoderConfig
+
+        backbone = _make_backbone(use_map_cross_attention=True, scene_token_dim=_TOKEN_DIM)
+        rngs = nnx.Rngs(params=jax.random.key(7))
+        modules: tuple[nnx.Module, ...] = (
+            backbone,
+            AgentEncoder(AgentEncoderConfig(embed_dim=16, num_heads=2), rngs=rngs),
+            EgoEncoder(EgoEncoderConfig(embed_dim=16), rngs=rngs),
+            SceneFusionOperator(
+                SceneFusionConfig(
+                    embed_dim=16,
+                    num_heads=2,
+                    fusion_strategy=FusionStrategy.ADDITIVE,
+                    input_fields=("ego_emb", "agent_emb"),
+                    output_fields=("scene_tokens",),
+                ),
+                rngs=rngs,
+            ),
+            LiDAREncoder(LiDAREncoderConfig(embed_dim=16, num_heads=2, num_layers=1), rngs=rngs),
+        )
+        layer_norms = [
+            module
+            for root in modules
+            for _, module in nnx.iter_modules(root)
+            if isinstance(module, nnx.LayerNorm)
+        ]
+        # Positive control: backbone (4+ norms) + 4 encoders must yield >= 8 LayerNorms.
+        assert len(layer_norms) >= 8
+        assert all(not ln.use_fast_variance for ln in layer_norms)
+
+        # Derived-condition shifted-input check (|mean| >> std): naive E[x^2] - E[x]^2 cancels to
+        # ~1e3 error, while two-pass variance tracks float64 within LAPACK forward bounds.
+        x32 = jnp.asarray(1e4 + np.linspace(-1.0, 1.0, _HIDDEN), dtype=jnp.float32)[None, :]
+
+        def _two_pass_layer_norm(arr: jax.Array) -> jax.Array:
+            mean = jnp.mean(arr, axis=-1, keepdims=True)
+            var = jnp.mean(jnp.square(arr - mean), axis=-1, keepdims=True)
+            return (arr - mean) / jnp.sqrt(var + jnp.asarray(1e-6, dtype=arr.dtype))
+
+        with jax.enable_x64(True):
+            ref64 = _two_pass_layer_norm(jnp.asarray(np.asarray(x32, dtype=np.float64)))
+        cond = mixed_condition_number(_two_pass_layer_norm, x32)
+        assert cond > 1e3
+        assert_forward_error(
+            backbone.output_norm(x32),
+            ref64,
+            condition=cond,
+            what="two-pass LayerNorm on shifted float32",
+        )
+
+    def test_strict_dtype_promotion_float32_backbone_and_models(self) -> None:
+        """Core float32 backbone, diffusion, and flow paths run under strict dtype promotion."""
+        from diffav.models.trajectory_flow import (
+            FlowScheduleConfig,
+            TrajectoryFlowConfig,
+            TrajectoryFlowModel,
+        )
+
+        backbone = _make_backbone(use_map_cross_attention=True, scene_token_dim=_TOKEN_DIM)
+        traj, t, ctx = _inputs()
+        tokens = _scene_tokens()
+        valid = jnp.ones((_SCENE_TOKENS,), dtype=jnp.bool_)
+
+        diff_cfg = support.make_diffusion_config(
+            future_steps=_STEPS,
+            num_agents_max=_AGENTS + 1,
+            context_dim=_CONTEXT,
+            hidden_dim=_HIDDEN,
+            num_heads=4,
+            num_blocks=1,
+            num_timesteps=4,
+        )
+        diff_model = support.make_diffusion_model(diff_cfg, seed=11)
+
+        flow_cfg = TrajectoryFlowConfig(
+            hidden_dim=_HIDDEN,
+            num_heads=4,
+            num_blocks=1,
+            future_steps=_STEPS,
+            num_agents_max=_AGENTS + 1,
+            state_dim=_STATE,
+            context_dim=_CONTEXT,
+            schedule=FlowScheduleConfig(num_steps=2),
+        )
+        flow_model = TrajectoryFlowModel(flow_cfg, rngs=nnx.Rngs(params=jax.random.key(12)))
+
+        with jax.numpy_dtype_promotion("strict"):
+            bb_out = backbone(traj, t, ctx, scene_tokens=tokens, scene_token_valid=valid)
+            diff_loss = diff_model.compute_loss(traj, ctx, key=jax.random.key(1))
+            diff_sample = diff_model.sample(ctx, key=jax.random.key(2))
+            flow_loss, _ = flow_model.compute_loss(traj, ctx, key=jax.random.key(3))
+            flow_sample = flow_model.sample(ctx, key=jax.random.key(4))
+
+        assert bb_out.dtype == jnp.float32 and bool(jnp.all(jnp.isfinite(bb_out)))
+        assert diff_loss.dtype == jnp.float32 and bool(jnp.isfinite(diff_loss))
+        assert diff_sample.trajectories.dtype == jnp.float32 and bool(
+            jnp.all(jnp.isfinite(diff_sample.trajectories))
+        )
+        assert flow_loss.dtype == jnp.float32 and bool(jnp.isfinite(flow_loss))
+        assert flow_sample.trajectories.dtype == jnp.float32 and bool(
+            jnp.all(jnp.isfinite(flow_sample.trajectories))
+        )

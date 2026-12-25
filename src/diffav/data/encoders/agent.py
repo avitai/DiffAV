@@ -74,7 +74,7 @@ class AgentEncoder(OperatorModule):
         self._cfg = config
 
         self.input_proj = nnx.Linear(config.mlp_hidden, config.embed_dim, rngs=rngs)
-        self.input_norm = nnx.LayerNorm(config.embed_dim, rngs=rngs)
+        self.input_norm = nnx.LayerNorm(config.embed_dim, use_fast_variance=False, rngs=rngs)
 
         self.temporal_attn = TransformerEncoderBlock(
             hidden_dim=config.embed_dim,
