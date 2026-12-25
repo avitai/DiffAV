@@ -198,7 +198,7 @@ def validate_positive_int(field_name: str, value: int) -> int:
         msg = f"{field_name} must be a positive integer, got {type(value).__name__}"
         raise TypeError(msg) from exc
     if resolved < 1:
-        msg = f"{field_name} must be a positive integer >= 1, got {resolved}"
+        msg = f"{field_name} must be positive (integer >= 1), got {resolved}"
         raise ValueError(msg)
     return resolved
 
