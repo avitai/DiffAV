@@ -24,18 +24,15 @@ from opifex.solvers.nonlinear_least_squares import (
 )
 from substrax.solver.status import is_successful, Status
 
-from diffav.core.config import validate_positive
+from diffav.core.config import (
+    validate_non_negative,
+    validate_positive,
+    validate_positive_int,
+)
 
 
 _SE2 = SE2Group()
 _POSE_DIM = 3
-
-
-def _validate_non_negative(name: str, value: float) -> None:
-    """Raise ``ValueError`` if ``value`` is negative."""
-    if value < 0.0:
-        msg = f"{name} must be non-negative, got {value}"
-        raise ValueError(msg)
 
 
 def _validate_optional_positive(name: str, value: float | None) -> None:
@@ -76,15 +73,13 @@ class SE2SmootherConfig:
         """Validate positive weights, non-negative regularizers, and optional bounds."""
         validate_positive("position_weight", self.position_weight)
         validate_positive("heading_weight", self.heading_weight)
-        _validate_non_negative("lateral_slip_weight", self.lateral_slip_weight)
-        _validate_non_negative("curvature_weight", self.curvature_weight)
-        _validate_non_negative("velocity_smoothness_weight", self.velocity_smoothness_weight)
+        validate_non_negative("lateral_slip_weight", self.lateral_slip_weight)
+        validate_non_negative("curvature_weight", self.curvature_weight)
+        validate_non_negative("velocity_smoothness_weight", self.velocity_smoothness_weight)
         validate_positive("anchor_weight", self.anchor_weight)
         _validate_optional_positive("max_position_correction_m", self.max_position_correction_m)
         _validate_optional_positive("max_heading_correction_rad", self.max_heading_correction_rad)
-        if self.max_iterations < 1:
-            msg = f"max_iterations must be >= 1, got {self.max_iterations}"
-            raise ValueError(msg)
+        validate_positive_int("max_iterations", self.max_iterations)
 
 
 @jax.tree_util.register_dataclass
