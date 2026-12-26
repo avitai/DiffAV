@@ -88,7 +88,6 @@ class TrafficLightEncoder(OperatorModule):
         self.dropout = nnx.Dropout(
             rate=config.dropout_rate,
             deterministic=False,
-            rngs=rngs,
         )
 
     def _encode(self, element: Element, dropout_key: jax.Array | None) -> Element:

@@ -455,7 +455,7 @@ class TrajectoryDiffusionModel(nnx.Module):
         t_batch = jnp.atleast_1d(jnp.asarray(t))
         return self.noise_schedule.q_sample(x_start, t_batch, noise)
 
-    def predict_noise(
+    def predict_noise(  # noqa: PLR0913
         self,
         noisy_traj: jax.Array,
         t: int | jax.Array,
@@ -465,6 +465,8 @@ class TrajectoryDiffusionModel(nnx.Module):
         scene_token_valid: jax.Array | None = None,
         agent_valid_mask: jax.Array | None = None,
         time_valid_mask: jax.Array | None = None,
+        agent_pose: jax.Array | None = None,
+        scene_token_pose: jax.Array | None = None,
         rngs: nnx.Rngs | None = None,
     ) -> jax.Array:
         """Predict the diffusion target for ``noisy_traj`` at timestep ``t``."""
@@ -477,6 +479,8 @@ class TrajectoryDiffusionModel(nnx.Module):
             scene_token_valid=scene_token_valid,
             agent_valid_mask=agent_valid_mask,
             time_valid_mask=time_valid_mask,
+            agent_pose=agent_pose,
+            scene_token_pose=scene_token_pose,
             rngs=rngs,
         )
 
@@ -527,7 +531,7 @@ class TrajectoryDiffusionModel(nnx.Module):
             self.config.state_normalizer,
         )
 
-    def _predict_guided_x0(
+    def _predict_guided_x0(  # noqa: PLR0913
         self,
         x_t: jax.Array,
         t: int | jax.Array,
@@ -537,6 +541,8 @@ class TrajectoryDiffusionModel(nnx.Module):
         scene_token_valid: jax.Array | None = None,
         agent_valid_mask: jax.Array | None = None,
         time_valid_mask: jax.Array | None = None,
+        agent_pose: jax.Array | None = None,
+        scene_token_pose: jax.Array | None = None,
         guidance: GuidanceSpec | None = None,
     ) -> jax.Array:
         """Evaluate eval-mode backbone, reconstruct clean ``x_0``, clip, and apply guidance."""
@@ -549,6 +555,8 @@ class TrajectoryDiffusionModel(nnx.Module):
             scene_token_valid=scene_token_valid,
             agent_valid_mask=agent_valid_mask,
             time_valid_mask=time_valid_mask,
+            agent_pose=agent_pose,
+            scene_token_pose=scene_token_pose,
         )
 
         x_0_pred = self._predict_x0_from_output(x_t, t, model_output)
@@ -562,7 +570,7 @@ class TrajectoryDiffusionModel(nnx.Module):
             x_0_pred = self._apply_guidance(x_0_pred, t, guidance)
         return x_0_pred
 
-    def p_sample_step(
+    def p_sample_step(  # noqa: PLR0913
         self,
         x_t: jax.Array,
         t: int | jax.Array,
@@ -573,6 +581,8 @@ class TrajectoryDiffusionModel(nnx.Module):
         scene_token_valid: jax.Array | None = None,
         agent_valid_mask: jax.Array | None = None,
         time_valid_mask: jax.Array | None = None,
+        agent_pose: jax.Array | None = None,
+        scene_token_pose: jax.Array | None = None,
         guidance: GuidanceSpec | None = None,
         temperature: float = 1.0,
     ) -> jax.Array:
@@ -586,6 +596,8 @@ class TrajectoryDiffusionModel(nnx.Module):
             scene_token_valid=scene_token_valid,
             agent_valid_mask=agent_valid_mask,
             time_valid_mask=time_valid_mask,
+            agent_pose=agent_pose,
+            scene_token_pose=scene_token_pose,
             guidance=guidance,
         )
         mean, _, log_var = self.noise_schedule.q_posterior_mean_variance(x_0_pred, x_t, t_batch)
@@ -595,7 +607,7 @@ class TrajectoryDiffusionModel(nnx.Module):
         is_not_zero = (t_val > 0).astype(jnp.float32)
         return mean + temperature * is_not_zero * jnp.exp(0.5 * log_var) * noise
 
-    def ddim_step(
+    def ddim_step(  # noqa: PLR0913
         self,
         x_t: jax.Array,
         t: int | jax.Array,
@@ -608,6 +620,8 @@ class TrajectoryDiffusionModel(nnx.Module):
         scene_token_valid: jax.Array | None = None,
         agent_valid_mask: jax.Array | None = None,
         time_valid_mask: jax.Array | None = None,
+        agent_pose: jax.Array | None = None,
+        scene_token_pose: jax.Array | None = None,
         guidance: GuidanceSpec | None = None,
         temperature: float = 1.0,
     ) -> jax.Array:
@@ -625,6 +639,8 @@ class TrajectoryDiffusionModel(nnx.Module):
             scene_token_valid=scene_token_valid,
             agent_valid_mask=agent_valid_mask,
             time_valid_mask=time_valid_mask,
+            agent_pose=agent_pose,
+            scene_token_pose=scene_token_pose,
             guidance=guidance,
         )
         t_idx = jnp.asarray(t, dtype=jnp.int32)
@@ -688,7 +704,7 @@ class TrajectoryDiffusionModel(nnx.Module):
             return mean + temperature * is_non_terminal * sigma_t * noise
         return mean
 
-    def sample(
+    def sample(  # noqa: PLR0913
         self,
         scene_context: jax.Array,
         *,
@@ -697,6 +713,8 @@ class TrajectoryDiffusionModel(nnx.Module):
         scene_token_valid: jax.Array | None = None,
         agent_valid_mask: jax.Array | None = None,
         time_valid_mask: jax.Array | None = None,
+        agent_pose: jax.Array | None = None,
+        scene_token_pose: jax.Array | None = None,
         guidance: GuidanceSpec | None = None,
         temperature: float = 1.0,
         num_sampling_steps: int | None = None,
@@ -727,6 +745,8 @@ class TrajectoryDiffusionModel(nnx.Module):
             scene_token_valid,
             agent_valid_mask,
             time_valid_mask,
+            agent_pose,
+            scene_token_pose,
             guidance_reward_fn,
             guidance_scale,
         )
@@ -755,7 +775,7 @@ class TrajectoryDiffusionModel(nnx.Module):
         agent_ids = tuple(f"agent_{i}" for i in range(num_agents))
         return TrajectoryPrediction(trajectories=x_final, agent_ids=agent_ids)
 
-    def compute_loss_outputs(
+    def compute_loss_outputs(  # noqa: PLR0913
         self,
         trajectories: jax.Array,
         scene_context: jax.Array,
@@ -766,6 +786,8 @@ class TrajectoryDiffusionModel(nnx.Module):
         valid_mask: jax.Array | None = None,
         agent_valid_mask: jax.Array | None = None,
         time_valid_mask: jax.Array | None = None,
+        agent_pose: jax.Array | None = None,
+        scene_token_pose: jax.Array | None = None,
         timestep_stratum: tuple[jax.Array | int, int] | None = None,
     ) -> DiffusionLossOutputs:
         """Compute the diffusion loss, clean prediction, and cumulative alpha."""
@@ -806,6 +828,8 @@ class TrajectoryDiffusionModel(nnx.Module):
             scene_token_valid=scene_token_valid,
             agent_valid_mask=resolved_agent_valid,
             time_valid_mask=resolved_time_valid,
+            agent_pose=agent_pose,
+            scene_token_pose=scene_token_pose,
             rngs=nnx.Rngs(dropout=key_dropout),
         )
 
@@ -967,7 +991,7 @@ def _build_guidance_spec(
     return GuidanceSpec(reward_fn=reward_fn, scale=scale, grad_clip=grad_clip)
 
 
-def _ddpm_sample_loop(
+def _ddpm_sample_loop(  # noqa: PLR0913
     model: TrajectoryDiffusionModel,
     x_init: jax.Array,
     key: jax.Array,
@@ -976,6 +1000,8 @@ def _ddpm_sample_loop(
     scene_token_valid: jax.Array | None,
     agent_valid_mask: jax.Array | None,
     time_valid_mask: jax.Array | None,
+    agent_pose: jax.Array | None,
+    scene_token_pose: jax.Array | None,
     guidance_reward_fn: Callable[[jax.Array], jax.Array] | None,
     guidance_scale: jax.Array | None,
     *,
@@ -998,6 +1024,8 @@ def _ddpm_sample_loop(
             scene_token_valid=scene_token_valid,
             agent_valid_mask=agent_valid_mask,
             time_valid_mask=time_valid_mask,
+            agent_pose=agent_pose,
+            scene_token_pose=scene_token_pose,
             guidance=guidance,
             temperature=temperature,
         )
@@ -1013,7 +1041,7 @@ def _ddpm_sample_loop(
     return x_final
 
 
-def _ddim_sample_loop(
+def _ddim_sample_loop(  # noqa: PLR0913
     model: TrajectoryDiffusionModel,
     x_init: jax.Array,
     key: jax.Array,
@@ -1022,6 +1050,8 @@ def _ddim_sample_loop(
     scene_token_valid: jax.Array | None,
     agent_valid_mask: jax.Array | None,
     time_valid_mask: jax.Array | None,
+    agent_pose: jax.Array | None,
+    scene_token_pose: jax.Array | None,
     guidance_reward_fn: Callable[[jax.Array], jax.Array] | None,
     guidance_scale: jax.Array | None,
     *,
@@ -1055,6 +1085,8 @@ def _ddim_sample_loop(
             scene_token_valid=scene_token_valid,
             agent_valid_mask=agent_valid_mask,
             time_valid_mask=time_valid_mask,
+            agent_pose=agent_pose,
+            scene_token_pose=scene_token_pose,
             guidance=guidance,
             temperature=temperature,
         )

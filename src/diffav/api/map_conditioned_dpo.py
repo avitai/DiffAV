@@ -52,6 +52,7 @@ class _MapConditionedELBOScorer(LogProbScorer):
     anchors: jax.Array
     scene_tokens: jax.Array
     scene_token_valid: jax.Array
+    scene_token_pose: jax.Array | None
     reference_pose: jax.Array
     scene_keys: jax.Array
     num_samples: int
@@ -65,6 +66,7 @@ class _MapConditionedELBOScorer(LogProbScorer):
             anchor: jax.Array,
             tokens: jax.Array,
             token_valid: jax.Array,
+            token_pose: jax.Array | None,
             pose: jax.Array,
             traj_set: jax.Array,
             scene_key: jax.Array,
@@ -83,14 +85,25 @@ class _MapConditionedELBOScorer(LogProbScorer):
                     key=pair_key,
                     num_samples=self.num_samples,
                     valid_mask=scene_valid,
+                    scene_token_pose=token_pose,
                 )
             )(traj_set, pair_keys)
 
-        in_axes = (0, 0, 0, 0, 0, 0, None if self.valid is None else 0)
+        in_axes = (
+            0,
+            0,
+            0,
+            None if self.scene_token_pose is None else 0,
+            0,
+            0,
+            0,
+            None if self.valid is None else 0,
+        )
         scores = jax.vmap(per_scene, in_axes=in_axes)(
             self.anchors,
             self.scene_tokens,
             self.scene_token_valid,
+            self.scene_token_pose,
             self.reference_pose,
             trajectories,
             self.scene_keys,
@@ -111,7 +124,7 @@ def _build_map_elbo_scorer(  # noqa: PLR0913
     valid: jax.Array | None = None,
 ) -> _MapConditionedELBOScorer:
     """Encode each scene's map once and return a bound :class:`LogProbScorer`."""
-    anchors, scene_tokens, scene_token_valid = jax.vmap(
+    anchors, scene_tokens, scene_token_valid, scene_token_pose = jax.vmap(
         lambda scene, rows: model.encode_conditioning(
             scene, rows, freeze_tokenizer=freeze_tokenizer
         )
@@ -121,6 +134,7 @@ def _build_map_elbo_scorer(  # noqa: PLR0913
         anchors=anchors,
         scene_tokens=scene_tokens,
         scene_token_valid=scene_token_valid,
+        scene_token_pose=scene_token_pose,
         reference_pose=reference_pose,
         scene_keys=scene_keys,
         num_samples=num_samples,
@@ -233,6 +247,7 @@ def map_conditioned_dpo_loss(  # noqa: PLR0913
                 anchors=policy_scorer.anchors,
                 scene_tokens=policy_scorer.scene_tokens,
                 scene_token_valid=policy_scorer.scene_token_valid,
+                scene_token_pose=policy_scorer.scene_token_pose,
                 reference_pose=pose,
                 scene_keys=scene_keys,
                 num_samples=num_samples,

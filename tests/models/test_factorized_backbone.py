@@ -151,11 +151,12 @@ class TestGradientCheckpointing:
         )
 
     def test_gradients_match_standard(self) -> None:
-        """Checkpointing recomputes the same parameter gradients."""
+        """Checkpointing recomputes the same parameter gradients (including SE(2) social bias)."""
         traj, t, ctx = _inputs()
+        agent_pose = jax.random.normal(jax.random.key(33), (_AGENTS, 3)) * 5.0
 
         def loss(backbone: FactorizedSceneBackbone) -> jax.Array:
-            return jnp.sum(backbone(traj, t, ctx) ** 2)
+            return jnp.sum(backbone(traj, t, ctx, agent_pose=agent_pose) ** 2)
 
         grad_standard = nnx.grad(loss)(_conditioned_backbone(seed=0, gradient_checkpointing=False))
         grad_remat = nnx.grad(loss)(_conditioned_backbone(seed=0, gradient_checkpointing=True))
@@ -169,6 +170,59 @@ class TestGradientCheckpointing:
                 condition=1.0,
                 what="gradient-checkpointed vs standard backbone parameter gradient",
             )
+
+    def test_map_cross_gradients_match_standard_in_x64(self) -> None:
+        """Full map-cross + SE(2) pair-bias remat matches standard backward to float64 ULP."""
+        with jax.enable_x64(True):
+            traj, t, ctx = _inputs()
+            tokens = _scene_tokens()
+            agent_pose = jax.random.normal(jax.random.key(33), (_AGENTS, 3)) * 5.0
+            scene_pose = jax.random.normal(jax.random.key(34), (_SCENE_TOKENS, 3)) * 5.0
+
+            def _make64(*, gradient_checkpointing: bool) -> FactorizedSceneBackbone:
+                model = _conditioned_backbone(
+                    seed=0,
+                    use_map_cross_attention=True,
+                    scene_token_dim=_TOKEN_DIM,
+                    gradient_checkpointing=gradient_checkpointing,
+                )
+                graphdef, state = nnx.split(model)
+                state64 = jax.tree.map(
+                    lambda leaf: (
+                        leaf.astype(jnp.float64)
+                        if isinstance(leaf, jax.Array) and jnp.issubdtype(leaf.dtype, jnp.floating)
+                        else leaf
+                    ),
+                    state,
+                )
+                return nnx.merge(graphdef, state64)
+
+            def loss(backbone: FactorizedSceneBackbone) -> jax.Array:
+                return jnp.sum(
+                    backbone(
+                        traj.astype(jnp.float64),
+                        t,
+                        ctx.astype(jnp.float64),
+                        scene_tokens=tokens.astype(jnp.float64),
+                        agent_pose=agent_pose.astype(jnp.float64),
+                        scene_token_pose=scene_pose.astype(jnp.float64),
+                    )
+                    ** 2
+                )
+
+            grad_standard = nnx.grad(loss)(_make64(gradient_checkpointing=False))
+            grad_remat = nnx.grad(loss)(_make64(gradient_checkpointing=True))
+            for leaf_std, leaf_remat in zip(
+                jax.tree_util.tree_leaves(grad_standard),
+                jax.tree_util.tree_leaves(grad_remat),
+                strict=True,
+            ):
+                assert_forward_error(
+                    leaf_remat,
+                    leaf_std,
+                    condition=1.0,
+                    what="gradient-checkpointed vs standard map-cross parameter gradient (float64)",
+                )
 
 
 class TestPerAgentConditioning:
@@ -546,21 +600,23 @@ class TestMapCrossAttention:
 
         backbone = _make_backbone(use_map_cross_attention=True, scene_token_dim=_TOKEN_DIM)
         assert isinstance(backbone.output_adaln, AdaptiveLayerNormModulation)
-        for block in backbone.blocks:
-            assert isinstance(block.adaln, AdaptiveLayerNormModulation)
-            for layer in (*block.temporal, *block.social):
-                assert layer.attn.attention_fn is flash_dot_product_attention
-            assert block.map_cross is not None
-            assert block.map_cross.attn.attention_fn is flash_dot_product_attention
+        assert isinstance(backbone.blocks.adaln, AdaptiveLayerNormModulation)
+        for layer in (*backbone.blocks.temporal, *backbone.blocks.social):
+            assert layer.attn.attention_fn is flash_dot_product_attention
+        assert backbone.blocks.map_cross is not None
+        assert backbone.blocks.map_cross.attn.attention_fn is flash_dot_product_attention
 
         # Setting negative biases must produce values well below SiLU's -0.27846 minimum.
-        block_bias = backbone.blocks[0].adaln.proj.bias
+        block_bias = backbone.blocks.adaln.proj.bias
         out_bias = backbone.output_adaln.proj.bias
         assert block_bias is not None and out_bias is not None
         block_bias[...] = jnp.full_like(block_bias[...], -2.0)
         out_bias[...] = jnp.full_like(out_bias[...], -2.0)
         cond = jnp.zeros((2, backbone.config.hidden_dim), dtype=jnp.float32)
-        block_chunks = backbone.blocks[0].adaln(cond)
+        graphdef, blocks_state = nnx.split(backbone.blocks)
+        block0_state = jax.tree.map(lambda leaf: leaf[0], blocks_state)
+        block0 = nnx.merge(graphdef, block0_state)
+        block_chunks = block0.adaln(cond)
         out_chunks = backbone.output_adaln(cond)
         assert all(float(jnp.max(chunk)) < -1.5 for chunk in (*block_chunks, *out_chunks))
 
@@ -657,8 +713,18 @@ class TestMapCrossAttention:
         flow_model = TrajectoryFlowModel(flow_cfg, rngs=nnx.Rngs(params=jax.random.key(12)))
 
         bool_valid_mask = jnp.ones((_AGENTS, _STEPS), dtype=bool)
+        agent_pose = jax.random.normal(jax.random.key(30), (_AGENTS, 3), dtype=jnp.float32)
+        scene_pose = jax.random.normal(jax.random.key(31), (_SCENE_TOKENS, 3), dtype=jnp.float32)
         with jax.numpy_dtype_promotion("strict"):
-            bb_out = backbone(traj, t, ctx, scene_tokens=tokens, scene_token_valid=valid)
+            bb_out = backbone(
+                traj,
+                t,
+                ctx,
+                scene_tokens=tokens,
+                scene_token_valid=valid,
+                agent_pose=agent_pose,
+                scene_token_pose=scene_pose,
+            )
             diff_loss = diff_model.compute_loss(
                 traj, ctx, key=jax.random.key(1), valid_mask=bool_valid_mask
             )
@@ -677,3 +743,84 @@ class TestMapCrossAttention:
         assert flow_sample.trajectories.dtype == jnp.float32 and bool(
             jnp.all(jnp.isfinite(flow_sample.trajectories))
         )
+
+    def test_se2_pair_bias_is_invariant_under_global_rigid_transform_and_differentiable(
+        self,
+    ) -> None:
+        """Rigidly rotating/translating all poses leaves SE(2)-biased backbone output invariant."""
+        backbone = _make_backbone(
+            use_map_cross_attention=True,
+            scene_token_dim=_TOKEN_DIM,
+        )
+        support.randomize_adaln(backbone, seed=7)
+        backbone.eval()
+
+        traj, t, ctx = _inputs()
+        tokens = _scene_tokens()
+        valid = jnp.ones((_SCENE_TOKENS,), dtype=jnp.bool_)
+        agent_pose = jnp.array([[0.0, 0.0, 0.2], [6.0, -3.0, -0.5], [-4.0, 5.0, 1.1]])
+        scene_pose = jax.random.normal(jax.random.key(42), (_SCENE_TOKENS, 3)) * 5.0
+
+        theta = jnp.array(0.85, dtype=jnp.float32)
+        shift = jnp.array([12.5, -7.25], dtype=jnp.float32)
+        cos_t, sin_t = jnp.cos(theta), jnp.sin(theta)
+
+        def _rigid(poses: jax.Array) -> jax.Array:
+            rx = cos_t * poses[:, 0] - sin_t * poses[:, 1] + shift[0]
+            ry = sin_t * poses[:, 0] + cos_t * poses[:, 1] + shift[1]
+            ryaw = poses[:, 2] + theta
+            return jnp.stack([rx, ry, ryaw], axis=-1)
+
+        out_orig = backbone(
+            traj,
+            t,
+            ctx,
+            scene_tokens=tokens,
+            scene_token_valid=valid,
+            agent_pose=agent_pose,
+            scene_token_pose=scene_pose,
+        )
+        out_rot = backbone(
+            traj,
+            t,
+            ctx,
+            scene_tokens=tokens,
+            scene_token_valid=valid,
+            agent_pose=_rigid(agent_pose),
+            scene_token_pose=_rigid(scene_pose),
+        )
+        out_no_pose = backbone(traj, t, ctx, scene_tokens=tokens, scene_token_valid=valid)
+
+        # Rigid transform invariance of SE(2) relative pair bias.
+        assert_forward_error(
+            out_rot,
+            out_orig,
+            condition=20.0,
+            what="SE(2)-biased backbone rigid transform invariance",
+        )
+        # Pair bias actually modulates the output when poses are supplied.
+        assert float(jnp.max(jnp.abs(out_orig - out_no_pose))) > 1e-4
+
+        # Gradients flow into both social and map pair_proj weights through the scanned stack.
+        def loss_fn(model: FactorizedSceneBackbone) -> jax.Array:
+            return jnp.mean(
+                model(
+                    traj,
+                    t,
+                    ctx,
+                    scene_tokens=tokens,
+                    scene_token_valid=valid,
+                    agent_pose=agent_pose,
+                    scene_token_pose=scene_pose,
+                )
+                ** 2
+            )
+
+        grads = nnx.grad(loss_fn)(backbone)
+        assert grads.blocks.map_cross is not None
+        map_pair_grad = grads.blocks.map_cross.pair_proj.kernel[...]
+        social_pair_grad = grads.blocks.social[0].pair_proj.kernel[...]
+        assert bool(jnp.all(jnp.isfinite(map_pair_grad)))
+        assert bool(jnp.all(jnp.isfinite(social_pair_grad)))
+        assert float(jnp.max(jnp.abs(map_pair_grad))) > 0.0
+        assert float(jnp.max(jnp.abs(social_pair_grad))) > 0.0

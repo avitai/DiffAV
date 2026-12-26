@@ -32,12 +32,18 @@ from diffav.core.constants import (
     AGENT_LOCAL_STATE_SCALES,
     SCENE_BACKBONE_ARCHITECTURE_VERSION,
     SCENE_EMBEDDING,
+    SCENE_TOKEN_POSE,
     SCENE_TOKEN_VALID,
     WOD_HISTORY_STEPS,
 )
 from diffav.core.geometry import from_agent_frame, RoadEdges, to_agent_frame
-from diffav.core.types import ModalityMode, PredictionType, TrajectoryPrediction
-from diffav.data.tokenizer import ModalitySelectionConfig, SceneTokenizer, TokenizerConfig
+from diffav.core.types import Modality, ModalityMode, PredictionType, TrajectoryPrediction
+from diffav.data.tokenizer import (
+    ModalityBudgetConfig,
+    ModalitySelectionConfig,
+    SceneTokenizer,
+    TokenizerConfig,
+)
 from diffav.models.checkpointing import CheckpointConfig, DiffAVCheckpointManager
 from diffav.models.trajectory_diffusion import (
     DiffusionScheduleConfig,
@@ -139,34 +145,26 @@ class MapConditionedTrajectoryModel(nnx.Module):
         scene: Mapping[str, Any],
         *,
         key: jax.Array | None = None,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Tokenize a raw scene into fused tokens, agent embeddings, validity.
-
-        Args:
-            scene: Raw WOD scenario dict (state and roadgraph arrays).
-            key: Optional PRNG key forwarded to the tokenizer in train mode.
-
-        Returns:
-            ``(scene_tokens, agent_emb, scene_token_valid)`` where
-            ``scene_tokens`` is ``(num_tokens, embed_dim)``, ``agent_emb`` is
-            ``(num_raw_agents, embed_dim)``, and ``scene_token_valid`` is a
-            boolean ``(num_tokens,)`` marking padded tokens (invalid agents,
-            empty polyline slots) so the backbone excludes them.
-        """
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
+        """Tokenize a raw scene into fused tokens, post-fusion agent anchor, validity, and poses."""
         tokenized = self.tokenizer.apply(Element(data=dict(scene)), key=key).data
+        scene_tokens = tokenized[SCENE_EMBEDDING]
+        raw_agent_emb = tokenized[AGENT_EMBEDDING]
+        # Prefer post-fusion agent tokens (which already cross-attended with map and traffic lights)
+        # when Modality.AGENT occupies the leading slice of scene_tokens.
+        if (
+            self.tokenizer.active_modalities
+            and self.tokenizer.active_modalities[0] is Modality.AGENT
+        ):
+            agent_emb = scene_tokens[: raw_agent_emb.shape[0]]
+        else:
+            agent_emb = raw_agent_emb
         return (
-            tokenized[SCENE_EMBEDDING],
-            tokenized[AGENT_EMBEDDING],
+            scene_tokens,
+            agent_emb,
             tokenized[SCENE_TOKEN_VALID],
+            tokenized.get(SCENE_TOKEN_POSE),
         )
-
-    def _encode_scene_eval(
-        self,
-        scene: Mapping[str, Any],
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Tokenize a raw scene deterministically via ``nnx.view``."""
-        eval_self = inference_view(self)
-        return eval_self._encode_scene(scene)
 
     def compute_loss(
         self,
@@ -213,7 +211,9 @@ class MapConditionedTrajectoryModel(nnx.Module):
         loss_key = key
         if self.config.tokenizer.dropout_rate > 0.0:
             encode_key, loss_key = jax.random.split(key)
-        scene_tokens, agent_emb, scene_token_valid = self._encode_scene(scene, key=encode_key)
+        scene_tokens, agent_emb, scene_token_valid, scene_token_pose = self._encode_scene(
+            scene, key=encode_key
+        )
         anchor = agent_emb[agent_rows]
         local_trajectories = to_agent_frame(trajectories, reference_pose)
         outputs = self.diffusion.compute_loss_outputs(
@@ -223,6 +223,8 @@ class MapConditionedTrajectoryModel(nnx.Module):
             scene_tokens=scene_tokens,
             scene_token_valid=scene_token_valid,
             valid_mask=valid_mask,
+            agent_pose=reference_pose,
+            scene_token_pose=scene_token_pose,
         )
         if self._physics is None:
             return outputs.loss
@@ -278,7 +280,9 @@ class MapConditionedTrajectoryModel(nnx.Module):
             A :class:`TrajectoryPrediction` with one trajectory per selected
             agent row, in the shared frame.
         """
-        anchor, scene_tokens, scene_token_valid = self.encode_conditioning(scene, agent_rows)
+        anchor, scene_tokens, scene_token_valid, scene_token_pose = self.encode_conditioning(
+            scene, agent_rows, freeze_tokenizer=True
+        )
         return self.sample_given_conditioning(
             anchor,
             scene_tokens,
@@ -288,6 +292,7 @@ class MapConditionedTrajectoryModel(nnx.Module):
             guidance=guidance,
             agent_valid_mask=agent_valid_mask,
             time_valid_mask=time_valid_mask,
+            scene_token_pose=scene_token_pose,
             num_sampling_steps=num_sampling_steps,
             ddim_eta=ddim_eta,
         )
@@ -303,6 +308,7 @@ class MapConditionedTrajectoryModel(nnx.Module):
         guidance: GuidanceSpec | None = None,
         agent_valid_mask: jax.Array | None = None,
         time_valid_mask: jax.Array | None = None,
+        scene_token_pose: jax.Array | None = None,
         num_sampling_steps: int | None = None,
         ddim_eta: float = 0.0,
     ) -> TrajectoryPrediction:
@@ -321,6 +327,7 @@ class MapConditionedTrajectoryModel(nnx.Module):
             guidance: Optional test-time x̂₀ guidance.
             agent_valid_mask: Optional ``(num_agents,)`` boolean mask for padded agents.
             time_valid_mask: Optional ``(num_agents, future_steps)`` boolean mask.
+            scene_token_pose: Optional ``(num_tokens, 3)`` SE(2) poses for scene tokens.
             num_sampling_steps: Optional strided DDIM step count; ``None`` runs
                 the full DDPM reverse schedule.
             ddim_eta: DDIM stochasticity in ``[0, 1]`` (``0.0`` uses the
@@ -337,6 +344,8 @@ class MapConditionedTrajectoryModel(nnx.Module):
             scene_token_valid=scene_token_valid,
             agent_valid_mask=agent_valid_mask,
             time_valid_mask=time_valid_mask,
+            agent_pose=reference_pose,
+            scene_token_pose=scene_token_pose,
             guidance=guidance,
             num_sampling_steps=num_sampling_steps,
             ddim_eta=ddim_eta,
@@ -387,7 +396,7 @@ class MapConditionedTrajectoryModel(nnx.Module):
         Returns:
             Scalar log-probability proxy (non-positive).
         """
-        anchor, scene_tokens, scene_token_valid = self.encode_conditioning(
+        anchor, scene_tokens, scene_token_valid, scene_token_pose = self.encode_conditioning(
             scene, agent_rows, freeze_tokenizer=freeze_tokenizer
         )
         return self.log_prob_given_conditioning(
@@ -399,6 +408,7 @@ class MapConditionedTrajectoryModel(nnx.Module):
             key=key,
             num_samples=num_samples,
             valid_mask=valid_mask,
+            scene_token_pose=scene_token_pose,
         )
 
     def encode_conditioning(
@@ -407,7 +417,7 @@ class MapConditionedTrajectoryModel(nnx.Module):
         agent_rows: jax.Array,
         *,
         freeze_tokenizer: bool = False,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
         """Encode the shared scene conditioning for a set of agents.
 
         Splitting the encode out of :meth:`denoising_log_prob` lets a caller
@@ -424,16 +434,23 @@ class MapConditionedTrajectoryModel(nnx.Module):
                 fixed-conditioning regime that adapts only the backbone).
 
         Returns:
-            ``(anchor, scene_tokens, scene_token_valid)`` — the per-agent anchor
-            ``(num_agents, embed_dim)``, the fused scene tokens and their validity
-            mask, ready to pass to :meth:`log_prob_given_conditioning`.
+            ``(anchor, scene_tokens, scene_token_valid, scene_token_pose)`` —
+            the per-agent anchor ``(num_agents, embed_dim)``, the fused scene
+            tokens, their validity mask, and optional ``(num_tokens, 3)`` SE(2)
+            poses ready to pass to :meth:`log_prob_given_conditioning` or
+            :meth:`sample_given_conditioning`.
         """
-        scene_tokens, agent_emb, scene_token_valid = self._encode_scene_eval(scene)
+        eval_self = inference_view(self)
+        scene_tokens, agent_emb, scene_token_valid, scene_token_pose = eval_self._encode_scene(
+            scene
+        )
         anchor = agent_emb[agent_rows]
         if freeze_tokenizer:
             scene_tokens = jax.lax.stop_gradient(scene_tokens)
             anchor = jax.lax.stop_gradient(anchor)
-        return anchor, scene_tokens, scene_token_valid
+            if scene_token_pose is not None:
+                scene_token_pose = jax.lax.stop_gradient(scene_token_pose)
+        return anchor, scene_tokens, scene_token_valid, scene_token_pose
 
     def log_prob_given_conditioning(  # noqa: PLR0913
         self,
@@ -446,6 +463,7 @@ class MapConditionedTrajectoryModel(nnx.Module):
         key: jax.Array,
         num_samples: int,
         valid_mask: jax.Array | None = None,
+        scene_token_pose: jax.Array | None = None,
     ) -> jax.Array:
         """Monte-Carlo diffusion log-prob proxy given pre-encoded conditioning.
 
@@ -465,6 +483,8 @@ class MapConditionedTrajectoryModel(nnx.Module):
             valid_mask: Optional per-step validity ``(num_agents, future_steps)``
                 excluding padded agent slots and invalid steps from scoring and
                 social attention.
+            scene_token_pose: Optional ``(num_tokens, 3)`` SE(2) poses for scene
+                tokens from :meth:`encode_conditioning`.
 
         Returns:
             Scalar log-probability proxy (non-positive).
@@ -481,6 +501,8 @@ class MapConditionedTrajectoryModel(nnx.Module):
                 scene_tokens=scene_tokens,
                 scene_token_valid=scene_token_valid,
                 valid_mask=valid_mask,
+                agent_pose=reference_pose,
+                scene_token_pose=scene_token_pose,
                 timestep_stratum=(index, num_samples),
             ).loss
             return carry + loss, None
@@ -574,6 +596,7 @@ def build_map_conditioned_model(
         embed_dim=spec.hidden_dim,
         num_heads=spec.num_heads,
         history_steps=spec.history_steps,
+        budgets=ModalityBudgetConfig(pad_scene_tokens_to_even=True),
         modalities=ModalitySelectionConfig(
             lidar=ModalityMode.OFF,
             camera=ModalityMode.OFF,

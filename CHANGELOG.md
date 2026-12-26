@@ -14,6 +14,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- Bump `SCENE_BACKBONE_ARCHITECTURE_VERSION` from `4` to `5`: convert
+  `FactorizedSceneBackbone` to a scanned homogeneous block stack
+  (`@nnx.split_rngs` + `@nnx.vmap` + `substrax.control_flow.scan` with
+  `dots_with_no_batch_dims_saveable` remat), add scene-level `(A, M)` SE(2)
+  pair-bias map cross-attention and `(A, A)` SE(2) social pair-bias attention,
+  upgrade `MapEncoder` to a distance-prioritized 2-stage masked PointNet +
+  `SE2PairBiasAttention`, add `TrafficLightEncoder` (`Modality.TRAFFIC_LIGHT`),
+  enrich `AgentEncoder` with velocity/yaw/box/type embeddings, upgrade
+  `SceneFusionOperator` to Pre-Norm residual SE(2) attention with optional even
+  token padding, and use post-fusion agent tokens as the adaLN anchor in
+  `MapConditionedTrajectoryModel` (returning `scene_token_pose` from
+  `encode_conditioning` for exact train/eval/steering/DPO parity).
 - Bump `SCENE_BACKBONE_ARCHITECTURE_VERSION` from `3` to `4`: replace hand-rolled
   `nnx.Linear` + trailing `nnx.silu` adaLN projections in `FactorizedSceneBackbone`
   (which clamped shifts, scales, and gates to `>= -0.27846`) with

@@ -324,8 +324,8 @@ class TestSceneBackboneArchitecture:
     """Factorized scene-diffusion backbone architecture constants."""
 
     def test_architecture_version(self) -> None:
-        """Revision 4 uses artifex AdaptiveLayerNormModulation and flash attention."""
-        assert SCENE_BACKBONE_ARCHITECTURE_VERSION == 4
+        """Revision 5 uses scanned blocks, SE(2) pair bias, and PointNet map tokens."""
+        assert SCENE_BACKBONE_ARCHITECTURE_VERSION == 5
 
     def test_ctgpp_layer_counts(self) -> None:
         """Default block/layer counts mirror the CTG++ T2.S1 factorization."""
