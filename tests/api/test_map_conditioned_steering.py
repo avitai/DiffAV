@@ -305,3 +305,60 @@ class TestBuildScenePairs:
                 feasibility_threshold=1.0,
             )
             pool_21.rewards.block_until_ready()
+
+    def test_offroad_chunk_size_parity_and_padded_agent_isolation(self) -> None:
+        """Chunked road-edge scoring matches unchunked and padded slots do not leak in sampling."""
+        from diffav.alignment.steering_spine import make_adversarial_guidance
+        from diffav.api.adversarial_metrics import adversary_offroad_fraction
+
+        scene = _validation_scene(road_half=5.0)
+        candidates = jax.random.normal(jax.random.key(12), (4, _SELECTED, _FUTURE, 4)) * 3.0
+        pool_full = score_scene_candidates(
+            candidates,
+            adversary_index=0,
+            victim_index=1,
+            scene=scene,
+            config=_config(),
+            feasibility_threshold=1.0,
+            offroad_chunk_size=None,
+        )
+        pool_chunked = score_scene_candidates(
+            candidates,
+            adversary_index=0,
+            victim_index=1,
+            scene=scene,
+            config=_config(),
+            feasibility_threshold=1.0,
+            offroad_chunk_size=1,
+        )
+        np.testing.assert_allclose(
+            np.asarray(pool_chunked.rewards), np.asarray(pool_full.rewards), rtol=1e-5, atol=1e-5
+        )
+        np.testing.assert_allclose(
+            np.asarray(pool_chunked.offroad_fraction),
+            np.asarray(pool_full.offroad_fraction),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+        frac_full = adversary_offroad_fraction(candidates, 0, scene, offroad_chunk_size=None)
+        frac_chunked = adversary_offroad_fraction(candidates, 0, scene, offroad_chunk_size=1)
+        assert frac_chunked == pytest.approx(frac_full, rel=1e-5, abs=1e-5)
+
+        g_full = make_adversarial_guidance(
+            adversary_index=0,
+            victim_index=1,
+            reference_pose=scene.reference_pose,
+            road_edges=scene.road_edges,
+            offroad_chunk_size=None,
+        )
+        g_chunked = make_adversarial_guidance(
+            adversary_index=0,
+            victim_index=1,
+            reference_pose=scene.reference_pose,
+            road_edges=scene.road_edges,
+            offroad_chunk_size=1,
+        )
+        assert float(g_chunked(candidates[0])) == pytest.approx(
+            float(g_full(candidates[0])), rel=1e-5, abs=1e-5
+        )

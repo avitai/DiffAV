@@ -249,3 +249,33 @@ class TestMapConditionedTrainer:
         trainer.fit([_batch()], key=jax.random.key(1))
         after = jax.tree_util.tree_leaves(nnx.state(model, nnx.Param))[0]
         assert not jnp.allclose(before_value, jnp.asarray(after))
+
+    def test_ema_warmup_tracks_early_updates_under_high_decay(self) -> None:
+        """With high ema_decay (0.9999), warmup moves EMA promptly toward trained weights."""
+        model = _model()
+        init_leaves = [
+            jnp.asarray(leaf).copy()
+            for leaf in jax.tree_util.tree_leaves(nnx.state(model, nnx.Param))
+        ]
+        config = TrainingConfig(
+            total_steps=5,
+            warmup_steps=0,
+            peak_learning_rate=1e-2,
+            ema_decay=0.9999,
+            eval_every=0,
+        )
+        trainer = MapConditionedTrainer(model, config)
+        trainer.fit([_batch() for _ in range(4)], key=jax.random.key(4))
+
+        model_leaves = jax.tree_util.tree_leaves(nnx.state(model, nnx.Param))
+        ema_leaves = jax.tree_util.tree_leaves(trainer.ema.params)
+        model_delta = sum(
+            float(jnp.linalg.norm(m - i)) for m, i in zip(model_leaves, init_leaves, strict=True)
+        )
+        ema_delta = sum(
+            float(jnp.linalg.norm(e - i)) for e, i in zip(ema_leaves, init_leaves, strict=True)
+        )
+        assert model_delta > 0.0
+        # Without warmup, decay=0.9999 moves EMA by < 0.04% of model_delta in 4 steps;
+        # with warmup min(decay, (1+s)/(10+s)), EMA tracks > 50% of the displacement.
+        assert ema_delta / model_delta > 0.5

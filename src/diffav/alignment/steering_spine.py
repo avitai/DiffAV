@@ -96,6 +96,8 @@ def _rank01(values: jax.Array, *, mask: jax.Array | None = None) -> jax.Array:
 def candidate_offroad_fractions(
     trajectories: jax.Array,
     road_edges: RoadEdges,
+    *,
+    chunk_size: int | None = None,
 ) -> jax.Array:
     """Fraction of off-road position samples per candidate.
 
@@ -104,6 +106,8 @@ def candidate_offroad_fractions(
             future_steps, state_dim)`` with ``[x, y, ...]`` leading state.
         road_edges: Oriented road-edge polylines (counterclockwise winding,
             positive signed distance = off-road).
+        chunk_size: Optional polyline-chunk size bounding peak road-edge
+            distance memory.
 
     Returns:
         Off-road fractions in [0, 1], shape ``(num_candidates,)``.
@@ -112,7 +116,7 @@ def candidate_offroad_fractions(
     flat = positions.reshape(positions.shape[0], -1, 2)
 
     def per_candidate(points: jax.Array) -> jax.Array:
-        signed = signed_distances_to_road_edges(points, road_edges)
+        signed = signed_distances_to_road_edges(points, road_edges, chunk_size=chunk_size)
         return jnp.mean((signed > 0.0).astype(jnp.float32))
 
     return jax.vmap(per_candidate)(flat)
@@ -401,6 +405,7 @@ def adversarial_victim_reward(  # noqa: PLR0913
     valid_agents: jax.Array | None = None,
     config: AdversarialRewardConfig,
     adversary_road_signed_distances: jax.Array | None = None,
+    offroad_chunk_size: int | None = None,
 ) -> jax.Array:
     """Scalar adversarial victim-approach reward on shared-frame positions.
 
@@ -425,6 +430,8 @@ def adversarial_victim_reward(  # noqa: PLR0913
         adversary_road_signed_distances: Optional precomputed signed distances
             ``(future_steps,)`` from the adversary to ``road_edges`` so callers
             also computing off-road fractions avoid scanning ``road_edges`` twice.
+        offroad_chunk_size: Optional polyline-chunk size bounding peak road-edge
+            distance memory when computing ``mean_offroad_penalty``.
 
     Returns:
         Scalar reward; higher means a more critical, still-drivable approach.
@@ -447,7 +454,9 @@ def adversarial_victim_reward(  # noqa: PLR0913
             jnp.maximum(adversary_road_signed_distances, 0.0) ** 2
         )
     elif road_edges is not None:
-        reward -= config.offroad_weight * mean_offroad_penalty(adversary, road_edges)
+        reward -= config.offroad_weight * mean_offroad_penalty(
+            adversary, road_edges, chunk_size=offroad_chunk_size
+        )
 
     num_agents = positions.shape[0]
     agent_ids = jnp.arange(num_agents)
@@ -482,6 +491,7 @@ class AdversarialGuidance:
     road_edges: RoadEdges | None
     valid_agents: jax.Array | None
     config: AdversarialRewardConfig = field(metadata={"static": True})
+    offroad_chunk_size: int | None = field(default=None, metadata={"static": True})
 
     def __call__(self, x_0: jax.Array) -> jax.Array:
         """Evaluate scalar adversarial victim-approach reward on local-frame ``x_0``."""
@@ -493,10 +503,11 @@ class AdversarialGuidance:
             road_edges=self.road_edges,
             valid_agents=self.valid_agents,
             config=self.config,
+            offroad_chunk_size=self.offroad_chunk_size,
         )
 
 
-def make_adversarial_guidance(
+def make_adversarial_guidance(  # noqa: PLR0913
     *,
     adversary_index: int | jax.Array,
     victim_index: int | jax.Array,
@@ -507,6 +518,7 @@ def make_adversarial_guidance(
     other_collision_weight: float = 1.0,
     other_collision_margin: float = 2.0,
     softmin_temperature: float = 1.0,
+    offroad_chunk_size: int | None = None,
 ) -> AdversarialGuidance:
     """Build a PyTree-registered differentiable adversarial reward of x̂₀.
 
@@ -552,6 +564,8 @@ def make_adversarial_guidance(
             penalized for crowding another agent.
         softmin_temperature: Temperature of the soft-min over time (smaller is
             closer to a hard minimum).
+        offroad_chunk_size: Optional polyline-chunk size bounding peak road-edge
+            distance memory during guided reverse diffusion.
 
     Returns:
         PyTree-registered differentiable scalar reward callable of local-frame x̂₀.
@@ -569,6 +583,7 @@ def make_adversarial_guidance(
         road_edges=road_edges,
         valid_agents=None if valid_agents is None else jnp.asarray(valid_agents, dtype=bool),
         config=config,
+        offroad_chunk_size=offroad_chunk_size,
     )
 
 

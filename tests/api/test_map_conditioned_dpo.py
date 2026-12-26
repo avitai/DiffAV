@@ -659,3 +659,66 @@ class TestMapConditionedDpoStep:
             condition=1.0,
             what="auto vs explicit unshared DPO margin with distinct tokenizers",
         )
+
+    def test_padded_agent_slot_ignored_by_dpo_loss_and_log_prob(self) -> None:
+        """Corrupting a masked-out padded agent slot does not alter DPO log-probs or loss."""
+        policy = _model(0)
+        reference = nnx.clone(policy, arrays=True)
+        valid_mask = jnp.array([[True] * _FUTURE, [False] * _FUTURE], dtype=bool)
+        scene = ValidationScene(
+            scene=_scene(0),
+            trajectories=jnp.zeros((2, _FUTURE, 4)),
+            agent_rows=_agent_rows(),
+            valid=valid_mask,
+            tracks_to_predict=jnp.array([True, False]),
+            reference_pose=_reference_pose(),
+            road_edges=_dummy_road_edges(),
+        )
+        chosen_clean, rejected_clean = _pair_set(2)
+        chosen_corrupt = chosen_clean.at[:, 1, :, :].set(jnp.nan)
+        rejected_corrupt = rejected_clean.at[:, 1, :, :].set(1.0e5)
+
+        lp_clean = policy.denoising_log_prob(
+            chosen_clean[0],
+            scene.agent_rows,
+            scene.scene,
+            reference_pose=scene.reference_pose,
+            key=jax.random.key(5),
+            num_samples=_NUM_SAMPLES,
+            valid_mask=valid_mask,
+        )
+        lp_corrupt = policy.denoising_log_prob(
+            chosen_corrupt[0],
+            scene.agent_rows,
+            scene.scene,
+            reference_pose=scene.reference_pose,
+            key=jax.random.key(5),
+            num_samples=_NUM_SAMPLES,
+            valid_mask=valid_mask,
+        )
+        assert bool(jnp.isfinite(lp_corrupt))
+        assert float(lp_corrupt) == pytest.approx(float(lp_clean), rel=1e-5, abs=1e-5)
+
+        batch_clean = assemble_dpo_batch([(scene, chosen_clean, rejected_clean)])
+        batch_corrupt = assemble_dpo_batch([(scene, chosen_corrupt, rejected_corrupt)])
+        assert "valid" in batch_clean
+        loss_clean, _ = map_conditioned_dpo_loss(
+            policy,
+            reference,
+            batch_clean,
+            jax.random.key(7),
+            config=DPOAlignmentConfig(beta=10.0),
+            num_samples=_NUM_SAMPLES,
+            freeze_tokenizer=True,
+        )
+        loss_corrupt, _ = map_conditioned_dpo_loss(
+            policy,
+            reference,
+            batch_corrupt,
+            jax.random.key(7),
+            config=DPOAlignmentConfig(beta=10.0),
+            num_samples=_NUM_SAMPLES,
+            freeze_tokenizer=True,
+        )
+        assert bool(jnp.isfinite(loss_corrupt))
+        assert float(loss_corrupt) == pytest.approx(float(loss_clean), rel=1e-5, abs=1e-5)

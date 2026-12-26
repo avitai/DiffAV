@@ -55,18 +55,20 @@ class _MapConditionedELBOScorer(LogProbScorer):
     reference_pose: jax.Array
     scene_keys: jax.Array
     num_samples: int
+    valid: jax.Array | None = None
 
     def sequence_log_probs(self, batch: GeneratedSequenceBatch) -> jax.Array:
         """Score scene-grouped trajectories ``(S, P, A, T, 4)`` into flat ``(S * P,)``."""
         trajectories = batch.sequences
 
-        def per_scene(
+        def per_scene(  # noqa: PLR0913
             anchor: jax.Array,
             tokens: jax.Array,
             token_valid: jax.Array,
             pose: jax.Array,
             traj_set: jax.Array,
             scene_key: jax.Array,
+            scene_valid: jax.Array | None,
         ) -> jax.Array:
             pair_keys = jax.vmap(lambda idx: jax.random.fold_in(scene_key, idx))(
                 jnp.arange(traj_set.shape[0])
@@ -80,21 +82,24 @@ class _MapConditionedELBOScorer(LogProbScorer):
                     reference_pose=pose,
                     key=pair_key,
                     num_samples=self.num_samples,
+                    valid_mask=scene_valid,
                 )
             )(traj_set, pair_keys)
 
-        scores = jax.vmap(per_scene)(
+        in_axes = (0, 0, 0, 0, 0, 0, None if self.valid is None else 0)
+        scores = jax.vmap(per_scene, in_axes=in_axes)(
             self.anchors,
             self.scene_tokens,
             self.scene_token_valid,
             self.reference_pose,
             trajectories,
             self.scene_keys,
+            self.valid,
         )
         return scores.reshape(-1)
 
 
-def _build_map_elbo_scorer(
+def _build_map_elbo_scorer(  # noqa: PLR0913
     model: MapConditionedTrajectoryModel,
     scenes: Any,
     agent_rows: jax.Array,
@@ -103,6 +108,7 @@ def _build_map_elbo_scorer(
     *,
     num_samples: int,
     freeze_tokenizer: bool,
+    valid: jax.Array | None = None,
 ) -> _MapConditionedELBOScorer:
     """Encode each scene's map once and return a bound :class:`LogProbScorer`."""
     anchors, scene_tokens, scene_token_valid = jax.vmap(
@@ -118,6 +124,7 @@ def _build_map_elbo_scorer(
         reference_pose=reference_pose,
         scene_keys=scene_keys,
         num_samples=num_samples,
+        valid=valid,
     )
 
 
@@ -197,6 +204,7 @@ def map_conditioned_dpo_loss(  # noqa: PLR0913
     chosen = batch["chosen"]
     rejected = batch["rejected"]
     pose = batch["reference_pose"]
+    valid = batch.get("valid")
 
     num_scenes = chosen.shape[0]
     scene_keys = (
@@ -212,6 +220,7 @@ def map_conditioned_dpo_loss(  # noqa: PLR0913
         scene_keys,
         num_samples=num_samples,
         freeze_tokenizer=freeze_tokenizer,
+        valid=valid,
     )
     ref_scorer: _MapConditionedELBOScorer | None = None
     if not config.reference_free:
@@ -227,6 +236,7 @@ def map_conditioned_dpo_loss(  # noqa: PLR0913
                 reference_pose=pose,
                 scene_keys=scene_keys,
                 num_samples=num_samples,
+                valid=valid,
             )
         else:
             ref_scorer = _build_map_elbo_scorer(
@@ -237,6 +247,7 @@ def map_conditioned_dpo_loss(  # noqa: PLR0913
                 scene_keys,
                 num_samples=num_samples,
                 freeze_tokenizer=True,
+                valid=valid,
             )
 
     pref_batch = PreferenceBatch(
@@ -290,13 +301,17 @@ def assemble_dpo_batch(
         msg = "assemble_dpo_batch requires every scene to contribute the same number of pairs"
         raise ValueError(msg)
 
-    scene_dicts = [dict(scene.scene) for scene, _, _ in entries]
+    scenes_only, chosens, rejecteds = zip(*entries, strict=True)
+    scene_dicts = [dict(scene.scene) for scene in scenes_only]
     return {
         "scene": jax.tree.map(lambda *leaves: jnp.stack(leaves, axis=0), *scene_dicts),
-        "agent_rows": jnp.stack([jnp.asarray(scene.agent_rows) for scene, _, _ in entries]),
-        "reference_pose": jnp.stack([jnp.asarray(scene.reference_pose) for scene, _, _ in entries]),
-        "chosen": jnp.stack([chosen for _, chosen, _ in entries]),
-        "rejected": jnp.stack([rejected for _, _, rejected in entries]),
+        "agent_rows": jnp.stack(tuple(map(lambda s: jnp.asarray(s.agent_rows), scenes_only))),
+        "reference_pose": jnp.stack(
+            tuple(map(lambda s: jnp.asarray(s.reference_pose), scenes_only))
+        ),
+        "valid": jnp.stack(tuple(map(lambda s: jnp.asarray(s.valid), scenes_only))),
+        "chosen": jnp.stack(chosens),
+        "rejected": jnp.stack(rejecteds),
     }
 
 

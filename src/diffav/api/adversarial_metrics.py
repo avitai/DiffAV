@@ -69,11 +69,17 @@ def victim_min_distance(rollouts: jax.Array, adversary_index: int, victim_index:
 
 
 def adversary_offroad_fraction(
-    rollouts: jax.Array, adversary_index: int, scene: ValidationScene
+    rollouts: jax.Array,
+    adversary_index: int,
+    scene: ValidationScene,
+    *,
+    offroad_chunk_size: int | None = None,
 ) -> float:
     """Mean adversary off-road fraction against the scene's real road edges."""
     adversary = rollouts[:, adversary_index : adversary_index + 1, :, :]
-    fractions = candidate_offroad_fractions(adversary, scene.road_edges)
+    fractions = candidate_offroad_fractions(
+        adversary, scene.road_edges, chunk_size=offroad_chunk_size
+    )
     return float(jnp.mean(fractions))
 
 

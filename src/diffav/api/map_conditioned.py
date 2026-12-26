@@ -344,7 +344,7 @@ class MapConditionedTrajectoryModel(nnx.Module):
         world = from_agent_frame(local.trajectories, reference_pose)
         return TrajectoryPrediction(trajectories=world, agent_ids=local.agent_ids)
 
-    def denoising_log_prob(
+    def denoising_log_prob(  # noqa: PLR0913
         self,
         trajectories: jax.Array,
         agent_rows: jax.Array,
@@ -354,6 +354,7 @@ class MapConditionedTrajectoryModel(nnx.Module):
         key: jax.Array,
         num_samples: int,
         freeze_tokenizer: bool = False,
+        valid_mask: jax.Array | None = None,
     ) -> jax.Array:
         """Monte-Carlo diffusion log-probability proxy for Diffusion-DPO.
 
@@ -379,6 +380,9 @@ class MapConditionedTrajectoryModel(nnx.Module):
                 Diffusion-DPO "shared, fixed conditioning" regime that adapts
                 only the diffusion backbone. When ``False``, gradients flow into
                 the tokenizer too (end-to-end fine-tuning of the map encoder).
+            valid_mask: Optional per-step validity ``(num_agents, future_steps)``
+                excluding padded agent slots and invalid steps from scoring and
+                social attention.
 
         Returns:
             Scalar log-probability proxy (non-positive).
@@ -394,6 +398,7 @@ class MapConditionedTrajectoryModel(nnx.Module):
             reference_pose=reference_pose,
             key=key,
             num_samples=num_samples,
+            valid_mask=valid_mask,
         )
 
     def encode_conditioning(
@@ -430,7 +435,7 @@ class MapConditionedTrajectoryModel(nnx.Module):
             anchor = jax.lax.stop_gradient(anchor)
         return anchor, scene_tokens, scene_token_valid
 
-    def log_prob_given_conditioning(
+    def log_prob_given_conditioning(  # noqa: PLR0913
         self,
         trajectories: jax.Array,
         anchor: jax.Array,
@@ -440,6 +445,7 @@ class MapConditionedTrajectoryModel(nnx.Module):
         reference_pose: jax.Array,
         key: jax.Array,
         num_samples: int,
+        valid_mask: jax.Array | None = None,
     ) -> jax.Array:
         """Monte-Carlo diffusion log-prob proxy given pre-encoded conditioning.
 
@@ -456,6 +462,9 @@ class MapConditionedTrajectoryModel(nnx.Module):
             reference_pose: Per-agent current pose ``(num_agents, 3)``.
             key: JAX random key.
             num_samples: Monte-Carlo (timestep, noise) draws.
+            valid_mask: Optional per-step validity ``(num_agents, future_steps)``
+                excluding padded agent slots and invalid steps from scoring and
+                social attention.
 
         Returns:
             Scalar log-probability proxy (non-positive).
@@ -471,6 +480,7 @@ class MapConditionedTrajectoryModel(nnx.Module):
                 key=jax.random.fold_in(key, index),
                 scene_tokens=scene_tokens,
                 scene_token_valid=scene_token_valid,
+                valid_mask=valid_mask,
                 timestep_stratum=(index, num_samples),
             ).loss
             return carry + loss, None
