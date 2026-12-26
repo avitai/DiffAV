@@ -28,6 +28,7 @@ examples/
 │   └── evaluation_pipeline.py             # Runner + WosacMetametric + dashboard
 ├── advanced/
 │   ├── occupancy_flow.py                  # FNO occupancy flow
+│   ├── planners_and_safety.py             # CRC MRM guard, MPC/CBF-QP shield, SE(2) smoother
 │   ├── scenario_miner.py                  # ScenarioMiner SDK deep dive
 │   └── sensor_simulation.py               # LiDAR / NeRF / weather
 └── README.md

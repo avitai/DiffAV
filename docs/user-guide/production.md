@@ -27,12 +27,12 @@ can consume.
     This is a lowering/portability scaffold, not a serving path yet. It exports a
     **single reverse-diffusion step** of a **freshly-initialised, default-configured**
     model — no checkpoint is loaded — which is enough to validate the StableHLO lowering.
-    Exporting a trained checkpoint and the full `ScenarioMiner` sampling loop is planned
-    future work; the C++ (nanobind) binding path is not implemented.
+    Exporting a trained checkpoint and the full `ScenarioMiner` sampling loop is
+    not yet implemented.
 
 ### Prerequisites
 
-`jax.export` requires JAX >= 0.4.24, already satisfied by the pinned environment.
+`jax.export` is included in the pinned JAX >= 0.12.1 environment.
 
 ### Export command
 

@@ -123,5 +123,6 @@ print(f"Submission agents: {len(submission['simulated_trajectories'])}")
 ## Next Steps
 
 - [Core Concepts](concepts.md) — understand `DrivingSceneBatch`, masks, STL, and protocols
+- [Planners & Safety Shields](../user-guide/planners.md) — closed-loop planning, CBF-QP, CRC/RCPS, and `SE(2)` smoothing
 - [WOD Data Loading](../examples/core/wod_loading.md) — detailed walkthrough
 - [API Reference](../api/index.md) — complete API documentation

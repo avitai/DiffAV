@@ -85,6 +85,7 @@ DiffAV examples follow a three-tier system.
 | Example | Tier | Devices | Description |
 |---------|------|---------|-------------|
 | [Occupancy Flow](examples/advanced/occupancy_flow.md) | Advanced Guide | GPU-optional | FNO occupancy prediction with continuity-loss regularisation |
+| [Planners and Safety](examples/advanced/planners_and_safety.md) | Advanced Guide | CPU-compatible | CRC MRM calibration, differentiable MPC/CBF-QP shield, and SE(2) smoothing |
 | [ScenarioMiner SDK](examples/advanced/scenario_miner.md) | Advanced Guide | CPU-compatible | SDK deep dive: generation, evaluation, adversarial search |
 | [Sensor Simulation](examples/advanced/sensor_simulation.md) | Advanced Guide | GPU-optional | Differentiable LiDAR, NeRF rendering, weather augmentation |
 

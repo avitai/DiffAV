@@ -103,6 +103,7 @@ from diffav.evaluation import MotionMetrics, MotionMetricsConfig
 config  = MotionMetricsConfig(miss_rate_threshold=2.0, top_k=6, num_future_steps=80)
 metrics = MotionMetrics(config)
 
+K = pred_all.shape[0]
 result = metrics.compute(
     predictions=pred_all[jnp.newaxis, jnp.newaxis],   # (1, 1, K, A, T, 2)
     scores=jnp.ones((1, 1, K)) / K,                   # (B, M, K)
@@ -120,7 +121,8 @@ Input shapes follow `waymo_open_dataset`'s `get_motion_metric_ops`
 convention, but miss rate and mAP use a single Euclidean
 final-displacement threshold (`miss_rate_threshold`) — a simplification
 of WOD's speed-scaled lateral/longitudinal criteria. For official
-leaderboard numbers, use `waymo_open_dataset` directly.
+leaderboard numbers, use `waymo_open_dataset` directly or invoke it
+out-of-process via `run_wosac_oracle` (see [Hermetic Official WOSAC Oracle](#hermetic-official-wosac-oracle)).
 
 ## SimAgentMetrics — Simulation Realism Evaluator
 
@@ -244,15 +246,86 @@ PEDESTRIAN,0.08,0.91,0.54,1.22
 CYCLIST,0.15,0.79,0.95,2.10
 ```
 
+## WosacMetametric — 10-Feature Realism Scoring
+
+For distribution-level simulation realism, `WosacMetametric` implements the
+10-feature histogram and Bernoulli log-likelihood metametric aligned with the
+2025 WOSAC specification:
+
+- **Kinematic**: `linear_speed`, `linear_acceleration`, `angular_speed`,
+  `angular_acceleration`.
+- **Interactive**: `distance_to_nearest_object` (rounded-OBB Minkowski signed
+  clearance when `box_dimensions` is provided), `collision_indication`, and
+  two-tier longitudinal `time_to_collision`.
+- **Map & Signals**: `distance_to_road_edge`, `offroad_indication`, and
+  stop-line `traffic_light_violation`.
+
+Histogram densities are estimated in pure JAX via `histogram_log_likelihood`
+(using vmapped `jnp.bincount` in `O(B * num_bins)` memory). For quick
+trajectory-level diagnostics, `benchmark_min_ade` (WOMD 2 Hz 3/5/8 s horizons)
+and `offroad_rate` are also exported from `diffav.evaluation.metrics`.
+
+## Hermetic Official WOSAC Oracle
+
+`run_wosac_oracle` (`diffav.evaluation.wosac_oracle`) invokes an isolated Python
+environment containing the official `waymo_open_dataset` scorer over serialized
+`.npz` / `.json` artifacts without importing TensorFlow into the `diffav` process.
+
+## Statistical Promotion & Rollback Gates
+
+`evaluate_candidate_promotion` (`diffav.evaluation.promotion`) gates candidate
+models, weight soups, and planners against a baseline using `calibrax.statistics`
+rather than ad-hoc thresholds:
+
+- **Binary guardrails (`BinaryGuardrailSpec`)**: Paired Tango score
+  non-inferiority with automatic exact McNemar fallback on sparse discordant pairs.
+- **Continuous metrics (`ContinuousMetricSpec`)**: Paired i.i.d. or block
+  bootstrap confidence intervals and CI-inverted p-values (BCa or percentile).
+- **Decision policy**: Berger's Intersection-Union Test for promotion and Holm's
+  FWER step-down procedure for regression rollback.
+
+```python
+import jax
+from diffav.evaluation import (
+    BinaryGuardrailSpec,
+    ContinuousMetricSpec,
+    evaluate_candidate_promotion,
+)
+
+report = evaluate_candidate_promotion(
+    binary_metrics={
+        "collision_free": (
+            BinaryGuardrailSpec(name="collision_free", margin=0.02),
+            candidate_pass,
+            baseline_pass,
+        )
+    },
+    continuous_metrics={
+        "min_ade": (
+            ContinuousMetricSpec(name="min_ade", margin=0.05, higher_is_better=False),
+            candidate_ade,
+            baseline_ade,
+        )
+    },
+    key=jax.random.key(0),
+)
+```
+
 ## End-to-End Example
 
-See the [WOD Motion Metrics](../examples/evaluation/wod_metrics.md)
-for a complete, runnable example using real WOD TFRecord data.
+See the [WOD Motion Metrics](../examples/evaluation/wod_metrics.md) and
+[Evaluation Pipeline](../examples/evaluation/evaluation_pipeline.md) examples
+for runnable workflows on real WOD TFRecord data.
 
 ## Related
 
 - [WOD Motion Metrics](../examples/evaluation/wod_metrics.md)
+- [Evaluation Pipeline](../examples/evaluation/evaluation_pipeline.md)
 - [EvaluationRunner API](../api/evaluation/runner.md)
 - [MotionMetrics API](../api/evaluation/metrics.md)
+- [WosacMetametric API](../api/evaluation/wosac_metametric.md)
+- [WOSAC Oracle API](../api/evaluation/wosac_oracle.md)
+- [Promotion Gates API](../api/evaluation/promotion.md)
+- [Estimators API](../api/evaluation/estimators.md)
 - [MetricsDashboard API](../api/evaluation/dashboard.md)
 - [TrajectoryDiffusionModel](../user-guide/models.md)

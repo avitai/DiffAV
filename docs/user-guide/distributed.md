@@ -26,7 +26,7 @@ On a single device `train_step_distributed()` is functionally identical to
 `DeviceMeshManager.create_device_mesh` takes the mesh shape as a mapping from
 axis name to size; the product must equal the number of devices it is built
 over (every visible device by default). Its axes are `Auto`, which is what lets
-XLA infer the data-parallel sharding of the backward pass on jax 0.11.
+XLA infer the data-parallel sharding of the backward pass on JAX 0.12.
 
 ```python
 import jax

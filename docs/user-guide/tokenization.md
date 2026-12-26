@@ -108,9 +108,9 @@ Two-stage encoding following VectorNet (CVPR 2020):
 **Stage 1 — Polyline subgraph:** Each roadgraph point (xyz + direction
 + type = 7 features) is encoded with an MLP. Raw polyline IDs (arbitrary
 in WOD data) are densely re-indexed by rank, then points are mean-pooled
-per polyline via a one-hot matmul (JIT-safe and deterministic on GPU;
-scenes with more unique polylines than `max_polylines` keep the smallest
-IDs):
+per polyline via `jax.ops.segment_sum` in `O(num_points + max_polylines * embed_dim)`
+memory (JIT-safe and deterministic on GPU; scenes with more unique polylines
+than `max_polylines` keep the smallest IDs):
 
 $$
 \text{poly}_k = \frac{\sum_{i \in S_k} \text{MLP}(p_i) \cdot v_i}{\sum_{i \in S_k} v_i}
