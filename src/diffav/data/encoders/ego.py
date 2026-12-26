@@ -14,8 +14,14 @@ from flax import nnx
 
 from diffav.core.constants import (
     EGO_EMBEDDING,
+    EGO_TOKEN_POSE,
+    EGO_TOKEN_VALID,
     STACKED_HISTORY,
+    STATE_BBOX_YAW,
     STATE_IS_SDC,
+    STATE_X,
+    STATE_Y,
+    WOD_CURRENT_TIME_INDEX,
 )
 
 
@@ -91,4 +97,21 @@ class EgoEncoder(OperatorModule):
         x = self.mlp2(x)
         x = self.norm(x)
 
-        return element.update_data({EGO_EMBEDDING: x})
+        if STATE_X in data and STATE_Y in data and STATE_BBOX_YAW in data:
+            sx = jnp.asarray(data[STATE_X], dtype=x.dtype)
+            sy = jnp.asarray(data[STATE_Y], dtype=x.dtype)
+            syaw = jnp.asarray(data[STATE_BBOX_YAW], dtype=x.dtype)
+            cur = min(WOD_CURRENT_TIME_INDEX, sx.shape[-1] - 1)
+            ego_pose = jnp.stack([sx[sdc_idx, cur], sy[sdc_idx, cur], syaw[sdc_idx, cur]])[
+                jnp.newaxis, :
+            ]
+        else:
+            ego_pose = jnp.zeros((1, 3), dtype=x.dtype)
+
+        return element.update_data(
+            {
+                EGO_EMBEDDING: x,
+                EGO_TOKEN_VALID: jnp.ones((1,), dtype=bool),
+                EGO_TOKEN_POSE: ego_pose,
+            }
+        )

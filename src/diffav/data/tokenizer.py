@@ -28,6 +28,7 @@ from diffav.core.constants import (
     CAMERA_IMAGES,
     LIDAR_POINTS,
     MODALITY_EMBEDDING_KEYS,
+    MODALITY_TOKEN_POSE_KEYS,
     MODALITY_TOKEN_VALID_KEYS,
     ROADGRAPH_KEYS,
     SCENE_EMBEDDING,
@@ -139,12 +140,16 @@ class ModalityBudgetConfig:
         max_polylines: Fixed polyline count for MapEncoder.
         max_traffic_lights: Fixed signal-slot count for TrafficLightEncoder.
         num_lidar_points: LiDAR subsampling target count.
+        pad_scene_tokens_to_even: When ``True``, pad an odd fused token count
+            by one zero-masked invalid token for cuDNN FlashAttention
+            compatibility.
     """
 
     crop_radius: float = 150.0
     max_polylines: int = 256
     max_traffic_lights: int = 16
     num_lidar_points: int = 1024
+    pad_scene_tokens_to_even: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -161,6 +166,10 @@ class TokenizerConfig:
         feature_fields: Temporal fields to stack for agent encoding.
         budgets: Spatial/token capacity limits for map and LiDAR legs.
         modalities: Negotiation modes per modality.
+        normalize_ego: When ``True`` (default), prepend
+            :class:`AgentNormalizationOperator` inside the tokenizer. Set
+            ``False`` when callers already normalized scenes upstream to avoid
+            redundant per-step roadgraph rotation.
     """
 
     embed_dim: int = 256
@@ -172,6 +181,7 @@ class TokenizerConfig:
     feature_fields: tuple[str, ...] = (STATE_X, STATE_Y)
     budgets: ModalityBudgetConfig = field(default_factory=ModalityBudgetConfig)
     modalities: ModalitySelectionConfig = field(default_factory=ModalitySelectionConfig)
+    normalize_ego: bool = True
 
     def __post_init__(self) -> None:
         """Validate enum-typed fields."""
@@ -235,7 +245,9 @@ def _build_preprocessing_operators(
     """Build the preprocessing operators the active modalities need."""
     current_step = config.history_steps - 1
     operators: list[OperatorModule] = []
-    if {Modality.AGENT, Modality.MAP, Modality.EGO, Modality.TRAFFIC_LIGHT} & set(active):
+    if config.normalize_ego and (
+        {Modality.AGENT, Modality.MAP, Modality.EGO, Modality.TRAFFIC_LIGHT} & set(active)
+    ):
         operators.append(
             AgentNormalizationOperator(
                 AgentNormalizationConfig(current_step_idx=current_step),
@@ -368,6 +380,8 @@ class SceneTokenizer(CompositeOperatorModule):
                     input_fields=[MODALITY_EMBEDDING_KEYS[m] for m in active],
                     output_fields=[SCENE_EMBEDDING],
                     validity_fields=tuple(MODALITY_TOKEN_VALID_KEYS[m] for m in active),
+                    pose_fields=tuple(MODALITY_TOKEN_POSE_KEYS[m] for m in active),
+                    pad_to_even=config.budgets.pad_scene_tokens_to_even,
                 ),
                 rngs=rngs,
             )

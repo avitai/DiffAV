@@ -32,6 +32,7 @@ from diffav.core.constants import (
     STATE_X,
     STATE_Y,
     STATE_Z,
+    TRAFFIC_LIGHT_KEYS,
     WOD_CURRENT_TIME_INDEX,
     WOD_HISTORY_STEPS,
 )
@@ -50,7 +51,21 @@ from diffav.evaluation.map_conditioned_evaluator import ValidationScene, WosacSc
 # batched tensors and tokenized inside the differentiated step.
 TOKENIZER_KEYS = tuple(sorted(STATE_BACKBONE_KEYS | {STATE_VALID} | ROADGRAPH_KEYS))
 
+# Optional rich WOD keys forwarded to SceneTokenizer whenever present in a scene.
+OPTIONAL_TOKENIZER_KEYS = tuple(
+    sorted({STATE_Z, STATE_LENGTH, STATE_WIDTH, STATE_HEIGHT, STATE_TYPE} | TRAFFIC_LIGHT_KEYS)
+)
+
 PreparedScene = tuple[dict[str, np.ndarray], jax.Array, jax.Array, jax.Array, jax.Array]
+
+
+def extract_tokenizer_scene(normalized: Mapping[str, Any]) -> dict[str, np.ndarray]:
+    """Extract required and present optional numeric tokenizer keys from a scene dict."""
+    scene = {key: np.asarray(normalized[key]) for key in TOKENIZER_KEYS}
+    for key in OPTIONAL_TOKENIZER_KEYS:
+        if key in normalized:
+            scene[key] = np.asarray(normalized[key])
+    return scene
 
 
 def prepare_scene(
@@ -82,7 +97,7 @@ def prepare_scene(
     if prepared is None:
         return None
     trajectories, validity, reference_pose, agent_rows = prepared
-    scene = {key: np.asarray(normalized[key]) for key in TOKENIZER_KEYS}
+    scene = extract_tokenizer_scene(normalized)
     return scene, trajectories, validity, reference_pose, agent_rows
 
 
@@ -229,7 +244,7 @@ def stream_validation_scenes(
         wosac_meta = _extract_wosac_scene_metadata(normalized, rows_np, future_steps)
         scenes.append(
             ValidationScene(
-                scene={key: jnp.asarray(scene[key]) for key in TOKENIZER_KEYS},
+                scene={key: jnp.asarray(val) for key, val in scene.items()},
                 trajectories=jnp.asarray(traj),
                 agent_rows=jnp.asarray(agent_rows),
                 valid=jnp.asarray(valid),
