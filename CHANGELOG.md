@@ -27,6 +27,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Update `pyproject.toml` PyPI description and keywords to match current
+  capabilities; thread optional strided DDIM sampling (`num_sampling_steps`,
+  `ddim_eta`) through `MapConditionedTrajectoryModel`,
+  `sample_scene_candidates`, `build_scene_pairs`, `map_sensitivity`,
+  `MapConditionedEvaluator`, `scripts/train_wod.py`, and the WOD steering
+  benchmarks; add reproducible held-out baseline evaluation in
+  `benchmarks/eval_wod_baseline.py` and wire `--task eval` into
+  `deploy/modal_app.py` with `wod-physics-v4` defaults.
 - Align public documentation (`README.md`, `docs/index.md`, `docs/getting-started/`,
   `docs/user-guide/`, `docs/development/`, `docs/examples.md`, `examples/README.md`,
   and `deploy/README.md`) with current capabilities, adding the `Planners & Safety

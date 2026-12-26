@@ -1,10 +1,9 @@
-"""Modal launcher for DiffAV GPU training, the steering benchmarks and the examples.
+"""Modal launcher for DiffAV GPU training, baseline evaluation, steering benchmarks, and examples.
 
 Runs the repository's existing entrypoints (``scripts/train_wod.py``,
-``benchmarks/steer_wod_dpo_ablation.py`` and ``benchmarks/steer_wod_guidance.py``)
-unchanged on a Modal-managed A100/H100,
-fixing the 24 GB local-card OOM. The container is built once from this repo with
-``uv sync`` (the sister repos resolve from their public git tags), the Waymo
+``benchmarks/eval_wod_baseline.py``, ``benchmarks/steer_wod_dpo_ablation.py``, and
+``benchmarks/steer_wod_guidance.py``) unchanged on a Modal-managed GPU. The container
+is built from this repo with ``uv sync --extra cuda12 --frozen --no-dev``, the Waymo
 tfrecords and checkpoints live on persistent Modal Volumes, and each task shells
 out through ``uv run`` exactly as the local workflow does.
 
@@ -12,19 +11,23 @@ Prerequisites and one-time data staging are documented in ``deploy/README.md``.
 
 Usage::
 
-    modal run deploy/modal_app.py --task train --checkpoint wod-physics-run2 \
-        --extra "--steps 20000 --batch-size 8"
-    modal run deploy/modal_app.py --task ablation --gpu A100-80GB
-    modal run deploy/modal_app.py --task guidance --extra "--num-scenes 6 --guidance-scales 0 2 5"
-    modal run deploy/modal_app.py --task train --gpu H100 --checkpoint wod-physics-run3
+    modal run deploy/modal_app.py --task train --checkpoint wod-physics-v4 \
+        --extra "--steps 20000 --batch-size 8 --val-sampling-steps 50"
+    modal run deploy/modal_app.py --task eval --checkpoint wod-physics-v4 \
+        --extra "--num-scenes 32 --sampling-steps 50"
+    modal run deploy/modal_app.py --task ablation --checkpoint wod-physics-v4 \
+        --extra "--num-scenes 12 --num-dpo-steps 20 --sampling-steps 50"
+    modal run deploy/modal_app.py --task guidance --checkpoint wod-physics-v4 \
+        --extra "--num-scenes 6 --guidance-scales 2 5 --sampling-steps 50"
+    modal run deploy/modal_app.py --task train --gpu H100 --checkpoint wod-physics-v4-h100
 
     modal run deploy/modal_app.py --task examples --gpu L4 \
         --paths "examples/models/physics_informed_training.py"
     modal run deploy/modal_app.py --task fetch --run <run name>
 
-``--checkpoint`` names the checkpoint root on the Volume (default ``wod-physics-tier0``,
-the staged reference). A training run needs a root of its own: ``train_wod.py`` refuses
-one that already holds checkpoints.
+``--checkpoint`` names the checkpoint root on the Volume (default ``wod-physics-v4``).
+A training run needs an unused root: ``train_wod.py`` refuses one that already holds
+checkpoints.
 
 ``--task examples`` runs example scripts on the GPU, since a docs page quotes a GPU run.
 Each script's log and everything it wrote under ``AVITAI_OUTPUT_DIR`` go to the
@@ -52,8 +55,8 @@ APP_NAME = "diffav"
 REPO_PATH = "/root/diffav"
 DATA_MOUNT = "/data"
 CHECKPOINT_MOUNT = "/checkpoints"
-DEFAULT_GPU = "A100-80GB"
-CHECKPOINT_NAME = "wod-physics-tier0"
+DEFAULT_GPU = "A100-40GB"
+CHECKPOINT_NAME = "wod-physics-v4"
 OUTPUT_VOLUME = "diffav-example-outputs"
 OUTPUT_MOUNT = "/outputs"
 # The examples default to a 24 GB card; the largest, the DPO tutorial, trains one pair per step.
@@ -61,8 +64,8 @@ EXAMPLES_GPU = "L4"
 
 # Excludes for the build-time repo copy: local venv/caches, heavy artifacts, and
 # — critically — every ``.env*`` file. ``scripts/train_wod.py`` calls
-# ``load_dotenv(".env.data")``; shipping the local file would point the container
-# at the on-disk ``/mnt/ssd2`` data path instead of the mounted Volume.
+# ``load_dotenv(".env.data")``; shipping a local file would point the container
+# at a host-local data path instead of the mounted Volume.
 _IMAGE_IGNORE = [
     "**/.git",
     "**/.venv",
@@ -73,20 +76,16 @@ _IMAGE_IGNORE = [
     "**/*.pyc",
     "**/.pytest_cache",
     "**/.ruff_cache",
-    "**/memory-bank",
     "**/site",
 ]
 
 app = modal.App(APP_NAME)
 
 # Pin uv to the version that generated uv.lock, for build stability.
-_UV_VERSION = "0.12.21"
+_UV_VERSION = "0.13.4"
 
-# `--frozen` installs the exact pinned versions from uv.lock WITHOUT re-resolving:
-# it gives full lock reproducibility while skipping the `--locked` consistency
-# re-check, which spuriously fails on Modal because its build environment (uv's
-# managed Python 3.12.13 vs local 3.12.6, plus the calibrax override) re-resolves
-# the git-sourced graph slightly differently even though the lock is correct.
+# `--frozen` installs the exact pinned versions from uv.lock without re-resolving,
+# avoiding spurious `--locked` mismatches across patch Python versions on Modal.
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("git")
@@ -165,6 +164,17 @@ def _run_benchmark(script: str, output_name: str, extra_args: list[str], checkpo
         ]
     )
     checkpoint_volume.commit()
+
+
+@app.function(
+    image=image,
+    gpu=DEFAULT_GPU,
+    timeout=6 * 60 * 60,
+    volumes={DATA_MOUNT: data_volume, CHECKPOINT_MOUNT: checkpoint_volume},
+)
+def evaluate(extra_args: list[str], checkpoint: str) -> None:
+    """Run held-out baseline evaluation against the Volume root ``checkpoint``."""
+    _run_benchmark("benchmarks/eval_wod_baseline.py", "baseline", extra_args, checkpoint)
 
 
 @app.function(
@@ -267,10 +277,11 @@ def main(
     """Dispatch a task to Modal.
 
     Args:
-        task: ``"train"``, ``"ablation"``, ``"guidance"``, ``"examples"`` (run, then fetch)
-            or ``"fetch"`` (download an examples run that detached or lost its connection).
-        gpu: Modal GPU spec, e.g. ``"L4"``, ``"A100-80GB"`` or ``"H100"``; empty takes
-            ``EXAMPLES_GPU`` for the examples and ``DEFAULT_GPU`` otherwise.
+        task: ``"train"``, ``"eval"``, ``"ablation"``, ``"guidance"``, ``"examples"``
+            (run, then fetch), or ``"fetch"`` (download a detached examples run).
+        gpu: Modal GPU spec, e.g. ``"L4"``, ``"A10G"``, ``"A100-40GB"``, ``"A100-80GB"``,
+            or ``"H100"``; empty takes ``EXAMPLES_GPU`` for examples and ``DEFAULT_GPU``
+            otherwise.
         checkpoint: Checkpoint root on the Volume that the task trains into or reads.
             A training run needs an unused one.
         extra: Extra CLI arguments forwarded verbatim to the entrypoint, as one
@@ -289,7 +300,7 @@ def main(
         LOGGER.info("%d files of run %s fetched", fetch(run, Path(out)), run)
         return
     extra_args = extra.split() if extra else []
-    tasks = {"train": train, "ablation": ablation, "guidance": guidance}
+    tasks = {"train": train, "eval": evaluate, "ablation": ablation, "guidance": guidance}
     if task not in tasks:
         msg = f"Unknown task {task!r}; expected one of {sorted([*tasks, 'examples', 'fetch'])}"
         raise ValueError(msg)
