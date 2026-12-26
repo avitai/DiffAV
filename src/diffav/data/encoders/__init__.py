@@ -11,6 +11,10 @@ from diffav.data.encoders.ego import EgoEncoder, EgoEncoderConfig
 from diffav.data.encoders.fusion import SceneFusionConfig, SceneFusionOperator
 from diffav.data.encoders.lidar import LiDAREncoder, LiDAREncoderConfig
 from diffav.data.encoders.map import MapEncoder, MapEncoderConfig
+from diffav.data.encoders.traffic_light import (
+    TrafficLightEncoder,
+    TrafficLightEncoderConfig,
+)
 
 
 __all__ = [
@@ -26,4 +30,6 @@ __all__ = [
     "MapEncoderConfig",
     "SceneFusionConfig",
     "SceneFusionOperator",
+    "TrafficLightEncoder",
+    "TrafficLightEncoderConfig",
 ]

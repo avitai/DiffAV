@@ -74,7 +74,7 @@ def _small_config(**overrides: Any) -> TokenizerConfig:
         budget_kwargs["crop_radius"] = overrides.pop("crop_radius")
 
     modality_kwargs: dict[str, Any] = {}
-    for name in ("agent", "map", "ego", "lidar", "camera"):
+    for name in ("agent", "map", "ego", "traffic_light", "lidar", "camera"):
         legacy = f"{name}_modality"
         if legacy in overrides:
             modality_kwargs[name] = overrides.pop(legacy)
@@ -126,6 +126,7 @@ class TestModalityNegotiation:
     def test_off_modality_excluded_even_when_data_present(self) -> None:
         """An off modality is excluded although its data and spec keys exist."""
         config = _small_config(
+            traffic_light_modality=ModalityMode.OFF,
             lidar_modality=ModalityMode.OFF,
             camera_modality=ModalityMode.OFF,
         )
@@ -135,6 +136,7 @@ class TestModalityNegotiation:
         data["camera/images"] = np.zeros((5, 32, 32, 3), dtype=np.float32)
         result = tokenizer.apply(Element(data=data)).data
         assert result["scene_embedding"].shape == (21, 64)
+        assert "traffic_light_emb" not in result
         assert "lidar_emb" not in result
         assert "camera_emb" not in result
 
@@ -149,6 +151,7 @@ class TestModalityNegotiation:
             agent_modality=ModalityMode.OFF,
             ego_modality=ModalityMode.OFF,
             map_modality=ModalityMode.OFF,
+            traffic_light_modality=ModalityMode.OFF,
             lidar_modality=ModalityMode.OFF,
             camera_modality=ModalityMode.OFF,
         )
@@ -299,7 +302,14 @@ class TestSceneTokenizer:
     ) -> None:
         """All modality embeddings are in the output."""
         result = tokenizer.apply(Element(data=wod_data)).data
-        for key in ["agent_emb", "ego_emb", "map_emb", "lidar_emb", "camera_emb"]:
+        for key in [
+            "agent_emb",
+            "ego_emb",
+            "map_emb",
+            "traffic_light_emb",
+            "lidar_emb",
+            "camera_emb",
+        ]:
             assert key in result, f"Missing embedding: {key}"
 
     def test_embedding_shapes(
@@ -312,9 +322,10 @@ class TestSceneTokenizer:
         assert result["agent_emb"].shape == (4, 64)
         assert result["ego_emb"].shape == (64,)
         assert result["map_emb"].shape == (16, 64)
+        assert result["traffic_light_emb"].shape == (16, 64)
         assert result["lidar_emb"].shape == (64, 64)
         assert result["camera_emb"].shape == (5, 64)
-        assert result["scene_embedding"].shape == (90, 64)
+        assert result["scene_embedding"].shape == (106, 64)
 
     def test_gradient_flow_end_to_end(
         self,

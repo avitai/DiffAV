@@ -111,6 +111,7 @@ class Modality(enum.StrEnum):
     AGENT = "agent"
     MAP = "map"
     EGO = "ego"
+    TRAFFIC_LIGHT = "traffic_light"
     LIDAR = "lidar"
     CAMERA = "camera"
 
