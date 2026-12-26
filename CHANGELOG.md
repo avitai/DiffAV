@@ -27,6 +27,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Align public documentation (`README.md`, `docs/index.md`, `docs/getting-started/`,
+  `docs/user-guide/`, `docs/development/`, `docs/examples.md`, `examples/README.md`,
+  and `deploy/README.md`) with current capabilities, adding the `Planners & Safety
+  Shields` user guide (`docs/user-guide/planners.md`), updating `TrajectoryFlowModel`,
+  `FactorizedSceneBackbone` v4, STL / Flow-GRPO / rewarded weight-soup alignment,
+  10-feature `WosacMetametric` / `wosac_oracle` / paired promotion gates,
+  `DrivingSceneBatch`, `segment_sum` map pooling, 6-contract `import-linter`
+  architecture docs, fixing outdated `CompositeOperatorModule` / `VoxelModel` /
+  `MotionMetrics` code examples, removing local host paths from `deploy/README.md`,
+  and adding automated syntax, import, public-hygiene, and live snippet execution
+  tests in `tests/core/test_docs_contracts.py`.
 - Enforce `import-linter` `acyclic_siblings` contract across all `diffav`
   subpackages, replace dense `(B, S, num_bins)` one-hot summation in
   `evaluation/estimators.py` with `O(B * num_bins)` vmapped `jnp.bincount`,
