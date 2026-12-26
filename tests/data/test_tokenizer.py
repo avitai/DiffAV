@@ -480,3 +480,30 @@ class TestEncoderDropoutWiring:
         det = tokenizer.apply_deterministic(Element(data=data)).data
         assert not jnp.allclose(first["scene_embedding"], second["scene_embedding"])
         assert not jnp.allclose(first["scene_embedding"], det["scene_embedding"])
+
+    def test_single_pass_normalize_ego_false_and_even_padding(self) -> None:
+        """normalize_ego=False skips AgentNormalizationOperator and pad_to_even makes S even."""
+        from diffav.data.operators import AgentNormalizationOperator
+
+        cfg = TokenizerConfig(
+            embed_dim=64,
+            num_heads=4,
+            num_egnn_layers=2,
+            normalize_ego=False,
+            budgets=ModalityBudgetConfig(
+                max_polylines=16,
+                num_lidar_points=64,
+                pad_scene_tokens_to_even=True,
+            ),
+        )
+        tokenizer = SceneTokenizer(
+            cfg,
+            element_spec=_wod_motion_spec(),
+            rngs=nnx.Rngs(0),
+        )
+        assert not any(isinstance(op, AgentNormalizationOperator) for op in tokenizer.operators)
+        result = tokenizer.apply(Element(data=_wod_motion_data())).data
+        # 4 agents + 16 map + 1 ego = 21 -> padded to even 22 with trailing invalid slot.
+        assert result["scene_embedding"].shape == (22, 64)
+        assert result["scene_token_pose"].shape == (22, 3)
+        assert not bool(result["scene_token_valid"][-1])

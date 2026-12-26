@@ -222,3 +222,33 @@ class TestAgentEncoder:
         assert bool(out["agent_token_valid"][0])
         assert not bool(out["agent_token_valid"][1])
         assert bool(jnp.all(out["agent_emb"][1] == 0.0))
+
+    def test_rich_kinematic_type_and_pose_emission(self) -> None:
+        """Rich velocity/yaw/dims/type features affect valid embeddings and emit poses."""
+        enc = AgentEncoder(
+            AgentEncoderConfig(embed_dim=16, num_heads=2, mlp_hidden=22, dropout_rate=0.0),
+            rngs=nnx.Rngs(3),
+        )
+        base: dict[str, Any] = {
+            "stacked_history": jnp.ones((2, 22), dtype=jnp.float32),
+            "state/all/valid": jnp.ones((2, 11), dtype=jnp.int32),
+            "state/all/x": jnp.full((2, 11), 5.0, dtype=jnp.float32),
+            "state/all/y": jnp.full((2, 11), -2.0, dtype=jnp.float32),
+            "state/all/bbox_yaw": jnp.full((2, 11), 0.4, dtype=jnp.float32),
+            "state/all/velocity_x": jnp.full((2, 11), 8.0, dtype=jnp.float32),
+            "state/all/velocity_y": jnp.zeros((2, 11), dtype=jnp.float32),
+            "state/all/length": jnp.full((2, 11), 4.5, dtype=jnp.float32),
+            "state/all/width": jnp.full((2, 11), 2.0, dtype=jnp.float32),
+            "state/type": jnp.array([1, 2], dtype=jnp.int32),
+        }
+        out_a = enc.apply(Element(data=base)).data
+        assert out_a["agent_token_pose"].shape == (2, 3)
+        np.testing.assert_allclose(
+            np.asarray(out_a["agent_token_pose"][0]),
+            np.array([5.0, -2.0, 0.4], dtype=jnp.float32),
+            atol=1e-5,
+        )
+        # Changing agent type changes embedding cleanly.
+        alt = {**base, "state/type": jnp.array([3, 2], dtype=jnp.int32)}
+        out_b = enc.apply(Element(data=alt)).data
+        assert not bool(jnp.allclose(out_a["agent_emb"][0], out_b["agent_emb"][0]))

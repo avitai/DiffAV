@@ -167,3 +167,34 @@ class TestSceneFusionOperator:
             result = op(batch)
             assert result.batch_size == 2
             assert result.data["scene_embedding"].shape == (2, 25, 64)
+
+    def test_pad_to_even_and_se2_pose_fields(self, sample_data: dict[str, Any]) -> None:
+        """pad_to_even turns odd 25 tokens into 26 with zero-masked tail and emits poses."""
+        config = SceneFusionConfig(
+            input_fields=["agent_emb", "ego_emb", "map_emb"],
+            output_fields=["scene_embedding"],
+            validity_fields=("agent_token_valid", "ego_token_valid", "map_token_valid"),
+            pose_fields=("agent_token_pose", "ego_token_pose", "map_token_pose"),
+            embed_dim=64,
+            fusion_strategy=FusionStrategy.CROSS_ATTENTION,
+            num_heads=4,
+            pad_to_even=True,
+        )
+        op = SceneFusionOperator(config, rngs=nnx.Rngs(0))
+        data = {
+            **sample_data,
+            "agent_token_valid": jnp.ones((8,), dtype=bool),
+            "ego_token_valid": jnp.ones((1,), dtype=bool),
+            "map_token_valid": jnp.ones((16,), dtype=bool),
+            "agent_token_pose": jnp.zeros((8, 3), dtype=jnp.float32),
+            "ego_token_pose": jnp.zeros((1, 3), dtype=jnp.float32),
+            "map_token_pose": jnp.ones((16, 3), dtype=jnp.float32),
+        }
+        out = op.apply(Element(data=data)).data
+        assert out["scene_embedding"].shape == (26, 64)
+        assert out["scene_token_valid"].shape == (26,)
+        assert out["scene_token_pose"].shape == (26, 3)
+        assert not bool(out["scene_token_valid"][-1])
+        np.testing.assert_array_equal(
+            np.asarray(out["scene_embedding"][-1]), np.zeros((64,), dtype=np.float32)
+        )
