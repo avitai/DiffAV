@@ -6,6 +6,7 @@ to implement denoising diffusion for trajectory generation.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -37,6 +38,7 @@ from diffav.core.config import (
     validate_positive,
 )
 from diffav.core.constants import WOD_FUTURE_STEPS
+from diffav.core.masks import to_bool_mask
 from diffav.core.types import (
     LossType,
     NoiseScheduleType,
@@ -379,11 +381,15 @@ def _masked_elementwise_loss(
     """Compute double-where masked mean of ``elementwise`` diffusion errors."""
     if valid_mask is None:
         return jnp.mean(elementwise)
-    valid_bool = valid_mask > 0
-    weights = jnp.where(valid_bool, valid_mask, 0.0)
-    masked_elementwise = jnp.where(valid_bool[..., None], elementwise, 0.0)
+    valid_bool = to_bool_mask(valid_mask)
+    zero = jnp.asarray(0.0, dtype=elementwise.dtype)
+    weights = jnp.where(valid_bool, jnp.asarray(valid_mask, dtype=elementwise.dtype), zero)
+    masked_elementwise = jnp.where(valid_bool[..., None], elementwise, zero)
     numerator = jnp.sum(weights[..., None] * masked_elementwise)
-    denominator = jnp.maximum(jnp.sum(weights) * state_dim, 1.0)
+    denominator = jnp.maximum(
+        jnp.sum(weights) * jnp.asarray(state_dim, dtype=elementwise.dtype),
+        jnp.asarray(1.0, dtype=elementwise.dtype),
+    )
     return numerator / denominator
 
 
@@ -747,7 +753,7 @@ class TrajectoryDiffusionModel(nnx.Module):
         schedule = self.config.schedule
 
         resolved_time_valid = (
-            (valid_mask > 0)
+            to_bool_mask(valid_mask)
             if (time_valid_mask is None and valid_mask is not None)
             else time_valid_mask
         )
@@ -883,8 +889,8 @@ def _validate_sample_args(
     if temperature < 0.0:
         msg = f"temperature must be non-negative, got {temperature}"
         raise ValueError(msg)
-    if ddim_eta < 0.0:
-        msg = f"ddim_eta must be non-negative, got {ddim_eta}"
+    if not (math.isfinite(ddim_eta) and 0.0 <= ddim_eta <= 1.0):
+        msg = f"ddim_eta must be in [0, 1], got {ddim_eta}"
         raise ValueError(msg)
     if num_sampling_steps is not None and not (1 <= num_sampling_steps <= total_steps):
         msg = f"num_sampling_steps must be in [1, {total_steps}], got {num_sampling_steps}"

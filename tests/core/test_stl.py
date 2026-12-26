@@ -221,3 +221,20 @@ class TestSTLQuantitativeSemantics:
         assert bool(jnp.all(jnp.isfinite(mx)))
         assert bool(jnp.all(jnp.isfinite(mn)))
         assert bool(jnp.all(jnp.isfinite(rob)))
+
+    def test_stl_operators_strict_float32_promotion(self) -> None:
+        """STL operators preserve float32 under jax.numpy_dtype_promotion('strict')."""
+        sig = jnp.array([[1.0, -0.5, 0.2, 0.8], [0.3, 0.6, -0.2, 0.9]], dtype=jnp.float32)
+        mask = jnp.array([[True, True, True, False], [True, False, True, True]])
+        formula = Until(
+            left=Predicate(fn=lambda s: s[:, 0]),
+            right=Predicate(fn=lambda s: s[:, 1]),
+            interval=(0, 2),
+        )
+        with jax.numpy_dtype_promotion("strict"):
+            mx = maxish(sig, axis=-1, approx_method="logsumexp", temperature=5.0, mask=mask)
+            mn = minish(sig, axis=-1, approx_method="softmax", temperature=5.0, mask=mask)
+            rob = formula.robustness(sig.T, approx_method="logsumexp", temperature=5.0)
+        assert mx.dtype == jnp.float32 and bool(jnp.all(jnp.isfinite(mx)))
+        assert mn.dtype == jnp.float32 and bool(jnp.all(jnp.isfinite(mn)))
+        assert rob.dtype == jnp.float32 and bool(jnp.all(jnp.isfinite(rob)))

@@ -975,3 +975,23 @@ class TestCBFQPAndPiecewiseJerkAndMRM:
             condition=1.0,
             what="pure_pursuit_steering static zero-offset short-circuit",
         )
+
+    def test_planners_strict_float32_promotion(self) -> None:
+        """IDM, PDM-Closed, and DifferentiableMPCShield preserve float32 under strict promotion."""
+        obs = _obs(agents=[[25.0, 0.0, 0.0, 8.0], [50.0, 3.5, 0.0, 10.0]])
+        idm = IDMRoutePlanner(IDMConfig(horizon_steps=4))
+        pdm = PDMClosedPlanner(
+            PDMClosedConfig(horizon_steps=4, lateral_offsets=(0.0,), target_speeds=(10.0,))
+        )
+        mpc = DifferentiableMPCShieldPlanner(MPCShieldPlannerConfig(horizon_steps=4))
+
+        with jax.numpy_dtype_promotion("strict"):
+            act_idm = idm.plan(obs)
+            act_pdm = pdm.plan(obs)
+            act_mpc = mpc.plan(obs)
+
+        for action in (act_idm, act_pdm, act_mpc):
+            assert action.acceleration.dtype == jnp.float32
+            assert action.steering_angle.dtype == jnp.float32
+            assert action.planned_trajectory.dtype == jnp.float32
+            assert bool(jnp.all(jnp.isfinite(action.planned_trajectory)))

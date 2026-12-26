@@ -27,7 +27,7 @@ def _bin_indices(config: HistogramEstimateConfig, samples: jax.Array) -> jax.Arr
     matching the reference's TFP histogram semantics. NaN sorts past every
     edge and lands in the last bin, as the reference does.
     """
-    edges = jnp.linspace(config.min_val, config.max_val, config.num_bins + 1)
+    edges = jnp.linspace(config.min_val, config.max_val, config.num_bins + 1, dtype=samples.dtype)
     clipped = jnp.clip(samples, config.min_val, config.max_val)
     indices = jnp.searchsorted(edges, clipped, side="right") - 1
     return jnp.clip(indices, 0, config.num_bins - 1)

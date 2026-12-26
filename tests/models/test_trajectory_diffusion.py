@@ -1259,6 +1259,10 @@ class TestDDIMSampling:
             model.sample(ctx, key=key, num_sampling_steps=model.config.schedule.num_timesteps + 1)
         with pytest.raises(ValueError, match="ddim_eta"):
             model.sample(ctx, key=key, num_sampling_steps=4, ddim_eta=-0.1)
+        with pytest.raises(ValueError, match="ddim_eta"):
+            model.sample(ctx, key=key, num_sampling_steps=4, ddim_eta=1.5)
+        with pytest.raises(ValueError, match="ddim_eta"):
+            model.sample(ctx, key=key, num_sampling_steps=4, ddim_eta=float("nan"))
         with pytest.raises(ValueError, match="ddim_skip_type"):
             model.sample(ctx, key=key, num_sampling_steps=4, ddim_skip_type="cubic")  # type: ignore[arg-type]
 

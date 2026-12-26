@@ -162,15 +162,16 @@ class NeRFRenderer(nnx.Module):
         """
         h, w = self.config.height, self.config.width
         fov_rad = NERF_CAMERA_HORIZONTAL_FOV_RAD
+        dtype = camera_pose.position.dtype
 
-        i = jnp.linspace(-1.0, 1.0, w)
-        j = jnp.linspace(1.0, -1.0, h)
+        i = jnp.linspace(-1.0, 1.0, w, dtype=dtype)
+        j = jnp.linspace(1.0, -1.0, h, dtype=dtype)
         ii, jj = jnp.meshgrid(i, j)
 
         # Image-plane half-extent is tan(fov/2): ii/jj are already
         # normalized to [-1, 1], so the FOV must not depend on resolution.
         # Vertical extent scales by h/w (square pixels).
-        half_extent = jnp.tan(fov_rad / 2.0)
+        half_extent = jnp.tan(jnp.asarray(fov_rad / 2.0, dtype=dtype))
         dirs_cam = jnp.stack(
             [ii * half_extent, jj * half_extent * (h / w), -jnp.ones_like(ii)], axis=-1
         ).reshape(-1, 3)
@@ -203,7 +204,7 @@ class NeRFRenderer(nnx.Module):
 
         origins, directions = self._generate_rays(camera_pose)  # (H*W, 3)
 
-        t_vals = jnp.linspace(cfg.near_plane, cfg.far_plane, cfg.num_samples)
+        t_vals = jnp.linspace(cfg.near_plane, cfg.far_plane, cfg.num_samples, dtype=origins.dtype)
 
         n_rays = h * w
         pts = origins[:, None, :] + directions[:, None, :] * t_vals[None, :, None]
@@ -228,7 +229,10 @@ class NeRFRenderer(nnx.Module):
         density = density_flat.reshape(n_rays, cfg.num_samples)
         rgb = rgb_flat.reshape(n_rays, cfg.num_samples, 3)
 
-        deltas = jnp.concatenate([jnp.diff(t_vals), jnp.array([1e10], dtype=t_vals.dtype)], axis=0)
+        far_delta = min(1e10, 0.25 * float(jnp.finfo(t_vals.dtype).max))
+        deltas = jnp.concatenate(
+            [jnp.diff(t_vals), jnp.array([far_delta], dtype=t_vals.dtype)], axis=0
+        )
         weights = beer_lambert_weights(density * deltas[None, :])
 
         pixels_flat = jnp.clip(jnp.sum(weights[:, :, None] * rgb, axis=1), 0.0, 1.0)

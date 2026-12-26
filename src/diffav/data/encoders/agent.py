@@ -20,6 +20,7 @@ from diffav.core.constants import (
     STATE_VALID,
     WOD_HISTORY_STEPS,
 )
+from diffav.core.masks import to_bool_mask
 from diffav.data.encoders._dropout import (
     enable_dropout_stream_if_needed,
     resolve_dropout_key,
@@ -88,8 +89,9 @@ class AgentEncoder(OperatorModule):
         data = element.data
         history = jnp.asarray(data[STACKED_HISTORY])
         valid = jnp.asarray(data[STATE_VALID])
+        valid_bool = to_bool_mask(valid)
 
-        agent_valid = jnp.any(valid > 0, axis=-1)
+        agent_valid = jnp.any(valid_bool, axis=-1)
         num_agents = history.shape[0]
         valid_steps = valid.shape[-1] if valid.ndim >= 2 else 0
         if valid_steps > 0 and history.shape[-1] % valid_steps == 0:
@@ -99,7 +101,7 @@ class AgentEncoder(OperatorModule):
         else:
             hist_steps = 0
         if hist_steps > 0:
-            step_valid = valid[:, :hist_steps] > 0
+            step_valid = valid_bool[:, :hist_steps]
             num_fields = history.shape[-1] // hist_steps
             safe_history = jnp.where(
                 step_valid[:, jnp.newaxis, :],

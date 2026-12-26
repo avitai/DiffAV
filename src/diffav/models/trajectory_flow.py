@@ -40,6 +40,7 @@ from diffav.core.config import (
     validate_positive,
 )
 from diffav.core.constants import WOD_FUTURE_STEPS
+from diffav.core.masks import to_bool_mask
 from diffav.core.types import TrajectoryPrediction
 from diffav.models.factorized_backbone import (
     FactorizedSceneBackbone,
@@ -448,7 +449,7 @@ class TrajectoryFlowModel(nnx.Module):
         """Resolve batched ``(agent_mask, time_mask, loss_mask)`` for flow loss evaluation."""
         mask_b = _maybe_add_batch(valid_mask, unbatched)
         resolved_tm = (
-            (mask_b > 0)
+            to_bool_mask(mask_b)
             if (time_valid_mask is None and mask_b is not None)
             else _maybe_add_batch(time_valid_mask, unbatched)
         )
@@ -458,7 +459,11 @@ class TrajectoryFlowModel(nnx.Module):
             else _maybe_add_batch(agent_valid_mask, unbatched)
         )
         loss_mask = (
-            mask_b
+            jnp.where(
+                to_bool_mask(mask_b),
+                jnp.asarray(mask_b, dtype=dtype),
+                jnp.asarray(0.0, dtype=dtype),
+            )
             if mask_b is not None
             else (resolved_tm.astype(dtype) if resolved_tm is not None else None)
         )
