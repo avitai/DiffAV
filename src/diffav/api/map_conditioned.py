@@ -236,7 +236,7 @@ class MapConditionedTrajectoryModel(nnx.Module):
             physics_total = outputs.alpha_bar_t * physics_total
         return outputs.loss + physics_total
 
-    def sample(
+    def sample(  # noqa: PLR0913
         self,
         scene: Mapping[str, Any],
         agent_rows: jax.Array,
@@ -246,6 +246,8 @@ class MapConditionedTrajectoryModel(nnx.Module):
         guidance: GuidanceSpec | None = None,
         agent_valid_mask: jax.Array | None = None,
         time_valid_mask: jax.Array | None = None,
+        num_sampling_steps: int | None = None,
+        ddim_eta: float = 0.0,
     ) -> TrajectoryPrediction:
         """Generate trajectories for the selected agents conditioned on the map.
 
@@ -267,6 +269,10 @@ class MapConditionedTrajectoryModel(nnx.Module):
                 reward must map to the shared frame itself via ``reference_pose``.
             agent_valid_mask: Optional ``(num_agents,)`` boolean mask for padded agents.
             time_valid_mask: Optional ``(num_agents, future_steps)`` boolean mask.
+            num_sampling_steps: Optional strided DDIM step count; ``None`` runs
+                the full DDPM reverse schedule.
+            ddim_eta: DDIM stochasticity in ``[0, 1]`` (``0.0`` uses the
+                deterministic probability-flow ODE fast path).
 
         Returns:
             A :class:`TrajectoryPrediction` with one trajectory per selected
@@ -282,9 +288,11 @@ class MapConditionedTrajectoryModel(nnx.Module):
             guidance=guidance,
             agent_valid_mask=agent_valid_mask,
             time_valid_mask=time_valid_mask,
+            num_sampling_steps=num_sampling_steps,
+            ddim_eta=ddim_eta,
         )
 
-    def sample_given_conditioning(
+    def sample_given_conditioning(  # noqa: PLR0913
         self,
         anchor: jax.Array,
         scene_tokens: jax.Array,
@@ -295,6 +303,8 @@ class MapConditionedTrajectoryModel(nnx.Module):
         guidance: GuidanceSpec | None = None,
         agent_valid_mask: jax.Array | None = None,
         time_valid_mask: jax.Array | None = None,
+        num_sampling_steps: int | None = None,
+        ddim_eta: float = 0.0,
     ) -> TrajectoryPrediction:
         """Generate trajectories given pre-encoded scene conditioning.
 
@@ -311,6 +321,10 @@ class MapConditionedTrajectoryModel(nnx.Module):
             guidance: Optional test-time x̂₀ guidance.
             agent_valid_mask: Optional ``(num_agents,)`` boolean mask for padded agents.
             time_valid_mask: Optional ``(num_agents, future_steps)`` boolean mask.
+            num_sampling_steps: Optional strided DDIM step count; ``None`` runs
+                the full DDPM reverse schedule.
+            ddim_eta: DDIM stochasticity in ``[0, 1]`` (``0.0`` uses the
+                deterministic probability-flow ODE fast path).
 
         Returns:
             A :class:`TrajectoryPrediction` in the shared world frame.
@@ -324,6 +338,8 @@ class MapConditionedTrajectoryModel(nnx.Module):
             agent_valid_mask=agent_valid_mask,
             time_valid_mask=time_valid_mask,
             guidance=guidance,
+            num_sampling_steps=num_sampling_steps,
+            ddim_eta=ddim_eta,
         )
         world = from_agent_frame(local.trajectories, reference_pose)
         return TrajectoryPrediction(trajectories=world, agent_ids=local.agent_ids)
