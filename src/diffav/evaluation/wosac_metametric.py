@@ -518,7 +518,122 @@ def compute_red_light_violation(
     return jnp.concatenate([pad0, per_transition], axis=-1)
 
 
-def compute_metametric_features(
+def _broadcast_scalar_track(
+    values: jax.Array,
+    num_rollouts: int,
+    num_agents: int,
+    num_steps: int,
+) -> jax.Array:
+    """Broadcast ``(N,)``, ``(N, T)``, or ``(K, N, T)`` track array to ``(K, N, T)``."""
+    arr = jnp.asarray(values)
+    if arr.ndim == 1:
+        return jnp.broadcast_to(
+            arr[jnp.newaxis, :, jnp.newaxis], (num_rollouts, num_agents, num_steps)
+        )
+    if arr.ndim == 2:
+        return jnp.broadcast_to(arr[jnp.newaxis, :, :], (num_rollouts, num_agents, num_steps))
+    return arr
+
+
+def _compute_kinematics_with_optional_history(
+    trajectories: jax.Array,
+    future_z: jax.Array | None,
+    history_trajectories: jax.Array | None,
+    history_z: jax.Array | None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Compute WOSAC kinematics, prepending history when provided to remove left-edge NaNs."""
+    num_rollouts, num_agents, num_steps = trajectories.shape[:3]
+    x = trajectories[..., 0]
+    y = trajectories[..., 1]
+    z = (
+        jnp.zeros_like(x)
+        if future_z is None
+        else _broadcast_scalar_track(future_z, num_rollouts, num_agents, num_steps).astype(x.dtype)
+    )
+    heading = trajectories[..., 2]
+    if history_trajectories is None:
+        ls, la, as_, aa = compute_kinematic_features(x, y, z, heading)
+        return ls, la, as_, aa, z
+
+    hist = jnp.asarray(history_trajectories, dtype=x.dtype)
+    if hist.ndim == 3:
+        hist = jnp.broadcast_to(hist[jnp.newaxis], (num_rollouts, *hist.shape))
+    hist_steps = hist.shape[2]
+    hz = (
+        jnp.zeros((num_rollouts, num_agents, hist_steps), dtype=x.dtype)
+        if history_z is None
+        else _broadcast_scalar_track(history_z, num_rollouts, num_agents, hist_steps).astype(
+            x.dtype
+        )
+    )
+    full_x = jnp.concatenate([hist[..., 0], x], axis=-1)
+    full_y = jnp.concatenate([hist[..., 1], y], axis=-1)
+    full_z = jnp.concatenate([hz, z], axis=-1)
+    full_h = jnp.concatenate([hist[..., 2], heading], axis=-1)
+    ls, la, as_, aa = compute_kinematic_features(full_x, full_y, full_z, full_h)
+    return (
+        ls[:, :, hist_steps:],
+        la[:, :, hist_steps:],
+        as_[:, :, hist_steps:],
+        aa[:, :, hist_steps:],
+        z,
+    )
+
+
+def _road_edge_distances_with_boxes(  # noqa: PLR0913
+    xy: jax.Array,
+    z: jax.Array,
+    heading: jax.Array,
+    road_edges: RoadEdges,
+    *,
+    box_dimensions: jax.Array | None,
+    box_heights: jax.Array | None,
+    offroad_chunk_size: int | None,
+) -> jax.Array:
+    """Signed distance to road edges using 4 bottom 3D box corners when box dims are given."""
+    num_rollouts, num_agents, num_steps = xy.shape[:3]
+    if box_dimensions is None:
+        points = jnp.concatenate([xy, z[..., jnp.newaxis]], axis=-1).reshape(-1, 3)
+        return signed_distance_to_polylines(
+            points,
+            road_edges.polylines,
+            road_edges.is_cyclic,
+            z_stretch=ROAD_EDGE_Z_STRETCH,
+            chunk_size=offroad_chunk_size,
+        ).reshape(num_rollouts, num_agents, num_steps)
+
+    dims_knt = _broadcast_box_dimensions(box_dimensions, num_rollouts, num_agents, num_steps)
+    half_l = 0.5 * dims_knt[..., 0]
+    half_w = 0.5 * dims_knt[..., 1]
+    z_bottom = (
+        z
+        if box_heights is None
+        else z
+        - 0.5
+        * _broadcast_scalar_track(box_heights, num_rollouts, num_agents, num_steps).astype(z.dtype)
+    )
+    cos_h = jnp.cos(heading)
+    sin_h = jnp.sin(heading)
+    # Four upright 3D bottom box corners matching WOD box_utils.get_upright_3d_box_corners[:, :4].
+    signs_l = jnp.asarray([1.0, 1.0, -1.0, -1.0], dtype=xy.dtype)
+    signs_w = jnp.asarray([1.0, -1.0, -1.0, 1.0], dtype=xy.dtype)
+    dx = signs_l * half_l[..., jnp.newaxis]
+    dy = signs_w * half_w[..., jnp.newaxis]
+    corner_x = xy[..., 0:1] + cos_h[..., jnp.newaxis] * dx - sin_h[..., jnp.newaxis] * dy
+    corner_y = xy[..., 1:2] + sin_h[..., jnp.newaxis] * dx + cos_h[..., jnp.newaxis] * dy
+    corner_z = jnp.broadcast_to(z_bottom[..., jnp.newaxis], corner_x.shape)
+    corners = jnp.stack([corner_x, corner_y, corner_z], axis=-1).reshape(-1, 3)
+    corner_dists = signed_distance_to_polylines(
+        corners,
+        road_edges.polylines,
+        road_edges.is_cyclic,
+        z_stretch=ROAD_EDGE_Z_STRETCH,
+        chunk_size=offroad_chunk_size,
+    ).reshape(num_rollouts, num_agents, num_steps, 4)
+    return jnp.max(corner_dists, axis=-1)
+
+
+def compute_metametric_features(  # noqa: PLR0913
     trajectories: jax.Array,
     valid: jax.Array,
     road_edges: RoadEdges,
@@ -526,8 +641,12 @@ def compute_metametric_features(
     offroad_chunk_size: int | None = None,
     *,
     box_dimensions: jax.Array | None = None,
+    box_heights: jax.Array | None = None,
     traffic_signals: TrafficSignalTrack | None = None,
     object_types: jax.Array | None = None,
+    history_trajectories: jax.Array | None = None,
+    history_z: jax.Array | None = None,
+    future_z: jax.Array | None = None,
 ) -> MetametricFeatures:
     """Assemble WOSAC metametric features from rollout trajectories.
 
@@ -545,25 +664,33 @@ def compute_metametric_features(
             of the road-edge distance search.
         box_dimensions: Optional per-agent ``[length, width]`` ``(N, 2)`` (or
             ``(N, T, 2)`` / ``(K, N, T, 2)``). When provided, enables exact
-            ``0.7``-rounded OBB clearance, OBB overlap collisions, and two-tier
-            ``time_to_collision``.
+            ``0.7``-rounded OBB clearance, OBB overlap collisions, two-tier
+            ``time_to_collision``, and 4-corner upright box road-edge distance.
+        box_heights: Optional per-agent box heights ``(N,)`` or ``(N, T)``
+            offsetting bottom corners to ``z - height / 2`` for road-edge checks.
         traffic_signals: Optional :class:`TrafficSignalTrack` enabling
             ``traffic_light_violation``.
         object_types: Optional integer WOD object types ``(num_agents,)``
             restricting ``time_to_collision`` and ``traffic_light_violation``
             to vehicles (``OBJECT_TYPE_VEHICLE == 1``).
+        history_trajectories: Optional logged history ``(N, H, >=3)`` or
+            ``(K, N, H, >=3)`` prepended before kinematic finite differences and
+            sliced off afterwards so ``t = 0, 1`` kinematics have zero edge NaNs.
+        history_z: Optional history elevation ``(N, H)`` matching
+            ``history_trajectories``.
+        future_z: Optional future elevation ``(N, T)`` or ``(K, N, T)`` used in
+            3D speed and z-stretched road-edge distance checks.
 
     Returns:
         The assembled :class:`MetametricFeatures`.
     """
     num_rollouts, num_agents, num_steps = trajectories.shape[:3]
     valid_bool = jnp.asarray(valid).astype(bool)
-    x = trajectories[..., 0]
-    y = trajectories[..., 1]
-    z = jnp.zeros_like(x)
     heading = trajectories[..., 2]
-    linear_speed, linear_acceleration, angular_speed, angular_acceleration = (
-        compute_kinematic_features(x, y, z, heading)
+    linear_speed, linear_acceleration, angular_speed, angular_acceleration, z = (
+        _compute_kinematics_with_optional_history(
+            trajectories, future_z, history_trajectories, history_z
+        )
     )
 
     xy = trajectories[..., :2]  # (K, N, T, 2)
@@ -619,17 +746,15 @@ def compute_metametric_features(
         else None
     )
 
-    points = jnp.concatenate(
-        [xy.reshape(-1, 2), jnp.zeros((num_rollouts * num_agents * num_steps, 1), dtype=xy.dtype)],
-        axis=-1,
+    distance_to_road_edge = _road_edge_distances_with_boxes(
+        xy,
+        z,
+        heading,
+        road_edges,
+        box_dimensions=box_dimensions,
+        box_heights=box_heights,
+        offroad_chunk_size=offroad_chunk_size,
     )
-    distance_to_road_edge = signed_distance_to_polylines(
-        points,
-        road_edges.polylines,
-        road_edges.is_cyclic,
-        z_stretch=ROAD_EDGE_Z_STRETCH,
-        chunk_size=offroad_chunk_size,
-    ).reshape(num_rollouts, num_agents, num_steps)
     offroad_per_step = distance_to_road_edge > 0.0
 
     return MetametricFeatures(
@@ -725,18 +850,26 @@ class WosacMetametric:
         self,
         log_features: MetametricFeatures,
         sim_features: MetametricFeatures,
+        *,
+        evaluated_agents: jax.Array | None = None,
     ) -> WosacMetametricResult:
         """Score simulated rollouts against the logged scenario.
 
         Args:
             log_features: Logged-scenario features (``num_rollouts`` = 1).
             sim_features: Simulated-rollout features.
+            evaluated_agents: Optional boolean ``(num_agents,)`` mask
+                restricting likelihood aggregation to the evaluated subset
+                (e.g. ``{SDC} ∪ tracks_to_predict`` per official WOSAC) while
+                keeping all agents present as interactive obstacles.
 
         Returns:
             The per-feature, per-bucket, and combined scores.
         """
         config = self._config
         log_valid = jnp.asarray(log_features.valid).astype(bool)
+        if evaluated_agents is not None:
+            log_valid = log_valid & jnp.asarray(evaluated_agents).astype(bool)[:, jnp.newaxis]
         sim_valid = jnp.asarray(sim_features.valid).astype(bool)
         agent_valid = jnp.any(log_valid, axis=-1)
         vehicle_mask = (

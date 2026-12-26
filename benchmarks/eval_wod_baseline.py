@@ -76,7 +76,7 @@ class BaselineEvalConfig:
     num_rollouts: int = 32
     num_modes: int = 6
     best_of_k_rollouts: int = 64
-    realism_rollouts: int = 8
+    realism_rollouts: int = 32
     offroad_chunk_size: int = 8
     num_sampling_steps: int | None = None
     ddim_eta: float = 0.0
@@ -91,6 +91,8 @@ class BaselineEvalResult:
 
     Attributes:
         min_ade_clustered: Clustered ``minADE_K`` over ``tracks_to_predict`` (m).
+        min_fde_clustered: Clustered ``minFDE_K`` over ``tracks_to_predict`` (m).
+        miss_rate_clustered: Clustered 2.0 m miss rate over ``tracks_to_predict``.
         offroad_rate: Mean off-road rate over all valid agents in ``[0, 1]``.
         kinematic_residual: Mean bicycle kinematic residual.
         best_of_k_min_ade: Unclustered best-of-N ``minADE`` (m), or ``nan`` if
@@ -107,6 +109,8 @@ class BaselineEvalResult:
     """
 
     min_ade_clustered: float
+    min_fde_clustered: float
+    miss_rate_clustered: float
     offroad_rate: float
     kinematic_residual: float
     best_of_k_min_ade: float
@@ -193,6 +197,8 @@ def run_baseline_eval_on_scenes(
     degradation_ratio = zeroed.min_ade / max(normal.min_ade, 1e-9)
     return BaselineEvalResult(
         min_ade_clustered=normal.min_ade,
+        min_fde_clustered=normal.min_fde,
+        miss_rate_clustered=normal.miss_rate,
         offroad_rate=normal.offroad_rate,
         kinematic_residual=normal.kinematic_residual,
         best_of_k_min_ade=best_of_k_min_ade,
@@ -260,10 +266,13 @@ def run_baseline_eval(config: BaselineEvalConfig, output_dir: Path) -> BaselineE
     csv_path = write_baseline_report(result, output_dir)
     logger.info("Wrote baseline report to %s", csv_path)
     logger.info(
-        "minADE_%d=%.3f m | best-of-%d=%.3f m | map_zeroed=%.3f m (%.2fx) | "
-        "offroad=%.3f | kinematic=%.4f | realism=%.3f | scenes=%d",
+        "minADE_%d=%.3f m | minFDE_%d=%.3f m | MR=%.3f | best-of-%d=%.3f m | "
+        "map_zeroed=%.3f m (%.2fx) | offroad=%.3f | kinematic=%.4f | realism=%.3f | scenes=%d",
         result.num_modes,
         result.min_ade_clustered,
+        result.num_modes,
+        result.min_fde_clustered,
+        result.miss_rate_clustered,
         result.best_of_k_rollouts,
         result.best_of_k_min_ade,
         result.map_zeroed_min_ade,
@@ -285,7 +294,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--num-rollouts", type=int, default=32)
     parser.add_argument("--num-modes", type=int, default=6)
     parser.add_argument("--best-of-k", type=int, default=64)
-    parser.add_argument("--realism-rollouts", type=int, default=8)
+    parser.add_argument("--realism-rollouts", type=int, default=32)
     parser.add_argument("--offroad-chunk-size", type=int, default=8)
     parser.add_argument("--sampling-steps", type=int, default=None)
     parser.add_argument("--ddim-eta", type=float, default=0.0)

@@ -19,8 +19,20 @@ import numpy as np
 from diffav.core.constants import (
     ROADGRAPH_KEYS,
     STATE_BACKBONE_KEYS,
+    STATE_BBOX_YAW,
+    STATE_HEIGHT,
+    STATE_IS_SDC,
+    STATE_LENGTH,
     STATE_TRACKS_TO_PREDICT,
+    STATE_TYPE,
     STATE_VALID,
+    STATE_VELOCITY_X,
+    STATE_VELOCITY_Y,
+    STATE_WIDTH,
+    STATE_X,
+    STATE_Y,
+    STATE_Z,
+    WOD_CURRENT_TIME_INDEX,
     WOD_HISTORY_STEPS,
 )
 from diffav.core.types import DatasetMode
@@ -31,7 +43,7 @@ from diffav.data import (
 )
 from diffav.data.operators import AgentNormalizationOperator
 from diffav.data.wod_source import WODSource, WODSourceConfig
-from diffav.evaluation.map_conditioned_evaluator import ValidationScene
+from diffav.evaluation.map_conditioned_evaluator import ValidationScene, WosacSceneMetadata
 
 
 # Numeric raw keys the SceneTokenizer reads (state + roadgraph); stacked into
@@ -72,6 +84,90 @@ def prepare_scene(
     trajectories, validity, reference_pose, agent_rows = prepared
     scene = {key: np.asarray(normalized[key]) for key in TOKENIZER_KEYS}
     return scene, trajectories, validity, reference_pose, agent_rows
+
+
+def _extract_history_trajectories(
+    normalized: Mapping[str, Any],
+    agent_rows: np.ndarray,
+) -> jax.Array:
+    """Stack ego-normalized history ``(num_agents, history_steps, 4)`` for selected rows."""
+    hist_end = WOD_HISTORY_STEPS
+    hx = np.asarray(normalized[STATE_X], dtype=np.float32)[agent_rows, :hist_end]
+    hy = np.asarray(normalized[STATE_Y], dtype=np.float32)[agent_rows, :hist_end]
+    hyaw = np.asarray(normalized[STATE_BBOX_YAW], dtype=np.float32)[agent_rows, :hist_end]
+    hvx = np.asarray(normalized[STATE_VELOCITY_X], dtype=np.float32)[agent_rows, :hist_end]
+    hvy = np.asarray(normalized[STATE_VELOCITY_Y], dtype=np.float32)[agent_rows, :hist_end]
+    return jnp.asarray(np.stack([hx, hy, hyaw, np.hypot(hvx, hvy)], axis=-1))
+
+
+def _extract_optional_z(
+    normalized: Mapping[str, Any],
+    agent_rows: np.ndarray,
+    future_steps: int,
+) -> tuple[jax.Array | None, jax.Array | None]:
+    """Return ego-centered ``(history_z, future_z)`` when ``state/all/z`` is present."""
+    raw_z = normalized.get(STATE_Z)
+    if raw_z is None:
+        return None, None
+    z_all = np.asarray(raw_z, dtype=np.float32)[agent_rows]
+    hist_end = WOD_HISTORY_STEPS
+    return jnp.asarray(z_all[:, :hist_end]), jnp.asarray(
+        z_all[:, hist_end : hist_end + future_steps]
+    )
+
+
+def _extract_optional_boxes(
+    normalized: Mapping[str, Any],
+    agent_rows: np.ndarray,
+) -> tuple[jax.Array | None, jax.Array | None]:
+    """Return ``(box_dimensions, box_heights)`` at the current step when present."""
+    raw_len = normalized.get(STATE_LENGTH)
+    raw_wid = normalized.get(STATE_WIDTH)
+    dims = (
+        None
+        if raw_len is None or raw_wid is None
+        else jnp.asarray(
+            np.stack(
+                [
+                    np.asarray(raw_len, dtype=np.float32)[agent_rows, WOD_CURRENT_TIME_INDEX],
+                    np.asarray(raw_wid, dtype=np.float32)[agent_rows, WOD_CURRENT_TIME_INDEX],
+                ],
+                axis=-1,
+            )
+        )
+    )
+    raw_h = normalized.get(STATE_HEIGHT)
+    heights = (
+        None
+        if raw_h is None
+        else jnp.asarray(np.asarray(raw_h, dtype=np.float32)[agent_rows, WOD_CURRENT_TIME_INDEX])
+    )
+    return dims, heights
+
+
+def _extract_wosac_scene_metadata(
+    normalized: Mapping[str, Any],
+    agent_rows: np.ndarray,
+    future_steps: int,
+) -> WosacSceneMetadata:
+    """Extract optional WOSAC 2025 history, elevation, box, type, and SDC metadata."""
+    history_z, future_z = _extract_optional_z(normalized, agent_rows, future_steps)
+    box_dimensions, box_heights = _extract_optional_boxes(normalized, agent_rows)
+    raw_type = normalized.get(STATE_TYPE)
+    raw_sdc = normalized.get(STATE_IS_SDC)
+    return WosacSceneMetadata(
+        history_trajectories=_extract_history_trajectories(normalized, agent_rows),
+        history_z=history_z,
+        future_z=future_z,
+        box_dimensions=box_dimensions,
+        box_heights=box_heights,
+        object_types=(
+            None
+            if raw_type is None
+            else jnp.asarray(np.asarray(raw_type, dtype=np.int32)[agent_rows])
+        ),
+        is_sdc=(None if raw_sdc is None else jnp.asarray(np.asarray(raw_sdc)[agent_rows] > 0)),
+    )
 
 
 def stream_validation_scenes(
@@ -128,7 +224,9 @@ def stream_validation_scenes(
         # The benchmark scores its ``tracks_to_predict`` agents; map that per-object
         # flag onto the selected slots (padded slots repeat index 0 but are masked
         # out of minADE by their all-invalid validity regardless).
-        tracks_to_predict = tracks_flag[np.asarray(agent_rows)] > 0  # (num_agents,)
+        rows_np = np.asarray(agent_rows)
+        tracks_to_predict = tracks_flag[rows_np] > 0  # (num_agents,)
+        wosac_meta = _extract_wosac_scene_metadata(normalized, rows_np, future_steps)
         scenes.append(
             ValidationScene(
                 scene={key: jnp.asarray(scene[key]) for key in TOKENIZER_KEYS},
@@ -138,6 +236,7 @@ def stream_validation_scenes(
                 tracks_to_predict=jnp.asarray(tracks_to_predict),
                 reference_pose=jnp.asarray(reference_pose),
                 road_edges=road_edges,
+                wosac_metadata=wosac_meta,
             )
         )
     return scenes

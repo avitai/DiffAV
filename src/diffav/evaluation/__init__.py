@@ -16,7 +16,11 @@ Public API::
     )
 """
 
-from diffav.evaluation.clustering import select_representative_modes
+from diffav.evaluation.clustering import (
+    adaptive_nms_radius,
+    select_representative_modes,
+    select_representative_modes_with_probs,
+)
 from diffav.evaluation.dashboard import MetricsDashboard
 from diffav.evaluation.estimators import (
     bernoulli_log_likelihood,
@@ -30,6 +34,7 @@ from diffav.evaluation.map_conditioned_evaluator import (
     ValidationEvalConfig,
     ValidationMetrics,
     ValidationScene,
+    WosacSceneMetadata,
 )
 from diffav.evaluation.metrics import (
     ade,
@@ -118,12 +123,15 @@ __all__ = [
     "ValidationEvalConfig",
     "ValidationMetrics",
     "ValidationScene",
+    "WosacSceneMetadata",
     "BinaryGuardrailEvaluation",
     "BinaryGuardrailSpec",
     "CandidatePromotionReport",
     "ContinuousMetricEvaluation",
     "ContinuousMetricSpec",
     "evaluate_candidate_promotion",
+    "adaptive_nms_radius",
     "select_representative_modes",
+    "select_representative_modes_with_probs",
     "wod_object_type_to_motion_index",
 ]
