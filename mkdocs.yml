@@ -187,6 +187,8 @@ nav:
   - User Guide:
       - Models:
           - Trajectory Generation: user-guide/models.md
+      - Planners:
+          - Planners & Safety Shields: user-guide/planners.md
       - Data:
           - Scene Tokenization: user-guide/tokenization.md
       - Physics:

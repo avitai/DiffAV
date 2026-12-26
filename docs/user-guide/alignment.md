@@ -73,6 +73,7 @@ a weight to zero to disable that component.
 Access individual component rewards for debugging:
 
 ```python
+# trajectories: (batch, num_agents, future_steps, 4)
 components = reward.component_rewards
 collision_scores = components["collision"](trajectories)
 kinematic_scores = components["kinematic"](trajectories)
@@ -328,14 +329,62 @@ full-pressure expert with the ranked-pair mechanism, then interpolates
 parameters between the base model and the expert:
 `θ = (1 − λ)·θ_base + λ·θ_target` with `λ = steering_strength`
 (`make_weight_soup`). Steering strength becomes a post-training dial — one
-expert run serves every strength, which is what the steering bake-off
-sweeps exploit.
+expert run serves every strength.
+
+For multi-objective trade-offs across $K$ single-reward experts,
+`make_rewarded_soup(models, weights)` interpolates any simplex combination
+and `simplex_grid(num_models, steps)` generates the simplex lattice for
+Pareto-front sweeps:
+
+```python
+from diffav.alignment import make_rewarded_soup, simplex_grid
+
+for weights in simplex_grid(num_models=3, steps=4):
+    soup_model = make_rewarded_soup([base, safety_expert, adversary_expert], weights)
+```
+
+## Formal Specifications with Signal Temporal Logic
+
+Scenario steering rewards are expressed with parallel masked Signal Temporal
+Logic (`diffav.core.stl`): `Predicate`, `Negation`, `And`, `Or`, `Always`,
+`Eventually`, `Until`, and `Implies`. Operators support exact (`"true"`) and
+smooth (`"logsumexp"`, `"softmax"`) quantitative robustness with double-`where`
+gradient isolation so padded steps never contaminate gradients.
+
+## Online Flow-GRPO Steering
+
+For continuous-time `TrajectoryFlowModel` policies, `FlowGRPOSteeringTrainer`
+composes `artifex`'s `rollout_flow_grpo_window`, `FlowGRPOPolicyAdapter`, and
+`GRPOTrainer` (defaulting to unbiased Dr.GRPO advantage estimation) over static
+ODE-to-SDE rollout windows:
+
+```python
+import jax
+from diffav.alignment import FlowGRPOSteeringConfig, FlowGRPOSteeringTrainer
+
+cfg = FlowGRPOSteeringConfig(
+    target_scenario="unprotected_left_turn",
+    group_size=4,
+    num_flow_steps=6,
+    window_bounds=(1, 2),
+    advantage_estimator="drgrpo",
+)
+grpo = FlowGRPOSteeringTrainer(flow_model, cfg)
+metrics = grpo.steer_step(scene_contexts, jax.random.key(0))
+```
+
+Map-conditioned Diffusion-DPO and steering workflows over real WOD scenes are
+also provided in `diffav.api.map_conditioned_dpo` and
+`diffav.api.map_conditioned_steering`.
 
 ## Related
 
 - [Safety Rewards API](../api/alignment/rewards.md)
+- [STL Robustness API](../api/core/stl.md)
 - [Preference Builder API](../api/alignment/preferences.md)
 - [DPO Trainer API](../api/alignment/dpo_trainer.md)
+- [Flow-GRPO Steering API](../api/alignment/flow_grpo_steering.md)
 - [Scenario Steering API](../api/alignment/scenario_steering.md)
+- [Weight Soup API](../api/alignment/weight_soup.md)
 - [Physics-Informed Training](physics.md)
 - [Bicycle Model Kinematics](../api/physics/kinematics.md)

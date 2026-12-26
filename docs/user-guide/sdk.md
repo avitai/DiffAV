@@ -129,7 +129,48 @@ reproducible: the candidate key is the first split of `key`, so
 `miner.generate("adversarial", "medium", count=budget, key=jax.random.split(key)[0])`
 recreates them.
 
+## Scenario Steering
+
+`ScenarioMiner.steer()` adapts generation toward a target scenario class using
+any `SteeringStrategy` configured in `ScenarioSteeringConfig`:
+
+- **`SteeringStrategy.RANKED_DPO`**: fine-tunes a cloned model on reward-ranked
+  chosen/rejected pairs.
+- **`SteeringStrategy.WEIGHT_SOUP`**: trains a full-pressure expert and linearly
+  interpolates weights with `steering_strength`.
+- **`SteeringStrategy.GUIDANCE`**: applies test-time `x̂₀` reward-gradient ascent
+  without updating weights.
+- **`SteeringStrategy.FLOW_GRPO`**: steers a continuous-time flow policy via
+  partial ODE-to-SDE window rollouts and Dr.GRPO updates.
+
+```python
+import jax
+from diffav.alignment import ScenarioSteeringConfig, SteeringStrategy
+
+steered = miner.steer(
+    "unprotected_left_turn",
+    "medium",
+    steering_config=ScenarioSteeringConfig(
+        target_scenario="unprotected_left_turn",
+        strategy=SteeringStrategy.GUIDANCE,
+        steering_strength=0.5,
+    ),
+    count=8,
+    key=jax.random.key(2),
+)
+```
+
+## Map-Conditioned Training & Evaluation
+
+For end-to-end map-conditioned training on real WOD scenes,
+`MapConditionedTrajectoryModel` (`diffav.api.map_conditioned`) couples
+`SceneTokenizer` with a map cross-attending `TrajectoryDiffusionModel` so
+tokenizer and backbone train jointly under the diffusion (and optional physics)
+objective. It is driven end-to-end by `scripts/train_wod.py` with warmup-cosine
+scheduling, EMA, and held-out validation via `MapConditionedEvaluator`.
+
 ## API Reference
 
 - [`ScenarioMiner`, `create_scenario_miner`](../api/api/scenario_miner.md)
+- [`MapConditionedTrajectoryModel`](../api/api/map_conditioned.md)
 - [`MinerConfig`, `Scenario`, `FailureCase`](../api/api/config.md)

@@ -204,29 +204,67 @@ each reverse step ascends the reward in x̂₀-space
 package builds steering rewards for this seam via
 `make_steering_guidance`.
 
+## Flow Matching (`TrajectoryFlowModel`)
+
+For faster ODE sampling and online Flow-GRPO alignment, `TrajectoryFlowModel`
+pairs the same `FactorizedSceneBackbone` with `artifex`'s `FlowMatchingModel`
+and `FlowTrainer`:
+
+```python
+import jax
+from flax import nnx
+
+from diffav.models import (
+    FlowScheduleConfig,
+    TrajectoryFlowConfig,
+    TrajectoryFlowModel,
+)
+
+flow_cfg = TrajectoryFlowConfig(
+    hidden_dim=128,
+    num_blocks=2,
+    num_heads=4,
+    schedule=FlowScheduleConfig(
+        solver="midpoint",           # "euler" | "midpoint" | "rk4"
+        num_steps=16,
+        prediction_type="velocity",  # "velocity" | "x_start" | "noise"
+        time_sampling="logit_normal",
+        coupling="independent",      # or "sinkhorn" minibatch coupling
+    ),
+)
+flow_model = TrajectoryFlowModel(flow_cfg, rngs=nnx.Rngs(params=jax.random.key(0)))
+
+loss, aux = flow_model.compute_loss(trajectories, scene_context, key=jax.random.key(1))
+prediction = flow_model.sample(scene_context, key=jax.random.key(2))
+```
+
+`TrajectoryFlowModel.sample()` accepts optional `x0_projection`
+(`CleanEstimateProjection` / `CleanEstimateProjector`) for test-time clean-endpoint
+projection and exposes analytical ODE-to-SDE rollout windows consumed by
+`FlowGRPOSteeringTrainer`.
+
 ## Connection to Artifex
 
-The model composes two artifex primitives:
+Both trajectory families compose `artifex` primitives directly:
 
-- **`NoiseSchedule`** from `artifex.generative_models.core.noise_schedule` —
-  implements the forward diffusion math ($q$-sampling, posterior computation)
-- **`FeedForwardNetwork`** from `artifex.generative_models.core.layers.transformers`,
-  the DiT primitives `TimestepEmbedder`, `modulate`, and
-  `get_1d_sincos_pos_embed` from `artifex.generative_models.models.backbones.dit`,
-  and `flax.nnx.MultiHeadAttention` — the attention, feed-forward, and
-  timestep/positional building blocks of the backbone
+- **`NoiseSchedule`** (`artifex.generative_models.core.noise_schedule`) —
+  forward diffusion, posterior computation, and prediction conversion.
+- **`FlowMatchingModel` & `FlowTrainer`** (`artifex.generative_models.models.flow`,
+  `artifex.generative_models.training.trainers.flow_trainer`) — conditional flow
+  matching losses, ODE solvers, and clean-estimate projection.
+- **Backbone primitives** — `AdaptiveLayerNormModulation` (`SiLU -> Linear`,
+  zero-initialized), `flash_dot_product_attention` inside `flax.nnx.MultiHeadAttention`,
+  `FeedForwardNetwork`, DiT `TimestepEmbedder` / `modulate` / `get_1d_sincos_pos_embed`,
+  and `nnx.LayerNorm(..., use_fast_variance=False)` for numerical accuracy under
+  shifted coordinates and strict `float32` promotion.
 
-`TrajectoryDiffusionModel` composes artifex's `NoiseSchedule`, DiT layers, and
+`TrajectoryDiffusionModel` composes `artifex`'s `NoiseSchedule`, DiT layers, and
 `PotentialGuidanceExtension` directly rather than inheriting from `DDPMModel`
 because trajectory generation requires sampling `temperature` scaling,
 `substrax.control_flow.scan`-rematerialized reverse scans for end-to-end
 adversarial backpropagation, stateless `fold_in(key, t)` sampling across dynamic
 unbatched `num_agents`, and structured `DiffusionLossOutputs` (`x_0_pred`,
-`alpha_bar_t`) with stratified timestep sampling and masked-slot zeroing. For
-continuous-time generation, `TrajectoryFlowModel`
-(`diffav.models.trajectory_flow`) composes `FactorizedSceneBackbone` directly
-with artifex's `FlowMatchingModel` (supporting optional `x0_projection`
-clean-endpoint projection) and `FlowTrainer`.
+`alpha_bar_t`) with stratified timestep sampling and masked-slot zeroing.
 
 ## Related
 

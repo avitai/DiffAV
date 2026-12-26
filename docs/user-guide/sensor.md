@@ -119,10 +119,8 @@ fog   = FogAugmentation(FogConfig(field_key="image"),    rngs=nnx.Rngs(1))
 glare = GlareAugmentation(GlareConfig(field_key="image"), rngs=nnx.Rngs(2))
 
 pipeline = CompositeOperatorModule(
-    CompositeOperatorConfig(
-        strategy=CompositionStrategy.SEQUENTIAL,
-        operators=[rain, fog, glare],
-    ),
+    CompositeOperatorConfig(strategy=CompositionStrategy.SEQUENTIAL),
+    operators=[rain, fog, glare],
 )
 out = pipeline.apply(Element(data={"image": image}), key=jax.random.key(0))
 augmented_image = out.data["image"]
@@ -181,7 +179,16 @@ from artifex.generative_models.core.configuration.geometric_config import (
 from flax import nnx
 
 voxel_model = VoxelModel(
-    VoxelConfig(voxel_size=16, network=VoxelNetworkConfig(base_channels=32)),
+    VoxelConfig(
+        name="scene_voxel",
+        voxel_size=16,
+        network=VoxelNetworkConfig(
+            name="voxel_net",
+            hidden_dims=(32, 64),
+            activation="relu",
+            base_channels=32,
+        ),
+    ),
     rngs=nnx.Rngs(0),
 )
 grids = voxel_model.generate(n_samples=1, rngs=nnx.Rngs(1))  # (1, 16, 16, 16)
