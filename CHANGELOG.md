@@ -27,6 +27,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Enforce `import-linter` `acyclic_siblings` contract across all `diffav`
+  subpackages, replace dense `(B, S, num_bins)` one-hot summation in
+  `evaluation/estimators.py` with `O(B * num_bins)` vmapped `jnp.bincount`,
+  coalesce host syncs in `alignment/dpo_trainer.py` and `alignment/weight_soup.py`,
+  hoist route sanitization outside `jax.lax.scan` in `planners/mpc_shield.py`,
+  and forward `valid_mask` into `TrajectoryTrainer._measure_flops_if_due`.
+- Fix `jax.numpy_dtype_promotion("strict")` crashes and `NaN`-mask coercion across
+  `core/{geometry,masks}`, `data/{encoders/agent,operators,scenario_prep}`,
+  `evaluation/{metrics,estimators}`, and `models/{trajectory_diffusion,trajectory_flow}`,
+  re-export `to_bool_mask`, `validate_non_negative`, and `validate_positive_int`
+  from `diffav.core`, reject out-of-range/non-finite `ddim_eta` outside `[0, 1]`,
+  and clamp `float16` distance/delta sentinels in `core/geometry.py` and
+  `sensor/nerf_renderer.py` to dtype-safe finite ceilings under `jax.debug_infs(True)`.
 - Adopt `substrax.control_flow.scan(..., kind="lax", remat=RematConfig(prevent_cse=False))`
   across diffusion sampling (`models/trajectory_diffusion.py`) and stratified ELBO scans
   (`alignment/dpo_trainer.py`, `api/map_conditioned.py`), zero-allocation
