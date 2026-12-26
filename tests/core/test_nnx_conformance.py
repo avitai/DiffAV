@@ -14,6 +14,10 @@ from flax import nnx
 from substrax.testing import nnx_conformance, nnx_premises, nnx_rules, run_python, source_scans
 
 import diffav
+from diffav.core.se2_attention import SE2PairBiasAttention, SE2PairBiasAttentionConfig
+from diffav.data.encoders.map import (
+    _GlobalPolylineBlock,  # pyright: ignore[reportPrivateUsage]
+)
 from diffav.models.factorized_backbone import (
     _AdaLNAttentionSublayer,  # pyright: ignore[reportPrivateUsage]
     _FactorizedBlock,  # pyright: ignore[reportPrivateUsage]
@@ -69,6 +73,7 @@ EXEMPT: dict[str, str] = {
     "diffav.data.encoders.fusion.SceneFusionOperator": "Subclasses datarax CrossModalOperator",
     "diffav.data.encoders.lidar.LiDAREncoder": "Subclasses datarax OperatorModule",
     "diffav.data.encoders.map.MapEncoder": "Subclasses datarax OperatorModule",
+    "diffav.data.encoders.traffic_light.TrafficLightEncoder": "Subclasses datarax OperatorModule",
     "diffav.data.operators.AgentNormalizationOperator": "Subclasses datarax OperatorModule",
     "diffav.data.operators.MapCroppingOperator": "Subclasses datarax OperatorModule",
     "diffav.data.operators.TemporalStackingOperator": "Subclasses datarax OperatorModule",
@@ -90,8 +95,7 @@ def _open_adaln_gates(block: _FactorizedBlock, rngs: nnx.Rngs) -> _FactorizedBlo
 
 def _build_backbone(rngs: nnx.Rngs) -> FactorizedSceneBackbone:
     backbone = FactorizedSceneBackbone(_BACKBONE_CONFIG, rngs=rngs)
-    for block in backbone.blocks:
-        _open_adaln_gates(block, rngs)
+    _open_adaln_gates(backbone.blocks, rngs)
     out_bias = backbone.output_adaln.proj.bias
     assert out_bias is not None
     out_bias[...] = jax.random.normal(rngs.params(), out_bias.shape, dtype=out_bias[...].dtype)
@@ -114,8 +118,7 @@ def _build_diffusion(rngs: nnx.Rngs) -> TrajectoryDiffusionModel:
         ),
         rngs=rngs,
     )
-    for block in model.backbone.blocks:
-        _open_adaln_gates(block, rngs)
+    _open_adaln_gates(model.backbone.blocks, rngs)
     out_bias = model.backbone.output_adaln.proj.bias
     assert out_bias is not None
     out_bias[...] = jax.random.normal(rngs.params(), out_bias.shape, dtype=out_bias[...].dtype)
@@ -138,16 +141,61 @@ def _build_flow(rngs: nnx.Rngs) -> TrajectoryFlowModel:
         ),
         rngs=rngs,
     )
-    for block in model.backbone.blocks:
-        _open_adaln_gates(block, rngs)
+    _open_adaln_gates(model.backbone.blocks, rngs)
     out_bias = model.backbone.output_adaln.proj.bias
     assert out_bias is not None
     out_bias[...] = jax.random.normal(rngs.params(), out_bias.shape, dtype=out_bias[...].dtype)
     return model
 
 
+def _build_global_polyline_block(rngs: nnx.Rngs) -> _GlobalPolylineBlock:
+    block = _GlobalPolylineBlock(embed_dim=8, num_heads=2, cutoff=50.0, dropout_rate=0.2, rngs=rngs)
+    # Open the zero-initialized residual output projection so dropout and gradients are active.
+    kernel = block.attn.attn.out.kernel
+    kernel[...] = 0.5 * jax.random.normal(rngs.params(), kernel.shape, dtype=kernel[...].dtype)
+    return block
+
+
 def _conformance_cases() -> dict[str, nnx_conformance.Case]:
     return {
+        "diffav.core.se2_attention.SE2PairBiasAttention": nnx_conformance.Case(
+            build=lambda rngs: SE2PairBiasAttention(
+                SE2PairBiasAttentionConfig(
+                    embed_dim=8,
+                    num_heads=2,
+                    num_rbf=4,
+                    cutoff=50.0,
+                    dropout_rate=0.2,
+                    use_output_gate=True,
+                    zero_init_output=False,
+                ),
+                rngs=rngs,
+            ),
+            inputs=lambda key: (
+                jax.random.normal(key, (2, 4, 8)),
+                jax.random.normal(jax.random.fold_in(key, 1), (2, 4, 3)),
+            ),
+            call=lambda mod, x, pose, rngs=None: jnp.stack(
+                [mod(x[i : i + 1], query_pose=pose[i], rngs=rngs)[0] for i in range(x.shape[0])]
+            ),
+            has_dropout=True,
+            rng_streams=("dropout",),
+        ),
+        "diffav.data.encoders.map._GlobalPolylineBlock": nnx_conformance.Case(
+            build=_build_global_polyline_block,
+            inputs=lambda key: (
+                jax.random.normal(key, (2, 4, 8)),
+                jax.random.normal(jax.random.fold_in(key, 1), (2, 4, 3)),
+            ),
+            call=lambda mod, x, pose, rngs=None: jnp.stack(
+                [
+                    mod(x[i], pose[i], jnp.ones((1, 1, 4, 4), dtype=bool), rngs=rngs)
+                    for i in range(x.shape[0])
+                ]
+            ),
+            has_dropout=True,
+            rng_streams=("dropout",),
+        ),
         "diffav.models.factorized_backbone._AdaLNAttentionSublayer": nnx_conformance.Case(
             build=lambda rngs: _AdaLNAttentionSublayer(
                 8,

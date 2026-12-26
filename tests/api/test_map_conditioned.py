@@ -401,21 +401,24 @@ class TestSceneTokenValidity:
     def test_encode_scene_returns_aligned_validity(self) -> None:
         """The validity vector has one boolean per fused scene token."""
         model = _model()
-        scene_tokens, _agent_emb, scene_token_valid = model._encode_scene(  # pyright: ignore[reportPrivateUsage]
+        scene_tokens, _agent_emb, scene_token_valid, scene_token_pose = model._encode_scene(  # pyright: ignore[reportPrivateUsage]
             _scene()
         )
         assert scene_token_valid.shape == (scene_tokens.shape[0],)
         assert scene_token_valid.dtype == jnp.bool_
+        assert scene_token_pose is not None
+        assert scene_token_pose.shape == (scene_tokens.shape[0], 3)
 
     def test_padded_polylines_are_invalid(self) -> None:
-        """Empty polyline slots (max_polylines > unique polylines) are invalid."""
-        # _scene has 4 unique polylines; the tokenizer caps at 8 slots, plus 4
-        # (all valid) agent tokens and 1 ego token — so 9 of 13 tokens are valid.
+        """Empty polyline and absent traffic-light slots are marked invalid."""
+        # _scene has 4 unique polylines and no traffic-light keys; the tokenizer
+        # budgets 8 polyline slots, 4 agent tokens, 1 ego token, and 16 default
+        # traffic-light slots — so 9 of 29 tokens are valid.
         model = _model()
-        _tokens, _agent_emb, scene_token_valid = model._encode_scene(  # pyright: ignore[reportPrivateUsage]
+        _tokens, _agent_emb, scene_token_valid, _pose = model._encode_scene(  # pyright: ignore[reportPrivateUsage]
             _scene()
         )
-        assert scene_token_valid.shape == (_RAW_AGENTS + 8 + 1,)
+        assert scene_token_valid.shape == (_RAW_AGENTS + 8 + 1 + 16,)
         assert int(jnp.sum(scene_token_valid)) == _RAW_AGENTS + 4 + 1
 
     def test_invalid_agents_are_masked(self) -> None:
@@ -425,7 +428,7 @@ class TestSceneTokenValidity:
         valid = np.ones((_RAW_AGENTS, 91), dtype=np.int64)
         valid[1] = 0  # agent 1 has no valid step
         scene["state/all/valid"] = valid
-        _tokens, _agent_emb, scene_token_valid = model._encode_scene(  # pyright: ignore[reportPrivateUsage]
+        _tokens, _agent_emb, scene_token_valid, _pose = model._encode_scene(  # pyright: ignore[reportPrivateUsage]
             scene
         )
         assert bool(scene_token_valid[0])
@@ -684,4 +687,35 @@ class TestMapConditionedPhysics:
         np.testing.assert_array_equal(
             np.asarray(first.trajectories),
             np.asarray(second.trajectories),
+        )
+
+    def test_post_fusion_anchor_and_encode_conditioning_sample_parity(self) -> None:
+        """sample() and encode_conditioning() + sample_given_conditioning() match exactly."""
+        model = _model()
+        model.eval()
+        scene = _scene(0)
+        rows = _agent_rows()
+        pose = _reference_pose()
+        key = jax.random.key(55)
+
+        anchor, tokens, valid, token_pose = model.encode_conditioning(
+            scene, rows, freeze_tokenizer=True
+        )
+        assert token_pose is not None
+        assert token_pose.shape == (tokens.shape[0], 3)
+        # Anchor comes from the post-fusion leading agent slice of scene_tokens.
+        np.testing.assert_array_equal(np.asarray(anchor), np.asarray(tokens[rows]))
+
+        direct = model.sample(scene, rows, reference_pose=pose, key=key)
+        split = model.sample_given_conditioning(
+            anchor,
+            tokens,
+            valid,
+            reference_pose=pose,
+            key=key,
+            scene_token_pose=token_pose,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(direct.trajectories),
+            np.asarray(split.trajectories),
         )

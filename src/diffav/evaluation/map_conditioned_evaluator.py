@@ -311,7 +311,7 @@ def _jit_sample_scene_rollouts(  # noqa: PLR0913
     ddim_eta: float = 0.0,
 ) -> jax.Array:
     """Encode one scene once and vmap K rollouts under a single compiled XLA graph."""
-    anchor, scene_tokens, scene_token_valid = model.encode_conditioning(
+    anchor, scene_tokens, scene_token_valid, scene_token_pose = model.encode_conditioning(
         one_scene, rows, freeze_tokenizer=True
     )
     agent_valid_mask = jnp.any(valid.astype(bool), axis=-1)
@@ -324,6 +324,7 @@ def _jit_sample_scene_rollouts(  # noqa: PLR0913
                 reference_pose=pose,
                 key=rollout_key,
                 agent_valid_mask=agent_valid_mask,
+                scene_token_pose=scene_token_pose,
                 num_sampling_steps=num_sampling_steps,
                 ddim_eta=ddim_eta,
             ).trajectories
@@ -353,7 +354,7 @@ def _jit_sample_batched_rollouts(  # noqa: PLR0913
         rollout_keys: jax.Array,
     ) -> jax.Array:
         """Encode one scene once and sample K rollouts from shared conditioning."""
-        anchor, scene_tokens, scene_token_valid = model.encode_conditioning(
+        anchor, scene_tokens, scene_token_valid, scene_token_pose = model.encode_conditioning(
             one_scene, rows, freeze_tokenizer=True
         )
         agent_valid_mask = jnp.any(scene_valid.astype(bool), axis=-1)
@@ -366,6 +367,7 @@ def _jit_sample_batched_rollouts(  # noqa: PLR0913
                     reference_pose=pose,
                     key=rollout_key,
                     agent_valid_mask=agent_valid_mask,
+                    scene_token_pose=scene_token_pose,
                     num_sampling_steps=num_sampling_steps,
                     ddim_eta=ddim_eta,
                 ).trajectories

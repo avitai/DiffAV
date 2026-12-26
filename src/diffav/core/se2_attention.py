@@ -157,7 +157,9 @@ class SE2PairBiasAttention(nnx.Module):
         self.config = config
         self.rbf = GaussianBasis(num_basis=config.num_rbf, cutoff=config.cutoff)
         pair_dim = 4 + config.num_rbf
-        self.pair_norm = nnx.LayerNorm(num_features=pair_dim, use_fast_variance=False, rngs=rngs)
+        self.pair_norm = nnx.LayerNorm(
+            num_features=pair_dim, use_bias=False, use_fast_variance=False, rngs=rngs
+        )
         self.pair_proj = nnx.Linear(pair_dim, config.num_heads, use_bias=False, rngs=rngs)
 
         out_kernel_init = (
@@ -175,6 +177,7 @@ class SE2PairBiasAttention(nnx.Module):
             deterministic=False,
             keep_rngs=False,
             attention_fn=flash_dot_product_attention,
+            use_bias=False,
             out_kernel_init=out_kernel_init,
             rngs=rngs,
         )

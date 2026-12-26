@@ -177,8 +177,7 @@ def randomize_adaln(backbone: FactorizedSceneBackbone, *, seed: int) -> None:
         backbone: The factorized scene backbone to perturb in place.
         seed: Seed for the random adaLN weights.
     """
-    linears = [block.adaln.proj for block in backbone.blocks]
-    linears.append(backbone.output_adaln.proj)
+    linears = [backbone.blocks.adaln.proj, backbone.output_adaln.proj]
     key = jax.random.key(seed + 100)
     for index, linear in enumerate(linears):
         shape = linear.kernel[...].shape

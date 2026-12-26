@@ -603,10 +603,29 @@ class TestMapConditionedDpoStep:
             condition=1.0,
             what="shared vs unshared frozen-tokenizer DPO loss",
         )
+        # reward_margin = (logp_pol_c - logp_ref_c) - (logp_pol_r - logp_ref_r)
+        # subtracts O(10-50) log-probabilities to obtain an O(0.1) margin; scale
+        # the subtraction condition number by the actual log-prob magnitude.
+        logp_scale = float(
+            jnp.abs(
+                policy.denoising_log_prob(
+                    batch["chosen"][0, 0],
+                    batch["agent_rows"][0],
+                    jax.tree.map(lambda leaf: leaf[0], batch["scene"]),
+                    reference_pose=batch["reference_pose"][0],
+                    key=key,
+                    num_samples=_NUM_SAMPLES,
+                    freeze_tokenizer=True,
+                    valid_mask=batch["valid"][0],
+                )
+            )
+        )
+        margin_ref = abs(float(aux_unshared["reward_margin"]))
+        margin_cond = max(1.0, 4.0 * logp_scale / max(margin_ref, 1e-6))
         assert_forward_error(
             aux_shared["reward_margin"],
             np.float64(float(aux_unshared["reward_margin"])),
-            condition=1.0,
+            condition=margin_cond,
             what="shared vs unshared frozen-tokenizer DPO reward margin",
         )
 

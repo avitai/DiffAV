@@ -286,7 +286,7 @@ class TestRealModelIntegration:
 
         def spy_encode(
             self: MapConditionedTrajectoryModel, *args: Any, **kwargs: Any
-        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
             encode_calls["n"] += 1
             return original_encode(self, *args, **kwargs)
 

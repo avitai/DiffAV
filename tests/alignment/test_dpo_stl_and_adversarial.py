@@ -591,7 +591,7 @@ class TestAlignmentRewardsAndExport:
             "roadgraph_samples/id": jnp.repeat(jnp.arange(4, dtype=jnp.int32), 5).reshape(-1, 1),
             "roadgraph_samples/valid": jnp.ones((n_rg, 1), dtype=jnp.int32),
         }
-        anchor, real_tokens, real_valid = map_model.encode_conditioning(
+        anchor, real_tokens, real_valid, _real_pose = map_model.encode_conditioning(
             raw_scene, jnp.array([0, 1], dtype=jnp.int32)
         )
         assert real_tokens.shape[0] != spec.max_agents + 1

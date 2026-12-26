@@ -491,7 +491,7 @@ noise-dominated timesteps.
 # Factorized scene-diffusion backbone architecture.
 # ---------------------------------------------------------------------------
 
-SCENE_BACKBONE_ARCHITECTURE_VERSION: int = 4
+SCENE_BACKBONE_ARCHITECTURE_VERSION: int = 5
 """Backbone architecture revision persisted in every checkpoint.
 
 Restoring a checkpoint whose stored version differs from the running code's

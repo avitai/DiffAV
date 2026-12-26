@@ -47,7 +47,7 @@ def _jit_sample_candidates(  # noqa: PLR0913
     ddim_eta: float = 0.0,
 ) -> jax.Array:
     """Encode a scene once and draw K candidates under one cached compiled graph."""
-    anchor, scene_tokens, scene_token_valid = model.encode_conditioning(
+    anchor, scene_tokens, scene_token_valid, scene_token_pose = model.encode_conditioning(
         scene, agent_rows, freeze_tokenizer=True
     )
     agent_valid_mask = jnp.any(valid.astype(bool), axis=-1)
@@ -61,6 +61,7 @@ def _jit_sample_candidates(  # noqa: PLR0913
                     reference_pose=reference_pose,
                     key=sample_key,
                     agent_valid_mask=agent_valid_mask,
+                    scene_token_pose=scene_token_pose,
                     guidance=guidance,
                     num_sampling_steps=num_sampling_steps,
                     ddim_eta=ddim_eta,
