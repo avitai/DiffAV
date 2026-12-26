@@ -42,7 +42,7 @@ config = WODSourceConfig(
     future_steps=80,
 )
 
-# Create the source (reads TFRecord frames via Grain + NumPy wire decoding)
+# Create the source (reads TFRecord frames via datarax CRC32C + NumPy wire decoding)
 source = WODSource(config)
 print(f"Loaded {len(source)} scenarios")
 ```
@@ -122,6 +122,6 @@ print(f"Submission agents: {len(submission['simulated_trajectories'])}")
 
 ## Next Steps
 
-- [Core Concepts](concepts.md) -- understand the type system and protocol architecture
-- [WOD Data Loading](../examples/core/wod_loading.md) -- detailed walkthrough
-- [API Reference](../api/index.md) -- complete API documentation
+- [Core Concepts](concepts.md) — understand `DrivingSceneBatch`, masks, STL, and protocols
+- [WOD Data Loading](../examples/core/wod_loading.md) — detailed walkthrough
+- [API Reference](../api/index.md) — complete API documentation

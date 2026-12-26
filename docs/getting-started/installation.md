@@ -43,18 +43,19 @@ creates the uv-managed environment, and writes the generated backend file
 
 ## Manual Installation with uv
 
-`uv sync` installs the runtime dependencies plus the default `dev` dependency
-group (lint, test, and docs tooling). Hardware backends are extras:
+`uv sync` installs the core runtime dependencies from `pyproject.toml`.
+Development, test, documentation, and hardware-backend tooling are provided as
+optional extras:
 
 ```bash
-# CPU-only development environment
-uv sync
+# CPU development and test environment
+uv sync --extra dev --extra test
 
 # Linux with NVIDIA GPU — JAX's pip-managed CUDA 12 runtime
-uv sync --extra cuda12
+uv sync --extra dev --extra test --extra cuda12
 
 # macOS with Metal
-uv sync --extra metal
+uv sync --extra dev --extra test --extra metal
 
 # Optional TensorFlow tf.data converter for Waymo Open Dataset shards
 uv sync --extra wod
@@ -62,7 +63,8 @@ uv sync --extra wod
 
 ## GPU Setup
 
-Core `diffav` and `WODSource` run purely on JAX, Grain, and NumPy with zero
+Core `diffav` and `WODSource` run purely on JAX, `datarax`'s native CRC32C
+TFRecord reader (`datarax.sources.iter_tfrecord_records`), and NumPy with zero
 runtime TensorFlow dependency.
 
 ### Verify JAX GPU Access

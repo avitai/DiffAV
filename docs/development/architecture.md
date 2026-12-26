@@ -1,76 +1,87 @@
 # Architecture
 
-DiffAV is structured as a modular evaluation pipeline for autonomous driving,
-built on the JAX ecosystem with integration across five sister repositories.
+DiffAV is structured as an 11-subpackage differentiable autonomous-driving
+computation, closed-loop planning, and evaluation engine built on five companion
+libraries in the Avitai JAX/Flax NNX ecosystem.
 
-## High-Level Architecture
+## High-Level Pipeline
 
 ```mermaid
 graph TB
-    subgraph "Data Ingestion"
-        WOD[WOD TFRecords] --> WS[WODSource]
-        WS --> P[Parsers]
-        P --> SC[SceneContext]
+    subgraph "Data & Adapters"
+        WOD[WOD TFRecords] --> WS[WODSource<br/>datarax CRC32C]
+        WS --> P[Parsers / Adapters]
+        P --> IR[SceneContext &<br/>DrivingSceneBatch 3D FLU]
     end
 
     subgraph "Tokenization"
-        SC --> ST[SceneTokenizer]
-        ST --> TS[scene embedding dict]
+        IR --> ST[SceneTokenizer<br/>segment_sum Map + EGNN]
+        ST --> TS[Scene Embeddings & Masks]
     end
 
-    subgraph "Generation"
-        TS --> TG[TrajectoryDiffusionModel]
-        TG --> TP[TrajectoryPrediction]
+    subgraph "Generative World Models"
+        TS --> TD[TrajectoryDiffusionModel<br/>DDPM / Strided DDIM]
+        TS --> TF[TrajectoryFlowModel<br/>Flow Matching / Sinkhorn]
+        TD --> TP[TrajectoryPrediction]
+        TF --> TP
     end
 
-    subgraph "Validation & Evaluation"
-        TP --> PV[DiffAVPhysicsLoss]
-        PV --> VR[loss components]
-        TP --> EV[EvaluationRunner]
-        EV --> MR[MetricsReport]
+    subgraph "Physics, STL & Alignment"
+        TP --> PV[DiffAVPhysicsLoss & STLFormula]
+        PV --> AL[DPO / Flow-GRPO /<br/>Guidance / Weight Soups]
+        AL -. updates / guides .-> TD
+        AL -. updates .-> TF
     end
 
-    subgraph "Output"
-        TP --> CV[Converters]
-        CV --> SUB[WOD Submission]
+    subgraph "Closed-Loop Planning & Safety"
+        IR --> PL[IDM / PDM-Closed /<br/>MPC + CBF-QP + CRC/RCPS]
+        PL --> SM[SE(2) Lie-Group Smoother]
+    end
+
+    subgraph "Evaluation & Promotion"
+        TP --> EV[MotionMetrics / WosacMetametric /<br/>Subprocess Oracle]
+        SM --> EV
+        EV --> PR[Paired Promotion Gates &<br/>MetricsDashboard]
+        TP --> CV[WOD Submission Converters]
     end
 ```
 
-### Trajectory model architecture
+### Shared Trajectory Backbone
 
-The `TrajectoryDiffusionModel` node above is backed by a factorized design.
-The denoiser is a `FactorizedSceneBackbone` that interleaves separate temporal
-and social attention blocks, configured by `num_blocks`, `num_temporal_layers`,
-and `num_social_layers`. Map conditioning is applied through adaLN-gated
-cross-attention to scene tokens, enabled by `use_map_cross_attention`, with
-`MapConditionedTrajectoryModel` serving as the map-conditioned entrypoint.
-Diffusion is performed in per-agent local frames: the denoiser predicts in each
-agent's own local frame, with one context row per agent.
+Both `TrajectoryDiffusionModel` and `TrajectoryFlowModel` share
+`FactorizedSceneBackbone` (architecture v4), which interleaves temporal attention
+(per agent across steps) and social attention (per step across agents), with
+optional map cross-attention (`use_map_cross_attention=True` in
+`MapConditionedTrajectoryModel`). Every attention block uses
+`flax.nnx.MultiHeadAttention(..., attention_fn=flash_dot_product_attention)`,
+`AdaptiveLayerNormModulation` (`SiLU -> Linear`, zero-initialized), and
+`nnx.LayerNorm(..., use_fast_variance=False)` for numerical accuracy across
+shifted coordinates and strict `float32` promotion.
 
 ## Module Dependency Graph
 
 ```mermaid
 graph LR
     subgraph "diffav"
-        core[core.types<br/>core.constants<br/>core.config<br/>core.geometry]
-        data[data.wod_source<br/>data.parsers<br/>data.encoders]
-        models[models]
-        planners[planners]
-        physics[physics]
-        alignment[alignment]
-        evaluation[evaluation]
-        occupancy[occupancy]
-        sensor[sensor]
-        adapters[adapters]
-        api[api]
+        core[core<br/>types, scene, masks, stl,<br/>geometry, config, constants]
+        data[data<br/>wod_source, parsers, tokenizer,<br/>encoders, operators]
+        models[models<br/>backbone, diffusion, flow,<br/>trainer, checkpointing]
+        planners[planners<br/>protocol, idm, pdm_closed,<br/>mpc_shield, se2_smoother]
+        physics[physics<br/>kinematics, losses]
+        alignment[alignment<br/>rewards, preferences, dpo,<br/>flow_grpo, steering, weight_soup]
+        evaluation[evaluation<br/>metrics, estimators, wosac,<br/>oracle, promotion, runner, dashboard]
+        occupancy[occupancy<br/>rasterizer, flow_model, losses]
+        sensor[sensor<br/>nerf_renderer, lidar, weather]
+        adapters[adapters<br/>wod scene & tf converters]
+        api[api<br/>scenario_miner, map_conditioned]
     end
 
-    subgraph "Sister Repos"
-        substrax[substrax<br/>Optimizers, math, checkpoints]
-        datarax[datarax<br/>DataSourceModule, TFRecord<br/>operators]
-        artifex[artifex<br/>Noise schedules, DPO]
-        opifex[opifex<br/>QP solvers, conformal, physics]
-        calibrax[calibrax<br/>Metrics, statistics, reporting]
+    subgraph "Avitai Stack"
+        substrax[substrax<br/>Math, scan/AD, SPMD, optim, ckpt]
+        calibrax[calibrax<br/>Metrics, bootstrap/Tango, FLOPs]
+        datarax[datarax<br/>DataSourceModule, TFRecord, ops]
+        artifex[avitai-artifex<br/>Schedules, flow, DiT, DPO, GRPO]
+        opifex[opifex<br/>QP, LM/SE(2), conformal, FNO]
     end
 
     data --> core
@@ -83,6 +94,7 @@ graph LR
     planners --> core
     planners --> physics
     planners --> opifex
+    planners --> calibrax
     planners --> substrax
     physics --> core
     physics --> opifex
@@ -91,9 +103,12 @@ graph LR
     alignment --> models
     alignment --> physics
     alignment --> artifex
+    alignment --> calibrax
+    alignment --> substrax
     evaluation --> core
     evaluation --> physics
     evaluation --> calibrax
+    evaluation --> substrax
     occupancy --> core
     occupancy --> opifex
     sensor --> core
@@ -103,49 +118,52 @@ graph LR
     api --> alignment
     api --> models
     api --> planners
+    api --> evaluation
+    api --> data
     api --> substrax
 ```
+
+## Enforced Layer & Acyclicity Contracts
+
+Module boundaries are enforced statically on every commit and in CI via
+`import-linter` (configured in `pyproject.toml`, verified by `lint-imports`):
+
+1. **6-level top-down `layers` contract** (highest to lowest):
+   `api` -> `adapters` -> `alignment | evaluation` -> `models | planners` ->
+   `data | occupancy | physics | sensor` -> `core`.
+2. **4 domain-isolation `forbidden` contracts**:
+   - `planners` may not import `data`, `models`, `occupancy`, or `sensor`.
+   - `evaluation` may not import `data`, `models`, `occupancy`, or `sensor`.
+   - `models` may not import `data`.
+   - `alignment` may not import `data`.
+3. **Sibling acyclicity (`acyclic_siblings`)**: no import cycles between sibling
+   packages anywhere under `diffav`.
 
 ## Design Principles
 
 ### Consumer-Side Decoupling
 
-The one seam where the pipeline consumes an abstract model — the evaluation
-runner — is typed by the `TrajectorySampler` protocol defined next to its
-consumer in `evaluation.runner`. Any object with a matching `sample` method
-can be evaluated, which enables:
+Abstractions live next to their consumers:
 
-- Swapping model architectures without changing evaluation code
-- Testing with lightweight stub samplers
-- No speculative interfaces: abstractions exist only where consumed
+- `diffav.evaluation.TrajectorySampler` decouples evaluation from concrete model
+  classes (`TrajectoryDiffusionModel`, `TrajectoryFlowModel`, or lightweight stubs).
+- `diffav.planners.ClosedLoopPlanner` decouples closed-loop evaluation and safety
+  testing from concrete planner implementations (`IDMRoutePlanner`,
+  `PDMClosedPlanner`, `DifferentiableMPCShieldPlanner`).
 
-### Immutable Data Flow
+### Immutable Data Flow & Double-Where Gradient Safety
 
-All domain types are frozen dataclasses. Data flows through the pipeline as
-immutable snapshots, enabling:
-
-- Safe concurrent processing
-- Reproducible pipeline runs
-- Clear ownership semantics
+All domain containers are frozen dataclasses (`slots=True`, `kw_only=True`) and
+JAX PyTrees where traced. Masked reductions isolate invalid or `NaN`-padded entries
+before arithmetic (`double-where`) and coerce masks via `diffav.core.masks.to_bool_mask`
+so reverse-mode AD and `jax.numpy_dtype_promotion("strict")` stay finite and clean.
 
 ### Zero-TensorFlow Core and Optional Dataset Adapters
 
-Core `diffav` has zero runtime TensorFlow dependency: `WODSource` reads
-TFRecord frames directly through `datarax.sources.iter_tfrecord_records`
-(with C-accelerated Castagnoli CRC32C verification and transparent GZIP
-decompression) and decodes `Example` wire records in NumPy, while
-dataset-specific translations into the 3D FLU `DrivingSceneBatch` intermediate
-representation live under `diffav.adapters`. An optional TensorFlow `tf.data`
-converter is isolated in `diffav.adapters.wod.tf_converter` under the
-`diffav[wod]` extra.
-
-### datarax Integration
-
-`WODSource` extends `DataSourceModule` from datarax, following the
-`TFDSEagerSource`/`TFDSStreamingSource` pattern:
-
-- Standard `Element` iteration (data + state + metadata)
-- Two loading modes: eager (all-at-init) and streaming (lazy prefetch)
-- TFRecord parsing with Waymax-compatible temporal aggregation
-- `StructuralConfig` validation pattern
-- Compatibility with datarax batchers, operators, and the pipeline API
+Core `diffav` has zero runtime TensorFlow dependency: `WODSource` reads TFRecord
+frames directly through `datarax.sources.iter_tfrecord_records` (with C-accelerated
+Castagnoli CRC32C verification and transparent GZIP decompression) and decodes
+`Example` wire records in NumPy. Dataset-specific translations into the 3D FLU
+`DrivingSceneBatch` intermediate representation live under `diffav.adapters`, and
+the optional TensorFlow `tf.data` reader is isolated in
+`diffav.adapters.wod.tf_converter` behind `diffav[wod]`.

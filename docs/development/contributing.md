@@ -34,11 +34,12 @@ All code must pass the following checks before committing:
 uv run ruff check src/ --fix
 uv run ruff format src/
 
-# Type checking
-uv run pyright src/
+# Type checking & import-layer contracts
+uv run --no-sync pyright
+uv run --no-sync lint-imports
 
 # Pre-commit (runs all hooks)
-uv run pre-commit run --all-files
+uv run --no-sync pre-commit run --all-files
 ```
 
 ### Style Guidelines
@@ -81,19 +82,21 @@ class MyProtocol(Protocol):
 ## Project Structure
 
 ```
-diffav/
-├── src/diffav/       # Source code
-│   ├── core/             # Domain types, protocols, config
-│   ├── data/             # WOD source, parsers, converters
-│   ├── models/           # Trajectory generation models
-│   ├── alignment/        # DPO/RLHF alignment
-│   ├── evaluation/       # Metrics and evaluation
-│   ├── physics/          # Physics validation
-│   ├── occupancy/        # Occupancy flow
-│   ├── sensor/           # Sensor simulation (differentiable skeleton; not photorealistic)
-│   └── api/              # Orchestration API
-├── tests/                # Test suite (mirrors src/)
-├── docs/                 # Documentation (MkDocs)
-├── examples/             # Jupytext examples
-└── scripts/              # Build and validation scripts
+DiffAV/
+├── src/diffav/           # Python package (importable as diffav)
+│   ├── core/             # Domain types, 3D FLU scene IR, masks, STL, geometry, config
+│   ├── data/             # Native CRC32C WOD source, parsers, operators, SceneTokenizer
+│   ├── models/           # Factorized backbone, diffusion & flow models, trainer, checkpoints
+│   ├── planners/         # Closed-loop ego planners, CBF-QP/MRM shield, SE(2) smoother
+│   ├── physics/          # Bicycle/Ackerman kinematics and physics losses
+│   ├── alignment/        # Rewards, preference pairs, DPO, Flow-GRPO, steering, weight soups
+│   ├── evaluation/       # Motion metrics, WosacMetametric, oracle, promotion gates, dashboard
+│   ├── occupancy/        # Differentiable rasterizer, FNO occupancy flow, continuity loss
+│   ├── sensor/           # Differentiable NeRF skeleton, LiDAR ray caster, weather ops
+│   ├── adapters/         # Dataset-to-DrivingSceneBatch converters and optional diffav[wod]
+│   └── api/              # ScenarioMiner SDK and map-conditioned training workflows
+├── tests/                # Test suite (mirrors src/diffav/)
+├── docs/                 # Documentation (MkDocs Material + mkdocstrings)
+├── examples/             # Jupytext percent-format scripts paired with notebooks
+└── scripts/              # Training, StableHLO export, GPU verification, and docs scripts
 ```
