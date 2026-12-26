@@ -149,6 +149,16 @@ class TestRunDpoAblationOnScenes:
         )
         assert report.frozen.before == report.learnable.before
 
+    def test_ablation_supports_strided_ddim_sampling(self) -> None:
+        """Strided DDIM sampling runs both DPO ablation arms cleanly."""
+        import dataclasses
+
+        cfg = dataclasses.replace(_tiny_config(), num_sampling_steps=2, ddim_eta=0.0)
+        report = run_dpo_ablation_on_scenes(_tiny_model(), [_scene()], cfg, key=jax.random.key(2))
+        assert report.num_scenes == 1
+        assert np.isfinite(report.frozen.after.victim_distance)
+        assert np.isfinite(report.learnable.after.victim_distance)
+
 
 def _measurement(*, victim: float, realism: float, map_sensitivity: float) -> SceneMeasurement:
     return SceneMeasurement(

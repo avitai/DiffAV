@@ -154,3 +154,19 @@ class TestRunGuidanceDemoOnScenes:
             _tiny_model(), [untracked], config, key=jax.random.key(0)
         )
         assert cells == []
+
+    def test_sweep_supports_strided_ddim_sampling(self) -> None:
+        """Strided DDIM sampling threads cleanly through guided rollouts."""
+        config = GuidanceDemoConfig(
+            checkpoint_dir="unused",
+            num_scenes=1,
+            num_rollouts=2,
+            guidance_scales=(2.0,),
+            num_sampling_steps=2,
+            ddim_eta=0.0,
+        )
+        cells = run_guidance_demo_on_scenes(
+            _tiny_model(), [_scene()], config, key=jax.random.key(1)
+        )
+        assert [cell.guidance_scale for cell in cells] == [0.0, 2.0]
+        assert all(np.isfinite(cell.victim_distance) for cell in cells)
