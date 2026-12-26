@@ -443,6 +443,18 @@ def main(argv: list[str] | None = None) -> int:
         help="representative modes clustered from the rollouts before scoring (minADE_K)",
     )
     parser.add_argument(
+        "--val-sampling-steps",
+        type=int,
+        default=None,
+        help="optional strided DDIM step count for validation rollouts (None = full DDPM)",
+    )
+    parser.add_argument(
+        "--val-ddim-eta",
+        type=float,
+        default=0.0,
+        help="DDIM stochasticity in [0, 1] when --val-sampling-steps is set",
+    )
+    parser.add_argument(
         "--eval-every", type=int, default=2_000, help="validation interval in steps"
     )
     parser.add_argument(
@@ -451,9 +463,7 @@ def main(argv: list[str] | None = None) -> int:
         default=8,
         help="polyline-chunk size bounding the off-road metric memory",
     )
-    parser.add_argument(
-        "--checkpoint-dir", type=Path, default=Path("checkpoints/wod-physics-showcase")
-    )
+    parser.add_argument("--checkpoint-dir", type=Path, default=Path("checkpoints/wod-physics-v4"))
     parser.add_argument("--checkpoint-every", type=int, default=2_000)
     parser.add_argument("--log-every", type=int, default=500)
     args = parser.parse_args(argv)
@@ -555,6 +565,8 @@ def main(argv: list[str] | None = None) -> int:
             num_rollouts=args.val_rollouts,
             num_modes=args.val_modes,
             offroad_chunk_size=args.offroad_chunk_size,
+            num_sampling_steps=args.val_sampling_steps,
+            ddim_eta=args.val_ddim_eta,
         )
     )
 

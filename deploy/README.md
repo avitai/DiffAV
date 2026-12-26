@@ -38,9 +38,9 @@ modal volume create simulacrax-checkpoints
 modal volume put simulacrax-wod-data \
   "$WOD_MOTION_TFRECORD_PATH/validation" tf_example/validation
 
-# Reference checkpoint (needed only for the ablation, not for fresh training).
+# Reference v4 checkpoint (optional; needed only for eval/steering without training on Modal).
 modal volume put simulacrax-checkpoints \
-  ./checkpoints/wod-physics-tier0 wod-physics-tier0
+  ./checkpoints/wod-physics-v4 wod-physics-v4
 ```
 
 The volume persists across runs, so staging is a one-time cost.
@@ -48,7 +48,7 @@ The volume persists across runs, so staging is a one-time cost.
 **Only for fresh training** (`--task train`, not the benchmarks) do you also need
 the `training/` split. `train_wod.py` streams the shards in name order and stops
 at `--max-scenarios`, so a run needs only the leading shards that hold that many
-records: the recorded `wod-physics-tier0` run (`--max-scenarios 8000`) reads
+records: an 8,000-scenario run (`--max-scenarios 8000`) reads
 shards `00000` to `00016` (8,126 records, about 14.5 GB), not the full ~104 GB
 split. Upload them one at a time — and if a large-shard upload stalls, just re-run
 the `put` (`--force` replaces a partial file):
@@ -64,21 +64,25 @@ done
 ## Launch
 
 ```bash
-# Train the map-conditioned diffusion model into a new root on the Volume.
-modal run deploy/modal_app.py --task train --checkpoint wod-physics-run2 \
-  --extra "--steps 20000 --batch-size 8"
+# Train a FactorizedSceneBackbone v4 model into a new root on the Volume.
+modal run deploy/modal_app.py --task train --checkpoint wod-physics-v4 \
+  --extra "--steps 20000 --batch-size 8 --val-sampling-steps 50"
 
-# Bigger card:
-modal run deploy/modal_app.py --task train --gpu H100 --checkpoint wod-physics-run3 \
-  --extra "--batch-size 16"
+# Budget-conscious GPU overrides (L4 / A10G 24 GB, A100-40GB default, A100-80GB, H100):
+modal run deploy/modal_app.py --task train --gpu L4 --checkpoint wod-physics-v4-l4 \
+  --extra "--steps 20000 --batch-size 4 --val-sampling-steps 50"
 
-# Frozen-vs-learnable DPO ablation against the staged checkpoint.
-modal run deploy/modal_app.py --task ablation \
-  --extra "--num-scenes 12 --num-dpo-steps 20"
+# Held-out baseline evaluation (minADE_6, best-of-64, map-zeroed ablation, WOSAC realism):
+modal run deploy/modal_app.py --task eval --checkpoint wod-physics-v4 \
+  --extra "--num-scenes 32 --sampling-steps 50"
 
-# Test-time guidance sweep against the staged checkpoint (writes its table to temp/steering/).
-modal run deploy/modal_app.py --task guidance \
-  --extra "--num-scenes 6 --num-rollouts 6 --guidance-scales 0 2 5"
+# Frozen-vs-learnable DPO ablation against the v4 checkpoint:
+modal run deploy/modal_app.py --task ablation --checkpoint wod-physics-v4 \
+  --extra "--num-scenes 12 --num-dpo-steps 20 --sampling-steps 50"
+
+# Test-time guidance sweep against the v4 checkpoint:
+modal run deploy/modal_app.py --task guidance --checkpoint wod-physics-v4 \
+  --extra "--num-scenes 6 --num-rollouts 6 --guidance-scales 2 5 --sampling-steps 50"
 
 # Run examples on the GPU (every example when --paths is empty) and fetch their
 # logs and figures into temp/modal_examples/<run>/.
@@ -96,22 +100,24 @@ quoted number reproduces, and write each script's log plus everything under
 The image excludes `checkpoints/`, so an example that restores `checkpoints/wod-mini`
 runs its untrained fallback there.
 
-`--checkpoint` names the checkpoint root on the Volume and defaults to the staged
-`wod-physics-tier0`. The benchmarks read it; a training run writes it and needs an
-unused one, since `train_wod.py` refuses a root that already holds checkpoints rather
-than fail at its first save. Pass `--checkpoint <root>` to the benchmarks to evaluate a
-new run.
+`--checkpoint` names the checkpoint root on the Volume and defaults to
+`wod-physics-v4`. The benchmarks read it; a training run writes it and needs an
+unused root, since `train_wod.py` refuses a root that already holds checkpoints
+rather than fail at its first save. Earlier `architecture_version: 3` checkpoints
+(such as `wod-physics-tier0`) are rejected by the backbone architecture guard.
 
 `--extra` forwards its contents verbatim to the entrypoint's argparse, so every
-flag `scripts/train_wod.py`, `benchmarks/steer_wod_dpo_ablation.py` and
-`benchmarks/steer_wod_guidance.py` accept is available (steps, batch size, beta,
-learning rate, scene counts, guidance scales, …).
+flag `scripts/train_wod.py`, `benchmarks/eval_wod_baseline.py`,
+`benchmarks/steer_wod_dpo_ablation.py`, and `benchmarks/steer_wod_guidance.py`
+accept is available (steps, batch size, `--sampling-steps`, beta, learning rate,
+scene counts, guidance scales, …).
 
 ## Retrieve results
 
 ```bash
-# A trained checkpoint root (the --checkpoint a run wrote) and the benchmark CSVs.
-modal volume get simulacrax-checkpoints wod-physics-run2 ./checkpoints/
+# A trained checkpoint root and the baseline/steering CSVs.
+modal volume get simulacrax-checkpoints wod-physics-v4 ./checkpoints/
+modal volume get simulacrax-checkpoints baseline ./temp/baseline/
 modal volume get simulacrax-checkpoints ablation ./temp/steering/
 modal volume get simulacrax-checkpoints guidance ./temp/steering/
 ```
