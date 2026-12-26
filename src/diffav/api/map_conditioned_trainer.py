@@ -141,6 +141,32 @@ def build_optimizer(model: nnx.Module, config: TrainingConfig) -> optax.Gradient
     return optax.apply_if_finite(base_tx, max_consecutive_errors=10)
 
 
+def _ema_update_with_warmup(ema: nnx.EMA, model: nnx.Module, step: jax.Array) -> None:
+    """Update EMA parameters using warmup decay ``min(decay, (1 + step) / (10 + step))``.
+
+    Follows the standard diffusion EMA warmup schedule (``0.0`` on step 0 so
+    shadow weights immediately adopt the first trained iterate rather than
+    staying anchored to random initialization, then ramping smoothly to
+    ``ema.decay``).
+    """
+    target_decay = jnp.asarray(ema.decay, dtype=jnp.float32)
+    step_f = jnp.asarray(step, dtype=jnp.float32)
+    warmup_decay = jnp.where(step_f <= 0.0, 0.0, (1.0 + step_f) / (10.0 + step_f))
+    eff_decay = jnp.minimum(target_decay, warmup_decay)
+
+    def _blend(ema_var: nnx.Variable[Any], update: Any) -> None:
+        decay = eff_decay.astype(ema_var.dtype)
+        one = jnp.asarray(1.0, dtype=ema_var.dtype)
+        ema_var[...] = decay * ema_var[...] + (one - decay) * update
+
+    jax.tree.map(
+        _blend,
+        ema.params,
+        nnx.state(model, ema.filter),
+        is_leaf=lambda node: isinstance(node, nnx.Variable),
+    )
+
+
 def _train_step(
     model: MapConditionedTrajectoryModel,
     optimizer: nnx.Optimizer[Any],
@@ -166,7 +192,7 @@ def _train_step(
 
     loss, grads = nnx.value_and_grad(loss_fn)(model)
     optimizer.update(model, grads)
-    ema.update(model)
+    _ema_update_with_warmup(ema, model, epoch)
     return loss
 
 

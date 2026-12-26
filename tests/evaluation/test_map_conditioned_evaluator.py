@@ -335,3 +335,42 @@ class TestRealModelIntegration:
             ValidationEvalConfig(num_sampling_steps=0)
         with pytest.raises(ValueError, match="ddim_eta"):
             ValidationEvalConfig(ddim_eta=1.5)
+
+    def test_padded_agent_slot_does_not_affect_valid_agent_evaluation(self) -> None:
+        """Masking a padded slot in scene.valid isolates valid agents during sampling."""
+        from tests import support
+
+        model = self._model()
+        support.randomize_adaln(model.diffusion.backbone, seed=7)
+        raw_scene = self._raw_scene()
+        gt = jax.random.normal(jax.random.key(1), (_AGENTS, _STEPS, 4))
+        pose = jax.random.normal(jax.random.key(2), (_AGENTS, 3))
+        valid = jnp.array([[True] * _STEPS, [False] * _STEPS], dtype=bool)
+        tracks = jnp.array([True, False], dtype=bool)
+
+        scene_a = ValidationScene(
+            scene=raw_scene,
+            trajectories=gt,
+            agent_rows=jnp.array([0, 1]),
+            valid=valid,
+            tracks_to_predict=tracks,
+            reference_pose=pose,
+            road_edges=_square_edges(),
+        )
+        scene_b = ValidationScene(
+            scene=raw_scene,
+            trajectories=gt,
+            agent_rows=jnp.array([0, 3]),
+            valid=valid,
+            tracks_to_predict=tracks,
+            reference_pose=pose,
+            road_edges=_square_edges(),
+        )
+        evaluator = MapConditionedEvaluator(
+            ValidationEvalConfig(num_rollouts=2, num_sampling_steps=2, ddim_eta=0.0)
+        )
+        ade_a, off_a, kin_a = evaluator.evaluate_scene(model, scene_a, key=jax.random.key(11))
+        ade_b, off_b, kin_b = evaluator.evaluate_scene(model, scene_b, key=jax.random.key(11))
+        assert ade_a == pytest.approx(ade_b, rel=1e-5, abs=1e-5)
+        assert off_a == pytest.approx(off_b, rel=1e-5, abs=1e-5)
+        assert kin_a == pytest.approx(kin_b, rel=1e-5, abs=1e-5)

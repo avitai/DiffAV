@@ -111,21 +111,66 @@ def _guided_update(
     grad_clip: float | None,
     state_normalizer: StateNormalizationConfig | None,
 ) -> jax.Array:
-    """Apply fail-safe gradient ascent step ``x0 + scale * grad`` with finite guard.
+    """Apply fail-safe physical-space gradient ascent step with finite guard.
 
-    Uses :class:`substrax.control_flow.ad.filter_custom_jvp` so PyTree-registered
-    ``reward_fn`` callables pass their dynamic per-scene arrays as traced operands
-    across ``jit``/``vmap``/``grad`` without static-argument recompilation.
+    Computes and clips the reward gradient directly in physical coordinates so
+    anisotropic state-normalization scales do not distort the update direction
+    or clip norm, applies ``x_phys + scale * grad_phys``, and maps back into
+    diffusion space. Uses :class:`substrax.control_flow.ad.filter_custom_jvp`
+    so PyTree-registered ``reward_fn`` callables pass dynamic per-scene arrays
+    as traced operands across ``jit``/``vmap``/``grad``.
     """
-    grad = _clipped_potential_grad(
-        x0,
-        potential_fn=lambda x_in: reward_fn(_denormalize_with_config(x_in, state_normalizer)),
+    x_phys = _denormalize_with_config(x0, state_normalizer)
+    grad_phys = _clipped_potential_grad(
+        x_phys,
+        potential_fn=reward_fn,
         grad_clip=grad_clip,
     )
-    safe_grad = jnp.where(jnp.isfinite(grad), grad, jnp.zeros_like(grad))
-    guided = x0 + scale * safe_grad
-    ok = jnp.all(jnp.isfinite(grad)) & jnp.all(jnp.isfinite(guided))
+    safe_grad_phys = jnp.where(jnp.isfinite(grad_phys), grad_phys, jnp.zeros_like(grad_phys))
+    guided_phys = x_phys + scale * safe_grad_phys
+    guided = normalize_trajectory_states(guided_phys, state_normalizer)
+    ok = jnp.all(jnp.isfinite(grad_phys)) & jnp.all(jnp.isfinite(guided))
     return jnp.where(ok, guided, x0)
+
+
+def _sanitize_tangent_tree(tree: Any, primals_tree: Any, ok: jax.Array) -> Any:
+    """Zero-mask reward tangents when primal guidance failed finite checks."""
+
+    def _mask_leaf(t_leaf: Any, p_leaf: Any) -> Any:
+        if p_leaf is None:
+            return None
+        if t_leaf is None:
+            return jnp.zeros_like(p_leaf)
+        return jnp.where(ok, t_leaf, jnp.zeros_like(t_leaf))
+
+    return jax.tree.map(_mask_leaf, tree, primals_tree, is_leaf=lambda node: node is None)
+
+
+def _linearize_physical_grad(
+    x_phys: jax.Array,
+    reward_fn: Callable[[jax.Array], jax.Array],
+    grad_clip: float | None,
+    *,
+    has_reward_tangent: bool,
+) -> tuple[jax.Array, Any, Any]:
+    """Linearize ``_clipped_potential_grad`` at ``x_phys`` (with optional reward tangent)."""
+    if not has_reward_tangent:
+        grad_phys, lin_fn = jax.linearize(
+            lambda u_phys: _clipped_potential_grad(
+                u_phys, potential_fn=reward_fn, grad_clip=grad_clip
+            ),
+            x_phys,
+        )
+        return grad_phys, lin_fn, None
+
+    reward_dyn, reward_static = partition(reward_fn, is_inexact_array)
+
+    def _grad_of_inputs(u_phys: jax.Array, r_dyn: Any) -> jax.Array:
+        r_fn = combine(r_dyn, reward_static)
+        return _clipped_potential_grad(u_phys, potential_fn=r_fn, grad_clip=grad_clip)
+
+    grad_phys, lin_fn = jax.linearize(_grad_of_inputs, x_phys, reward_dyn)
+    return grad_phys, lin_fn, reward_dyn
 
 
 def _guided_update_jvp(
@@ -138,33 +183,20 @@ def _guided_update_jvp(
     t_x0 = jnp.zeros_like(x0) if t_x0_raw is None else t_x0_raw
     t_scale = jnp.zeros_like(scale) if t_scale_raw is None else t_scale_raw
 
+    x_phys = _denormalize_with_config(x0, state_normalizer)
+    scales = (
+        None if state_normalizer is None else jnp.asarray(state_normalizer.scales, dtype=x0.dtype)
+    )
+    t_x_phys = t_x0 if scales is None else t_x0 * scales
+
     has_reward_tangent = len(jax.tree.leaves(t_reward_fn)) > 0
-    reward_dyn: Any = None
-    if has_reward_tangent:
-        reward_dyn, reward_static = partition(reward_fn, is_inexact_array)
+    grad_phys, lin_fn, reward_dyn = _linearize_physical_grad(
+        x_phys, reward_fn, grad_clip, has_reward_tangent=has_reward_tangent
+    )
 
-        def _grad_of_inputs(x_in: jax.Array, r_dyn: Any) -> jax.Array:
-            r_fn = combine(r_dyn, reward_static)
-            return _clipped_potential_grad(
-                x_in,
-                potential_fn=lambda u: r_fn(_denormalize_with_config(u, state_normalizer)),
-                grad_clip=grad_clip,
-            )
-
-        grad, lin_fn = jax.linearize(_grad_of_inputs, x0, reward_dyn)
-    else:
-        grad, lin_fn = jax.linearize(
-            lambda x_in: _clipped_potential_grad(
-                x_in,
-                potential_fn=lambda u: reward_fn(_denormalize_with_config(u, state_normalizer)),
-                grad_clip=grad_clip,
-            ),
-            x0,
-        )
-
-    safe_grad = jnp.where(jnp.isfinite(grad), grad, jnp.zeros_like(grad))
-    guided = x0 + scale * safe_grad
-    ok = jnp.all(jnp.isfinite(grad)) & jnp.all(jnp.isfinite(guided))
+    safe_grad_phys = jnp.where(jnp.isfinite(grad_phys), grad_phys, jnp.zeros_like(grad_phys))
+    guided = normalize_trajectory_states(x_phys + scale * safe_grad_phys, state_normalizer)
+    ok = jnp.all(jnp.isfinite(grad_phys)) & jnp.all(jnp.isfinite(guided))
     out = jnp.where(ok, guided, x0)
     safe_lin = jax.tree.map(
         lambda leaf: (
@@ -174,26 +206,14 @@ def _guided_update_jvp(
         ),
         lin_fn,
     )
-    safe_t_x0 = jnp.where(ok, t_x0, jnp.zeros_like(t_x0))
+    safe_t_x_phys = jnp.where(ok, t_x_phys, jnp.zeros_like(t_x_phys))
     if has_reward_tangent:
-        safe_t_reward = jax.tree.map(
-            lambda t_leaf, p_leaf: (
-                None
-                if p_leaf is None
-                else (
-                    jnp.zeros_like(p_leaf)
-                    if t_leaf is None
-                    else jnp.where(ok, t_leaf, jnp.zeros_like(t_leaf))
-                )
-            ),
-            t_reward_fn,
-            reward_dyn,
-            is_leaf=lambda node: node is None,
-        )
-        t_grad = safe_lin(safe_t_x0, safe_t_reward)
+        t_grad_phys = safe_lin(safe_t_x_phys, _sanitize_tangent_tree(t_reward_fn, reward_dyn, ok))
     else:
-        t_grad = safe_lin(safe_t_x0)
-    t_delta = jnp.where(ok, t_scale * safe_grad + scale * t_grad, jnp.zeros_like(t_x0))
+        t_grad_phys = safe_lin(safe_t_x_phys)
+    t_delta_phys = t_scale * safe_grad_phys + scale * t_grad_phys
+    t_delta_norm = t_delta_phys if scales is None else t_delta_phys / scales
+    t_delta = jnp.where(ok, t_delta_norm, jnp.zeros_like(t_x0))
     return out, t_x0 + t_delta
 
 

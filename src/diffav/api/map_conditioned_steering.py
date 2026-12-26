@@ -39,6 +39,7 @@ def _jit_sample_candidates(  # noqa: PLR0913
     scene: dict[str, jax.Array],
     agent_rows: jax.Array,
     reference_pose: jax.Array,
+    valid: jax.Array,
     keys: jax.Array,
     *,
     guidance: GuidanceSpec | None = None,
@@ -49,6 +50,7 @@ def _jit_sample_candidates(  # noqa: PLR0913
     anchor, scene_tokens, scene_token_valid = model.encode_conditioning(
         scene, agent_rows, freeze_tokenizer=True
     )
+    agent_valid_mask = jnp.any(valid.astype(bool), axis=-1)
     return jax.lax.stop_gradient(
         jax.vmap(
             lambda sample_key: (
@@ -58,6 +60,7 @@ def _jit_sample_candidates(  # noqa: PLR0913
                     scene_token_valid,
                     reference_pose=reference_pose,
                     key=sample_key,
+                    agent_valid_mask=agent_valid_mask,
                     guidance=guidance,
                     num_sampling_steps=num_sampling_steps,
                     ddim_eta=ddim_eta,
@@ -69,9 +72,9 @@ def _jit_sample_candidates(  # noqa: PLR0913
 
 @partial(
     jax.jit,
-    static_argnames=("config", "feasibility_threshold"),
+    static_argnames=("config", "feasibility_threshold", "offroad_chunk_size"),
 )
-def _jit_score_scene_candidates(
+def _jit_score_scene_candidates(  # noqa: PLR0913
     candidates: jax.Array,
     valid: jax.Array,
     road_edges: RoadEdges,
@@ -80,13 +83,14 @@ def _jit_score_scene_candidates(
     victim_index: jax.Array,
     config: AdversarialRewardConfig,
     feasibility_threshold: float,
+    offroad_chunk_size: int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Compiled candidate scoring and off-road feasibility gating."""
     valid_agents = jnp.any(valid.astype(bool), axis=1)
     adversary_xy = candidates[:, adversary_index, :, :2]
-    adversary_signed = jax.vmap(lambda pts: signed_distances_to_road_edges(pts, road_edges))(
-        adversary_xy
-    )
+    adversary_signed = jax.vmap(
+        lambda pts: signed_distances_to_road_edges(pts, road_edges, chunk_size=offroad_chunk_size)
+    )(adversary_xy)
 
     def score_one(candidate: jax.Array, signed_dist: jax.Array) -> jax.Array:
         return adversarial_victim_reward(
@@ -150,6 +154,7 @@ def sample_scene_candidates(  # noqa: PLR0913
         dict(scene.scene),
         scene.agent_rows,
         scene.reference_pose,
+        scene.valid,
         keys,
         guidance=guidance,
         num_sampling_steps=num_sampling_steps,
@@ -157,7 +162,7 @@ def sample_scene_candidates(  # noqa: PLR0913
     )
 
 
-def score_scene_candidates(
+def score_scene_candidates(  # noqa: PLR0913
     candidates: jax.Array,
     *,
     adversary_index: int,
@@ -165,6 +170,7 @@ def score_scene_candidates(
     scene: ValidationScene,
     config: AdversarialRewardConfig,
     feasibility_threshold: float = 0.0,
+    offroad_chunk_size: int | None = None,
 ) -> CandidatePool:
     """Score a candidate pool by the adversarial reward and gate feasibility.
 
@@ -184,6 +190,8 @@ def score_scene_candidates(
         scene: The validation scene supplying the real road edges and validity.
         config: Adversarial reward weights.
         feasibility_threshold: Maximum allowed adversary off-road fraction.
+        offroad_chunk_size: Optional polyline-chunk size bounding peak road-edge
+            distance memory.
 
     Returns:
         A scored, feasibility-gated :class:`CandidatePool`.
@@ -196,6 +204,7 @@ def score_scene_candidates(
         victim_index=jnp.asarray(victim_index, dtype=jnp.int32),
         config=config,
         feasibility_threshold=feasibility_threshold,
+        offroad_chunk_size=offroad_chunk_size,
     )
 
     return CandidatePool(
@@ -220,6 +229,7 @@ def build_scene_pairs(  # noqa: PLR0913
     key: jax.Array,
     num_sampling_steps: int | None = None,
     ddim_eta: float = 0.0,
+    offroad_chunk_size: int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array] | None:
     """Sample, score and pair adversarial candidates for one scene.
 
@@ -244,6 +254,8 @@ def build_scene_pairs(  # noqa: PLR0913
         num_sampling_steps: Optional strided DDIM step count; ``None`` uses the
             full DDPM reverse schedule.
         ddim_eta: DDIM stochasticity in ``[0, 1]`` (``0.0`` = deterministic ODE).
+        offroad_chunk_size: Optional polyline-chunk size bounding peak road-edge
+            distance memory.
 
     Returns:
         Tuple of (chosen ``(num_pairs, A, T, 4)``, rejected same shape, margins
@@ -266,6 +278,7 @@ def build_scene_pairs(  # noqa: PLR0913
         scene=scene,
         config=config,
         feasibility_threshold=feasibility_threshold,
+        offroad_chunk_size=offroad_chunk_size,
     )
     return build_steering_pairs(
         pool,

@@ -1519,3 +1519,57 @@ class TestDDIMSampling:
             _ = model_b.sample(
                 ctx, key=jax.random.key(15), num_sampling_steps=4, ddim_eta=0.0
             ).trajectories.block_until_ready()
+
+    def test_guided_update_is_isotropic_in_physical_space_with_jvp_parity(self) -> None:
+        """Anisotropic state scales do not distort physical guidance direction or JVP."""
+        from diffav.models.trajectory_diffusion import (
+            _guided_update,  # pyright: ignore[reportPrivateUsage]
+            denormalize_trajectory_states,
+            StateNormalizationConfig,
+        )
+
+        normalizer = StateNormalizationConfig(
+            offsets=(1.0, -0.5, 0.0, 2.0),
+            scales=(22.5, 4.6, 0.3, 6.0),
+        )
+        x0 = jnp.zeros((2, 4, 4), dtype=jnp.float32)
+        scale = jnp.asarray(0.5, dtype=jnp.float32)
+
+        def isotropic_xy_reward(x_phys: jax.Array) -> jax.Array:
+            return jnp.sum(x_phys[..., 0] + x_phys[..., 1])
+
+        guided = _guided_update(x0, scale, isotropic_xy_reward, None, normalizer)
+        delta_phys = denormalize_trajectory_states(guided, normalizer) - (
+            denormalize_trajectory_states(x0, normalizer)
+        )
+        # Physical step must equal scale * grad_phys = 0.5 along both x and y,
+        # not 0.5 * scales^2 (which previously distorted x vs y by 23.9x).
+        np.testing.assert_allclose(np.asarray(delta_phys[..., 0]), 0.5, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(np.asarray(delta_phys[..., 1]), 0.5, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(np.asarray(delta_phys[..., 2:]), 0.0, atol=1e-6)
+
+        # Verify custom JVP matches exact analytical tangent under nonlinear reward.
+        def nonlinear_reward(x_phys: jax.Array) -> jax.Array:
+            return -0.25 * jnp.sum(x_phys**2)
+
+        x0_nz = jnp.ones((2, 4, 4), dtype=jnp.float32) * 0.2
+        t_x0 = jnp.ones_like(x0_nz) * 0.1
+        t_scale = jnp.asarray(0.05, dtype=jnp.float32)
+        primal, tangent = jax.jvp(
+            lambda u, s: _guided_update(u, s, nonlinear_reward, 5.0, normalizer),
+            (x0_nz, scale),
+            (t_x0, t_scale),
+        )
+        eps = 1e-3
+        fd_tangent = (
+            _guided_update(
+                x0_nz + eps * t_x0, scale + eps * t_scale, nonlinear_reward, 5.0, normalizer
+            )
+            - _guided_update(
+                x0_nz - eps * t_x0, scale - eps * t_scale, nonlinear_reward, 5.0, normalizer
+            )
+        ) / (2.0 * eps)
+        assert bool(jnp.all(jnp.isfinite(primal)))
+        np.testing.assert_allclose(
+            np.asarray(tangent), np.asarray(fd_tangent), rtol=2e-3, atol=2e-3
+        )

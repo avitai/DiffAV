@@ -255,6 +255,7 @@ def _jit_sample_scene_rollouts(  # noqa: PLR0913
     one_scene: Mapping[str, Any],
     rows: jax.Array,
     pose: jax.Array,
+    valid: jax.Array,
     rollout_keys: jax.Array,
     *,
     num_sampling_steps: int | None = None,
@@ -264,6 +265,7 @@ def _jit_sample_scene_rollouts(  # noqa: PLR0913
     anchor, scene_tokens, scene_token_valid = model.encode_conditioning(
         one_scene, rows, freeze_tokenizer=True
     )
+    agent_valid_mask = jnp.any(valid.astype(bool), axis=-1)
     return jax.vmap(
         lambda rollout_key: (
             model.sample_given_conditioning(
@@ -272,6 +274,7 @@ def _jit_sample_scene_rollouts(  # noqa: PLR0913
                 scene_token_valid,
                 reference_pose=pose,
                 key=rollout_key,
+                agent_valid_mask=agent_valid_mask,
                 num_sampling_steps=num_sampling_steps,
                 ddim_eta=ddim_eta,
             ).trajectories
@@ -285,6 +288,7 @@ def _jit_sample_batched_rollouts(  # noqa: PLR0913
     scene_batch: Mapping[str, Any],
     agent_rows: jax.Array,
     reference_pose: jax.Array,
+    valid: jax.Array,
     keys: jax.Array,
     *,
     num_sampling_steps: int | None = None,
@@ -296,12 +300,14 @@ def _jit_sample_batched_rollouts(  # noqa: PLR0913
         one_scene: Mapping[str, Any],
         rows: jax.Array,
         pose: jax.Array,
+        scene_valid: jax.Array,
         rollout_keys: jax.Array,
     ) -> jax.Array:
         """Encode one scene once and sample K rollouts from shared conditioning."""
         anchor, scene_tokens, scene_token_valid = model.encode_conditioning(
             one_scene, rows, freeze_tokenizer=True
         )
+        agent_valid_mask = jnp.any(scene_valid.astype(bool), axis=-1)
         return jax.vmap(
             lambda rollout_key: (
                 model.sample_given_conditioning(
@@ -310,13 +316,14 @@ def _jit_sample_batched_rollouts(  # noqa: PLR0913
                     scene_token_valid,
                     reference_pose=pose,
                     key=rollout_key,
+                    agent_valid_mask=agent_valid_mask,
                     num_sampling_steps=num_sampling_steps,
                     ddim_eta=ddim_eta,
                 ).trajectories
             )
         )(rollout_keys)
 
-    return jax.vmap(sample_one)(scene_batch, agent_rows, reference_pose, keys)
+    return jax.vmap(sample_one)(scene_batch, agent_rows, reference_pose, valid, keys)
 
 
 def _supports_shared_conditioning(model: object) -> bool:
@@ -333,6 +340,7 @@ def _sample_batched_rollouts(  # noqa: PLR0913
     scene_batch: Mapping[str, Any],
     agent_rows: jax.Array,
     reference_pose: jax.Array,
+    valid: jax.Array,
     keys: jax.Array,
     *,
     num_sampling_steps: int | None = None,
@@ -345,6 +353,7 @@ def _sample_batched_rollouts(  # noqa: PLR0913
             scene_batch,
             agent_rows,
             reference_pose,
+            valid,
             keys,
             num_sampling_steps=num_sampling_steps,
             ddim_eta=ddim_eta,
@@ -402,6 +411,7 @@ class MapConditionedEvaluator:
                 scene.scene,
                 scene.agent_rows,
                 scene.reference_pose,
+                scene.valid,
                 keys,
                 num_sampling_steps=self._config.num_sampling_steps,
                 ddim_eta=self._config.ddim_eta,
@@ -479,6 +489,7 @@ class MapConditionedEvaluator:
             scene_batch,
             agent_rows,
             reference_pose,
+            valid,
             keys,
             num_sampling_steps=self._config.num_sampling_steps,
             ddim_eta=self._config.ddim_eta,
