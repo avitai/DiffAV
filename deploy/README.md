@@ -1,17 +1,17 @@
 # Running DiffAV on Modal
 
-Launch GPU training and the DPO ablation on a Modal-managed A100/H100 — the fix
-for the 24 GB local-card OOM. The container runs the repository's existing
+Launch GPU training and steering benchmarks on a Modal-managed A100/H100 when a
+local GPU does not have enough memory. The container runs the repository's existing
 entrypoints unchanged; only the data path and checkpoint directory move to
 persistent Modal Volumes.
 
 ## Why Modal
 
-Python-native launch (no Dockerfile, no SSH), per-second billing with
-scale-to-zero (an OOM-debug loop costs cents), and a monthly free credit. An
-A100 80 GB (~$2.50/hr) or H100 (~$3.95/hr) directly clears the OOM. For the
-cheapest sustained hours, the same container ports to RunPod (network volumes)
-or vast.ai (interruptible, once runs are checkpoint-safe — which they are).
+Python-native launch (no custom Dockerfile or SSH), per-second billing with
+scale-to-zero, and persistent network Volumes. An A100 80 GB or H100 handles
+larger batch sizes and full-scene ablations; the same container setup also ports
+to RunPod (network volumes) or vast.ai (interruptible instances, since training
+runs are checkpoint-safe).
 
 ## One-time setup
 
@@ -20,19 +20,14 @@ uv pip install modal        # host-side launcher only; not a training dependency
 modal setup                 # browser auth
 ```
 
-The sister repositories (`avitai-artifex`, `opifex`, `datarax`, `calibrax`)
-resolve from their public git tags during the image build, so no GitHub secret
-is required.
-
 ## Stage the data and checkpoint (once)
 
 A run-time function mount creates its Volume lazily, but the `modal volume put`
 CLI needs the Volume to exist first — so create the two Volumes explicitly, then
 upload the Waymo tfrecords and the reference checkpoint into them:
 
-The Volume names keep the pre-rename `simulacrax-` prefix deliberately — they
-identify already-populated remote stores, and renaming them would create new
-empty Volumes rather than move the data.
+`deploy/modal_app.py` mounts the two Volume names shown below; update those
+names in `deploy/modal_app.py` if you prefer different Volume identifiers.
 
 ```bash
 modal volume create simulacrax-wod-data
@@ -41,7 +36,7 @@ modal volume create simulacrax-checkpoints
 # WOD tfrecords — the DPO ablation reads ONLY the validation split (~8 GB, 16
 # files). Upload just that; the container reads $DATA_MOUNT/tf_example/validation.
 modal volume put simulacrax-wod-data \
-  /mnt/ssd2/Data/waymo/motion_v1.2.1/tf_example/validation tf_example/validation
+  "$WOD_MOTION_TFRECORD_PATH/validation" tf_example/validation
 
 # Reference checkpoint (needed only for the ablation, not for fresh training).
 modal volume put simulacrax-checkpoints \
@@ -62,7 +57,7 @@ the `put` (`--force` replaces a partial file):
 for i in $(seq -f "%05g" 0 16); do
   f="training_tfexample.tfrecord-${i}-of-01000"
   modal volume put simulacrax-wod-data \
-    "/mnt/ssd2/Data/waymo/motion_v1.2.1/tf_example/training/$f" "tf_example/training/$f"
+    "$WOD_MOTION_TFRECORD_PATH/training/$f" "tf_example/training/$f"
 done
 ```
 
@@ -125,14 +120,14 @@ modal volume get simulacrax-checkpoints guidance ./temp/steering/
 
 - **Data path**: the container sets `WOD_MOTION_TFRECORD_PATH=/data/tf_example`.
   The build deliberately excludes every local `.env*` file, because
-  `train_wod.py` calls `load_dotenv(".env.data")` and the local file would
-  otherwise point the container back at the `/mnt/ssd2` path.
+  `train_wod.py` calls `load_dotenv(".env.data")` and a local file would
+  otherwise point the container back at a host-local path instead of the mounted Volume.
 - **CUDA**: JAX's `[cuda12]` wheels bundle their own CUDA/cuDNN, so the plain
   `debian_slim` image plus Modal's driver is enough — no CUDA base image needed.
-  `XLA_CLIENT_MEM_FRACTION=0.9` is set to match the local recipe.
+  `XLA_CLIENT_MEM_FRACTION=0.9` caps XLA preallocation on the remote GPU.
 - **Iterating on the image**: edit `deploy/modal_app.py`; Modal rebuilds only the
-  changed layers. The `uv sync --locked` step re-runs when `pyproject.toml` or
-  `uv.lock` change.
+  changed layers. The `uv sync --extra cuda12 --frozen --no-dev` step re-runs
+  when `pyproject.toml` or `uv.lock` change.
 - **Cost control**: per-second billing means killing a run (`Ctrl-C`, or the
   Modal dashboard) stops the meter immediately. Prefer a short `--steps` smoke
   run before a long one.
