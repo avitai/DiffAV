@@ -28,6 +28,7 @@ from diffav.core.constants import ROADGRAPH_VALID
 from diffav.evaluation.map_conditioned_evaluator import ValidationScene
 from diffav.evaluation.wosac_metametric import (
     compute_metametric_features,
+    MetametricFeatures,
     sim_validity_from_log,
     WosacMetametric,
 )
@@ -89,16 +90,35 @@ def rollout_realism(
     """WOSAC normalized metametric of the rollouts against the logged scenario."""
     log_valid = scene.valid.astype(bool)
     sim_valid = sim_validity_from_log(log_valid)
-    log_features = compute_metametric_features(
-        scene.trajectories[jnp.newaxis],
-        log_valid,
-        scene.road_edges,
-        offroad_chunk_size=offroad_chunk_size,
+    meta = scene.wosac_metadata
+
+    def _features(trajs: jax.Array, valid_mask: jax.Array) -> MetametricFeatures:
+        """Compute metametric features with optional WOSAC scene metadata."""
+        return compute_metametric_features(
+            trajs,
+            valid_mask,
+            scene.road_edges,
+            offroad_chunk_size=offroad_chunk_size,
+            box_dimensions=None if meta is None else meta.box_dimensions,
+            box_heights=None if meta is None else meta.box_heights,
+            object_types=None if meta is None else meta.object_types,
+            history_trajectories=None if meta is None else meta.history_trajectories,
+            history_z=None if meta is None else meta.history_z,
+            future_z=None if meta is None else meta.future_z,
+        )
+
+    log_features = _features(scene.trajectories[jnp.newaxis], log_valid)
+    sim_features = _features(rollouts, sim_valid)
+    evaluated_agents = (
+        (meta.is_sdc.astype(bool) | scene.tracks_to_predict.astype(bool))
+        if (meta is not None and meta.is_sdc is not None)
+        else None
     )
-    sim_features = compute_metametric_features(
-        rollouts, sim_valid, scene.road_edges, offroad_chunk_size=offroad_chunk_size
+    return (
+        WosacMetametric()
+        .compute(log_features, sim_features, evaluated_agents=evaluated_agents)
+        .normalized_metametric
     )
-    return WosacMetametric().compute(log_features, sim_features).normalized_metametric
 
 
 def map_zeroed_scene(scene: ValidationScene) -> ValidationScene:

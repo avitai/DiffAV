@@ -179,7 +179,7 @@ class TestWosac2025MetametricConfig:
         assert ttc.metametric_weight == 0.1
 
     def test_bernoulli_indications(self) -> None:
-        """Indication features are bernoulli with the challenge weights."""
+        """Indication features are bernoulli with official WOSAC 2025 smoothing and weights."""
         cfg = WOSAC_2025_METAMETRIC_CONFIG
         for name, weight in (
             ("collision_indication", 0.25),
@@ -188,6 +188,7 @@ class TestWosac2025MetametricConfig:
         ):
             feature = getattr(cfg, name)
             assert feature.histogram is None
+            assert feature.bernoulli_pseudocount == pytest.approx(0.001)
             assert feature.metametric_weight == weight
 
     def test_weights_sum_to_one(self) -> None:

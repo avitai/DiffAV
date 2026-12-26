@@ -121,6 +121,8 @@ class TestRunBaselineEvalOnScenes:
         assert result.num_scenes == 1
         assert result.num_sampling_steps == 2
         assert np.isfinite(result.min_ade_clustered) and result.min_ade_clustered >= 0.0
+        assert np.isfinite(result.min_fde_clustered) and result.min_fde_clustered >= 0.0
+        assert 0.0 <= result.miss_rate_clustered <= 1.0
         assert np.isfinite(result.best_of_k_min_ade) and result.best_of_k_min_ade >= 0.0
         assert np.isfinite(result.map_zeroed_min_ade) and result.map_zeroed_min_ade >= 0.0
         assert np.isfinite(result.map_degradation_ratio) and result.map_degradation_ratio >= 0.0

@@ -26,7 +26,12 @@ from diffav.core.config import validate_positive_int
 from diffav.core.geometry import RoadEdges
 from diffav.core.types import TrajectoryPrediction
 from diffav.evaluation.clustering import select_representative_modes
-from diffav.evaluation.metrics import benchmark_min_ade, offroad_rate
+from diffav.evaluation.metrics import (
+    benchmark_min_ade,
+    min_fde,
+    miss_rate,
+    offroad_rate,
+)
 from diffav.physics.kinematics import BicycleModelConfig, BicycleModelConstraint
 
 
@@ -50,6 +55,30 @@ class MapConditionedSampler(Protocol):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class WosacSceneMetadata:
+    """Optional WOSAC 2025 per-scene metadata for full 10-feature realism scoring.
+
+    Attributes:
+        history_trajectories: Logged history ``(num_agents, history_steps, 4)``
+            in the shared frame for left-edge-continuous kinematic scoring.
+        history_z: Ego-centered history elevation ``(num_agents, history_steps)``.
+        future_z: Ego-centered future elevation ``(num_agents, future_steps)``.
+        box_dimensions: Per-agent ``[length, width]`` ``(num_agents, 2)``.
+        box_heights: Per-agent box heights ``(num_agents,)``.
+        object_types: Integer WOD object types ``(num_agents,)``.
+        is_sdc: Boolean ``(num_agents,)`` flag identifying the SDC.
+    """
+
+    history_trajectories: jax.Array | None = None
+    history_z: jax.Array | None = None
+    future_z: jax.Array | None = None
+    box_dimensions: jax.Array | None = None
+    box_heights: jax.Array | None = None
+    object_types: jax.Array | None = None
+    is_sdc: jax.Array | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class ValidationScene:
     """One prepared held-out validation scene.
 
@@ -66,6 +95,9 @@ class ValidationScene:
             agent's local frame (passed to the sampler so its output returns in
             the shared frame).
         road_edges: Full-resolution per-scene road edges (uncapped).
+        wosac_metadata: Optional :class:`WosacSceneMetadata` carrying history,
+            3D elevation, box geometry, object types, and SDC flags for WOSAC
+            2025 scoring.
     """
 
     scene: Mapping[str, Any]
@@ -75,6 +107,7 @@ class ValidationScene:
     tracks_to_predict: jax.Array
     reference_pose: jax.Array
     road_edges: RoadEdges
+    wosac_metadata: WosacSceneMetadata | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -122,12 +155,25 @@ class ValidationMetrics:
         offroad_rate: Mean off-road rate over scenes.
         kinematic_residual: Mean bicycle kinematic residual over scenes.
         num_scenes: Number of scenes scored.
+        min_fde: Mean over scenes of the per-scene minimum FDE across the
+            ``tracks_to_predict`` agents.
+        miss_rate: Mean over scenes of the 2.0 m miss rate across the
+            ``tracks_to_predict`` agents.
     """
 
     min_ade: float
     offroad_rate: float
     kinematic_residual: float
     num_scenes: int
+    min_fde: float = float("nan")
+    miss_rate: float = float("nan")
+
+
+def _masked_agent_mean(values: jax.Array, mask: jax.Array) -> jax.Array:
+    """Mean of ``values`` over ``mask`` returning ``NaN`` when no entry is active."""
+    count = jnp.sum(mask.astype(values.dtype))
+    safe = jnp.where(mask, values, 0.0)
+    return nan_when_false(count > 0.0, jnp.sum(safe) / jnp.maximum(count, 1.0))
 
 
 def _scene_metrics(
@@ -138,14 +184,14 @@ def _scene_metrics(
     road_edges: RoadEdges,
     bicycle: BicycleModelConstraint,
     chunk_size: int | None,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Score one scene's rollouts, keeping every metric on-device.
 
     Returns device scalars (no host sync) so the batched evaluator can ``vmap``
     this over the whole validation set and realize the aggregates in a single
     transfer. The WOMD-style minADE (2 Hz subsample, mean over the 3/5/8 s
-    horizons) is taken per agent over the K rollouts, then averaged across the
-    ``tracks_to_predict`` agents (all valid at the current step).
+    horizons), minFDE, and 2.0 m miss rate are taken per agent over the K
+    rollouts, then averaged across the ``tracks_to_predict`` agents.
 
     Args:
         rollouts: Sampled rollouts, ``(num_rollouts, num_agents, future_steps, >=2)``.
@@ -157,26 +203,30 @@ def _scene_metrics(
         chunk_size: Polyline-chunk size bounding the off-road distance memory.
 
     Returns:
-        ``(min_ade, offroad_rate, kinematic_residual)`` as device scalars.
+        ``(min_ade, offroad_rate, kinematic_residual, min_fde, miss_rate)`` as
+        device scalars.
     """
-    per_agent_min_ade = jax.vmap(benchmark_min_ade, in_axes=(1, 0, 0))(
-        rollouts[..., :2], trajectories[..., :2], valid
+    rollout_xy = rollouts[..., :2]
+    gt_xy = trajectories[..., :2]
+    per_agent_min_ade = jax.vmap(benchmark_min_ade, in_axes=(1, 0, 0))(rollout_xy, gt_xy, valid)
+    per_agent_min_fde = jax.vmap(min_fde, in_axes=(1, 0, 0))(rollout_xy, gt_xy, valid)
+    per_agent_mr = jax.vmap(
+        lambda pred_k, gt, v: miss_rate(pred_k, gt, v, threshold=2.0), in_axes=(1, 0, 0)
+    )(rollout_xy, gt_xy, valid)
+
+    agent_active = jnp.any(valid, axis=-1) & tracks_to_predict
+    scene_min_ade = _masked_agent_mean(
+        per_agent_min_ade, agent_active & jnp.isfinite(per_agent_min_ade)
     )
-    # minADE is a marginal motion-prediction metric scored over the benchmark's
-    # tracks_to_predict agents (all valid at the current step); the off-road and
-    # kinematic residuals stay realism proxies over every valid agent.
-    score_mask = jnp.any(valid, axis=-1) & tracks_to_predict & jnp.isfinite(per_agent_min_ade)
-    score_count = jnp.sum(score_mask.astype(per_agent_min_ade.dtype))
-    safe_agent_min_ade = jnp.where(score_mask, per_agent_min_ade, 0.0)
-    scene_min_ade = nan_when_false(
-        score_count > 0.0,
-        jnp.sum(safe_agent_min_ade) / jnp.maximum(score_count, 1.0),
+    scene_min_fde = _masked_agent_mean(
+        per_agent_min_fde, agent_active & jnp.isfinite(per_agent_min_fde)
     )
+    scene_mr = _masked_agent_mean(per_agent_mr, agent_active & jnp.isfinite(per_agent_mr))
     scene_offroad = offroad_rate(rollouts, road_edges, valid, chunk_size=chunk_size)
     scene_kinematic = jnp.mean(
         jax.vmap(lambda rollout: bicycle.compute_residuals(rollout, valid))(rollouts)
     )
-    return scene_min_ade, scene_offroad, scene_kinematic
+    return scene_min_ade, scene_offroad, scene_kinematic, scene_min_fde, scene_mr
 
 
 @partial(jax.jit, static_argnames=("num_modes", "bicycle_config", "chunk_size"))
@@ -195,10 +245,10 @@ def _jit_score_single_scene(
     if num_modes is not None:
         rollouts = select_representative_modes(rollouts, num_modes)
     bicycle = BicycleModelConstraint(bicycle_config)
-    scene_min_ade, scene_offroad, scene_kinematic = _scene_metrics(
+    scene_min_ade, scene_offroad, scene_kinematic, scene_min_fde, scene_mr = _scene_metrics(
         rollouts, trajectories, valid, tracks_to_predict, road_edges, bicycle, chunk_size
     )
-    return jnp.stack([scene_min_ade, scene_offroad, scene_kinematic])
+    return jnp.stack([scene_min_ade, scene_offroad, scene_kinematic, scene_min_fde, scene_mr])
 
 
 @partial(jax.jit, static_argnames=("num_modes", "bicycle_config", "chunk_size"))
@@ -226,7 +276,7 @@ def _jit_score_batched_scenes(
         scene_valid: jax.Array,
         scene_tracks: jax.Array,
         scene_edges: RoadEdges,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
         return _scene_metrics(
             scene_rollouts,
             scene_traj,
@@ -237,16 +287,15 @@ def _jit_score_batched_scenes(
             chunk_size,
         )
 
-    min_ades, offroads, kinematics = jax.vmap(_score_one)(
+    min_ades, offroads, kinematics, min_fdes, miss_rates = jax.vmap(_score_one)(
         rollouts, trajectories, valid, tracks_to_predict, road_edges
     )
-    valid_scenes = jnp.isfinite(min_ades)
-    valid_count = jnp.sum(valid_scenes.astype(min_ades.dtype))
-    mean_min_ade = nan_when_false(
-        valid_count > 0.0,
-        jnp.sum(jnp.where(valid_scenes, min_ades, 0.0)) / jnp.maximum(valid_count, 1.0),
+    mean_min_ade = _masked_agent_mean(min_ades, jnp.isfinite(min_ades))
+    mean_min_fde = _masked_agent_mean(min_fdes, jnp.isfinite(min_fdes))
+    mean_miss_rate = _masked_agent_mean(miss_rates, jnp.isfinite(miss_rates))
+    return jnp.stack(
+        [mean_min_ade, jnp.mean(offroads), jnp.mean(kinematics), mean_min_fde, mean_miss_rate]
     )
-    return jnp.stack([mean_min_ade, jnp.mean(offroads), jnp.mean(kinematics)])
 
 
 @partial(nnx.jit, static_argnames=("num_sampling_steps", "ddim_eta"))
@@ -511,4 +560,6 @@ class MapConditionedEvaluator:
             offroad_rate=float(means[1]),
             kinematic_residual=float(means[2]),
             num_scenes=num_scenes,
+            min_fde=float(means[3]),
+            miss_rate=float(means[4]),
         )

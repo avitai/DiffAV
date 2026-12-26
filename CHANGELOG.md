@@ -25,6 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pre-encoded `_MapConditionedELBOScorer`) directly to `artifex`'s `DPOTrainer`
   and `DPOConfig(simpo_gamma=...)`.
 
+### Fixed
+
+- Center `roadgraph_samples/xyz[:, 2]` and `state/all/z` around ego `z` and ego-normalize `traffic_light_state/all/{x,y}` in `AgentNormalizationOperator`; prioritize `is_sdc`, `tracks_to_predict`, `objects_of_interest`, and nearest valid neighbors in `WODSource` and `prepare_padded_scene` / `prepare_padded_scene_jax`; restrict `AgentEncoder` validity masking to history timesteps only; export `wod_object_type_to_motion_index`.
+- Forward `agent_valid_mask` in `MapConditionedEvaluator` and `map_conditioned_steering`, thread `valid_mask` through `denoising_log_prob` and `map_conditioned_dpo_loss`, apply EMA decay warmup `min(decay, (1 + step) / (10 + step))` in `MapConditionedTrainer`, compute and clip guidance gradients in physical space with exact JVP pullback, and thread `offroad_chunk_size` through adversarial guidance and scoring.
+- Upgrade `select_representative_modes` to pure-JAX `lax.scan` density-seeded Lloyd trajectory clustering with length-adaptive NMS radius (`adaptive_nms_radius`), circular heading averaging, and normalized cluster weights (`select_representative_modes_with_probs`).
+- Align WOSAC 2025 evaluation with the challenge specification: `0.001` Bernoulli smoothing pseudocount, optional history prepend eliminating left-edge kinematic `NaN`s, 4-corner upright 3D box road-edge distance, `{SDC} ∪ tracks_to_predict` evaluated-agent masking, and `min_fde_clustered` / `miss_rate_clustered` reporting in `benchmarks/eval_wod_baseline.py` (default `realism_rollouts=32`).
+
 ### Changed
 
 - Update `pyproject.toml` PyPI description and keywords to match current

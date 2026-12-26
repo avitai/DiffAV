@@ -190,7 +190,7 @@ class FeatureEstimateConfig:
     """
 
     histogram: HistogramEstimateConfig | None = None
-    bernoulli_pseudocount: float = 0.1
+    bernoulli_pseudocount: float = 0.001
     independent_timesteps: bool = False
     metametric_weight: float
 
@@ -252,7 +252,7 @@ WOSAC_2025_METAMETRIC_CONFIG = WosacMetametricConfig(
         metametric_weight=0.1,
     ),
     collision_indication=FeatureEstimateConfig(
-        bernoulli_pseudocount=0.1,
+        bernoulli_pseudocount=0.001,
         metametric_weight=0.25,
     ),
     time_to_collision=FeatureEstimateConfig(
@@ -270,11 +270,11 @@ WOSAC_2025_METAMETRIC_CONFIG = WosacMetametricConfig(
         metametric_weight=0.05,
     ),
     offroad_indication=FeatureEstimateConfig(
-        bernoulli_pseudocount=0.1,
+        bernoulli_pseudocount=0.001,
         metametric_weight=0.25,
     ),
     traffic_light_violation=FeatureEstimateConfig(
-        bernoulli_pseudocount=0.1,
+        bernoulli_pseudocount=0.001,
         metametric_weight=0.05,
     ),
 )

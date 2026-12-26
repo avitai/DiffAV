@@ -527,3 +527,72 @@ class TestWosacOracleWorkerCLI:
         for feat in scenario.map_features:
             for pt in feat.road_edge.polyline:
                 assert (pt.x, pt.y, pt.z) != (0.0, 0.0, 0.0)
+
+
+class TestWosacHistoryCornersAndEvaluatedSubset:
+    """History prepend, 4 upright 3D bottom corners, and evaluated_agents masking."""
+
+    def test_history_prepend_eliminates_left_edge_kinematic_nans(self) -> None:
+        """Prepending history yields finite t=0,1 speeds and accelerations."""
+        hist_t = jnp.arange(-5, 0, dtype=jnp.float32) * 0.1
+        fut_t = jnp.arange(0, 8, dtype=jnp.float32) * 0.1
+        speed = 5.0
+
+        hist = jnp.zeros((1, 5, 4), dtype=jnp.float32)
+        hist = hist.at[0, :, 0].set(speed * hist_t)
+        fut = jnp.zeros((2, 1, 8, 4), dtype=jnp.float32)
+        fut = fut.at[:, 0, :, 0].set(speed * fut_t[None, :])
+        valid = jnp.ones((1, 8), dtype=bool)
+
+        without_hist = compute_metametric_features(fut, valid, _simple_road_edges())
+        with_hist = compute_metametric_features(
+            fut, valid, _simple_road_edges(), history_trajectories=hist
+        )
+        assert bool(jnp.all(jnp.isnan(without_hist.linear_speed[:, 0, 0])))
+        assert bool(jnp.all(jnp.isfinite(with_hist.linear_speed[:, 0, :2])))
+        assert bool(jnp.all(jnp.isfinite(with_hist.linear_acceleration[:, 0, :2])))
+        assert bool(jnp.all(jnp.isfinite(with_hist.angular_speed[:, 0, :2])))
+        assert bool(jnp.all(jnp.isfinite(with_hist.angular_acceleration[:, 0, :2])))
+        np.testing.assert_allclose(np.asarray(with_hist.linear_speed[:, 0, 0]), speed, atol=1e-4)
+
+    def test_four_corner_box_offroad_detects_overhang_beyond_center(self) -> None:
+        """A box whose center is inside the road but corner overhangs is marked off-road."""
+        # Road is [-100, 200] x [-20, 20]. Place a 4.0m x 2.0m car at y = 19.5 facing +y (pi/2):
+        # center is 0.5m inside road, but front bumper corners lie at y = 21.5 -> +1.5m off-road.
+        traj = jnp.zeros((1, 1, 3, 4), dtype=jnp.float32)
+        traj = traj.at[0, 0, :, 1].set(19.5).at[0, 0, :, 2].set(jnp.pi / 2.0)
+        valid = jnp.ones((1, 3), dtype=bool)
+        dims = jnp.array([[4.0, 2.0]], dtype=jnp.float32)
+
+        center_only = compute_metametric_features(traj, valid, _simple_road_edges())
+        with_corners = compute_metametric_features(
+            traj, valid, _simple_road_edges(), box_dimensions=dims
+        )
+        assert not bool(jnp.any(center_only.offroad_per_step))
+        assert bool(jnp.all(with_corners.offroad_per_step))
+        np.testing.assert_allclose(
+            np.asarray(with_corners.distance_to_road_edge), 1.5, rtol=1e-4, atol=1e-4
+        )
+
+    def test_evaluated_agents_restricts_scoring_while_preserving_obstacles(self) -> None:
+        """Non-evaluated agents drop out of likelihoods while remaining obstacles."""
+        # Agent 0 drives smoothly on-road; Agent 1 is parked off-road in log & on-road in sim.
+        steps = 8
+        t = jnp.arange(steps, dtype=jnp.float32) * 0.1
+        log_traj = jnp.zeros((1, 2, steps, 4), dtype=jnp.float32)
+        log_traj = log_traj.at[0, 0, :, 0].set(5.0 * t).at[0, 1, :, 1].set(30.0)
+        sim_traj = jnp.broadcast_to(log_traj, (4, 2, steps, 4)).at[:, 1, :, 1].set(0.0)
+        valid = jnp.ones((2, steps), dtype=bool)
+
+        log_feats = compute_metametric_features(log_traj, valid, _simple_road_edges())
+        sim_feats = compute_metametric_features(sim_traj, valid, _simple_road_edges())
+
+        score_all = WosacMetametric().compute(log_feats, sim_feats)
+        score_eval = WosacMetametric().compute(
+            log_feats, sim_feats, evaluated_agents=jnp.array([True, False])
+        )
+        # Evaluating only Agent 0 (perfect match) raises offroad_indication likelihood.
+        assert (
+            score_eval.per_feature["offroad_indication"]
+            > score_all.per_feature["offroad_indication"]
+        )
