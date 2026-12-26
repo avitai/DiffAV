@@ -55,8 +55,10 @@ def histogram_log_likelihood(
         Log-likelihoods with shape ``(batch_size, log_sample_size)``.
     """
     sim_bins = _bin_indices(config, sim_samples)  # (B, S)
-    # One-hot summation gives deterministic per-row bin counts.
-    counts = jnp.sum(jax.nn.one_hot(sim_bins, config.num_bins), axis=1)  # (B, bins)
+    # Per-row bincount avoids materializing a dense (B, S, num_bins) one-hot tensor.
+    counts = jax.vmap(lambda row: jnp.bincount(row, length=config.num_bins))(sim_bins).astype(
+        sim_samples.dtype
+    )  # (B, bins)
     smoothed = counts + config.additive_smoothing_pseudocount
     log_probs = jnp.log(smoothed / jnp.sum(smoothed, axis=-1, keepdims=True))
 

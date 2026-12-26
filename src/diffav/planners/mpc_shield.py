@@ -34,6 +34,7 @@ from substrax.solver import select_converged_or_fallback
 from substrax.solver.status import is_successful
 
 from diffav.core.config import validate_positive
+from diffav.core.masks import to_bool_mask
 from diffav.physics.kinematics import BicycleModelConfig
 from diffav.planners.idm import (
     closest_lead_gap_and_speed,
@@ -878,6 +879,12 @@ class DifferentiableMPCShieldPlanner:
         )
 
         # Roll out closed-loop Pure-Pursuit steering across the planned speed-QP profile.
+        safe_route = jnp.where(
+            to_bool_mask(obs.route_valid)[:, jnp.newaxis],
+            obs.route_waypoints,
+            jnp.asarray(0.0, dtype=dtype),
+        )
+
         def _closed_loop_step(
             state: jax.Array,
             step_inputs: tuple[jax.Array, jax.Array],
@@ -890,6 +897,7 @@ class DifferentiableMPCShieldPlanner:
                 wheelbase=cfg.bicycle.wheelbase,
                 lookahead_distance=cfg.idm.lookahead_distance,
                 max_steering_angle=cfg.bicycle.max_steering_angle,
+                shifted_route=safe_route,
             )
             steer_k = jnp.where(step_idx == 0, final_steer, pp_steer)
             next_state = bicycle_rollout_step(state, accel_k, steer_k, config=cfg.bicycle)
