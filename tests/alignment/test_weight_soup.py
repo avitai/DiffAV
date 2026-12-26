@@ -261,6 +261,29 @@ class TestMakeRewardedSoup:
             what="MapConditionedTrajectoryModel soup",
         )
 
+    def test_jax_array_weights_transfer_in_single_device_get(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Passing a jax.Array of weights performs one device_get instead of K scalar syncs."""
+        models = [_make_model(seed=40), _make_model(seed=41)]
+        weights = jnp.array([0.25, 0.75], dtype=jnp.float32)
+        calls: list[int] = []
+        real_device_get = jax.device_get
+
+        def counting_device_get(x: object) -> object:
+            calls.append(1)
+            return real_device_get(x)
+
+        monkeypatch.setattr(jax, "device_get", counting_device_get)
+        soup = make_rewarded_soup(models, weights)
+        assert len(calls) == 1
+        _assert_soup_matches_linear_combination(
+            _param_leaves(soup),
+            tuple(_param_leaves(m) for m in models),
+            (0.25, 0.75),
+            what="jax.Array weights soup",
+        )
+
 
 class TestSimplexGrid:
     """Simplex lattice generation for Pareto-front sweeps."""

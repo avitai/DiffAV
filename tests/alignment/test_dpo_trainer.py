@@ -819,3 +819,24 @@ class TestReferenceAlignedBehaviour:
         del trainer, zero_lr_opt, policy, ref
         gc.collect()
         assert trainer_ref() is None
+
+    def test_train_step_coalesces_host_sync_into_single_device_get(
+        self,
+        small_diffusion_model: TrajectoryDiffusionModel,
+        dpo_batch: dict[str, jax.Array],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """DPO train_step transfers loss, metrics, grad_norm, and has_nan in one device_get."""
+        trainer = _make_trainer(nnx.clone(small_diffusion_model, arrays=True))
+        calls: list[int] = []
+        real_device_get = jax.device_get
+
+        def counting_device_get(x: Any) -> Any:
+            calls.append(1)
+            return real_device_get(x)
+
+        monkeypatch.setattr(jax, "device_get", counting_device_get)
+        metrics = trainer.train_step(dpo_batch, jax.random.key(23))
+        assert len(calls) == 1
+        assert np.isfinite(metrics.dpo_loss)
+        assert np.isfinite(metrics.grad_norm)

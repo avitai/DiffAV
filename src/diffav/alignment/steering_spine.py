@@ -616,9 +616,11 @@ def build_steering_pairs(
         return None
     chosen_idx, rejected_idx = indices
 
-    chosen = pool.trajectories[jnp.array(chosen_idx)]
-    rejected = pool.trajectories[jnp.array(rejected_idx)]
-    margins = pool.rewards[jnp.array(chosen_idx)] - pool.rewards[jnp.array(rejected_idx)]
+    chosen_arr = jnp.asarray(chosen_idx)
+    rejected_arr = jnp.asarray(rejected_idx)
+    chosen = pool.trajectories[chosen_arr]
+    rejected = pool.trajectories[rejected_arr]
+    margins = pool.rewards[chosen_arr] - pool.rewards[rejected_arr]
     return chosen, rejected, margins
 
 

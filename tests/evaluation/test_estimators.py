@@ -80,6 +80,52 @@ class TestHistogramLogLikelihood:
             what="vmapped vs eager histogram_log_likelihood",
         )
 
+    @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
+    def test_bincount_matches_one_hot_and_strict_promotion(self, dtype: jnp.dtype) -> None:
+        """Per-row bincount matches dense one-hot counts under strict promotion."""
+        cfg = HistogramEstimateConfig(
+            min_val=-2.0, max_val=6.0, num_bins=32, additive_smoothing_pseudocount=0.25
+        )
+        sim = jnp.array(
+            [
+                [-3.0, -2.0, 0.0, 1.25, 1.25, 6.0, 9.0, jnp.nan],
+                [0.5, 0.5, 0.5, 2.0, 4.0, 5.9, -1.5, 3.3],
+            ],
+            dtype=dtype,
+        )
+        log = jnp.array([[-2.0, 1.25, 6.0, jnp.nan], [0.5, 3.3, 5.9, -1.5]], dtype=dtype)
+
+        with jax.numpy_dtype_promotion("strict"):
+            actual = histogram_log_likelihood(cfg, log, sim)
+
+        assert actual.dtype == dtype
+        assert bool(jnp.all(jnp.isfinite(actual)))
+
+        # Compare against float32 dense one-hot reference on the same bins.
+        sim_f32 = sim.astype(jnp.float32)
+        log_f32 = log.astype(jnp.float32)
+        edges = jnp.linspace(cfg.min_val, cfg.max_val, cfg.num_bins + 1, dtype=jnp.float32)
+        sim_bins = jnp.clip(
+            jnp.searchsorted(edges, jnp.clip(sim_f32, cfg.min_val, cfg.max_val), side="right") - 1,
+            0,
+            cfg.num_bins - 1,
+        )
+        log_bins = jnp.clip(
+            jnp.searchsorted(edges, jnp.clip(log_f32, cfg.min_val, cfg.max_val), side="right") - 1,
+            0,
+            cfg.num_bins - 1,
+        )
+        ref_counts = jnp.sum(jax.nn.one_hot(sim_bins, cfg.num_bins), axis=1)
+        ref_smoothed = ref_counts + cfg.additive_smoothing_pseudocount
+        ref_log_probs = jnp.log(ref_smoothed / jnp.sum(ref_smoothed, axis=-1, keepdims=True))
+        expected = jnp.take_along_axis(ref_log_probs, log_bins, axis=-1)
+        assert_forward_error(
+            actual,
+            expected,
+            condition=2.0,
+            what=f"bincount vs one-hot histogram_log_likelihood ({dtype})",
+        )
+
 
 class TestBernoulliLogLikelihood:
     """Reference-golden tests for the bernoulli estimator."""

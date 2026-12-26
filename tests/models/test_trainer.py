@@ -820,6 +820,23 @@ class TestFlopsProfiling:
         metrics = trainer.train_step(traj, ctx, key=jax.random.key(0))
         assert metrics.profile.flops_per_step == 0.0
 
+    def test_flops_forwards_valid_mask_to_compute_train_step(self) -> None:
+        """FLOP measurement traces compute_train_step with the caller's valid_mask."""
+        trainer = TrajectoryTrainer(_make_model(), TrainerConfig(profile_flops=True))
+        traj, ctx = _sample_data()
+        valid_mask = jnp.ones((traj.shape[0], traj.shape[1]), dtype=bool)
+        seen_masks: list[jax.Array | None] = []
+        original = trainer.compute_train_step
+
+        def spy(*args: Any, **kwargs: Any) -> tuple[jax.Array, dict[str, jax.Array]]:
+            seen_masks.append(args[7] if len(args) > 7 else kwargs.get("valid_mask"))
+            return original(*args, **kwargs)
+
+        trainer.compute_train_step = spy  # type: ignore[method-assign]
+        metrics = trainer.train_step(traj, ctx, key=jax.random.key(0), valid_mask=valid_mask)
+        assert metrics.profile.flops_per_step > 0.0
+        assert any(m is not None for m in seen_masks)
+
 
 class TestBatchedTrainStep:
     """Reference-practice batched steps: mean loss over stacked scenes.

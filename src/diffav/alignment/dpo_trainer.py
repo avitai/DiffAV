@@ -118,7 +118,7 @@ class DPOAlignmentMetrics:
 def build_alignment_metrics(
     loss: jax.Array,
     aux: dict[str, jax.Array],
-    grad_norm: float,
+    grad_norm: float | jax.Array,
 ) -> DPOAlignmentMetrics:
     """Construct a ``DPOAlignmentMetrics`` from a loss scalar and aux dict.
 
@@ -130,13 +130,21 @@ def build_alignment_metrics(
     Returns:
         Immutable ``DPOAlignmentMetrics`` snapshot.
     """
-    host_loss, host_chosen, host_rejected, host_acc, host_margin = jax.device_get(
+    (
+        host_loss,
+        host_chosen,
+        host_rejected,
+        host_acc,
+        host_margin,
+        host_grad_norm,
+    ) = jax.device_get(
         (
             loss,
             aux["chosen_log_ratios"],
             aux["rejected_log_ratios"],
             aux["reward_accuracy"],
             aux["reward_margin"],
+            grad_norm,
         )
     )
     return DPOAlignmentMetrics(
@@ -145,7 +153,45 @@ def build_alignment_metrics(
         rejected_log_ratio=float(host_rejected),
         reward_accuracy=float(host_acc),
         reward_margin=float(host_margin),
-        grad_norm=grad_norm,
+        grad_norm=float(host_grad_norm),
+    )
+
+
+def _finalize_dpo_step(
+    loss: jax.Array,
+    aux: dict[str, jax.Array],
+    *,
+    warning_message: str,
+) -> DPOAlignmentMetrics:
+    """Coalesce DPO step scalar outputs into a single host sync and log NaNs."""
+    (
+        host_loss,
+        host_chosen,
+        host_rejected,
+        host_acc,
+        host_margin,
+        host_grad_norm,
+        host_has_nan,
+    ) = jax.device_get(
+        (
+            loss,
+            aux["chosen_log_ratios"],
+            aux["rejected_log_ratios"],
+            aux["reward_accuracy"],
+            aux["reward_margin"],
+            aux["grad_norm"],
+            aux["has_nan"],
+        )
+    )
+    if bool(host_has_nan):
+        logger.warning(warning_message)
+    return DPOAlignmentMetrics(
+        dpo_loss=float(host_loss),
+        chosen_log_ratio=float(host_chosen),
+        rejected_log_ratio=float(host_rejected),
+        reward_accuracy=float(host_acc),
+        reward_margin=float(host_margin),
+        grad_norm=float(host_grad_norm),
     )
 
 
@@ -715,10 +761,9 @@ class DPOAlignmentTrainer:
             self.model, self.optimizer, self.reference_model, batch, key
         )
 
-        if bool(aux["has_nan"]):
-            logger.warning("NaN detected in DPO step, gradients zeroed")
-
-        return build_alignment_metrics(loss, aux, float(aux["grad_norm"]))
+        return _finalize_dpo_step(
+            loss, aux, warning_message="NaN detected in DPO step, gradients zeroed"
+        )
 
     def _ensure_replicated_on_mesh(self, mesh: jax.sharding.Mesh) -> None:
         """Place policy, optimizer, and reference NNX state onto ``mesh`` once per mesh."""
@@ -772,7 +817,6 @@ class DPOAlignmentTrainer:
                 self.model, self.optimizer, self.reference_model, sharded_batch, sharded_key
             )
 
-        if bool(aux["has_nan"]):
-            logger.warning("NaN detected in distributed DPO step, gradients zeroed")
-
-        return build_alignment_metrics(loss, aux, float(aux["grad_norm"]))
+        return _finalize_dpo_step(
+            loss, aux, warning_message="NaN detected in distributed DPO step, gradients zeroed"
+        )

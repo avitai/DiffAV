@@ -41,7 +41,8 @@ def _validate_soup_inputs[M: nnx.Module](
     if not models:
         msg = "models must contain at least one nnx.Module"
         raise ValueError(msg)
-    weight_list = [float(w) for w in weights]
+    host_weights = jax.device_get(weights) if isinstance(weights, jax.Array) else weights
+    weight_list = [float(w) for w in host_weights]
     if len(weight_list) != len(models):
         msg = (
             f"models and weights must have the same length, "

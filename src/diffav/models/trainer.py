@@ -698,6 +698,7 @@ class TrajectoryTrainer:
         scene_context: jax.Array,
         key: jax.Array,
         road_edges: RoadEdges | None,
+        valid_mask: jax.Array | None = None,
     ) -> float:
         """Measure per-step FLOPs once via calibrax when profiling is enabled."""
         if not self.config.profile_flops:
@@ -710,14 +711,17 @@ class TrajectoryTrainer:
                 traj: jax.Array,
                 ctx: jax.Array,
                 step_key: jax.Array,
+                mask: jax.Array | None,
             ) -> jax.Array:
                 model, optimizer = nnx.merge(graphdef, module_state)
                 loss, _ = self.compute_train_step(
-                    model, optimizer, traj, ctx, step_key, 0, road_edges
+                    model, optimizer, traj, ctx, step_key, 0, road_edges, mask
                 )
                 return loss
 
-            result = FlopsCounter().count(pure_step, state, trajectories, scene_context, key)
+            result = FlopsCounter().count(
+                pure_step, state, trajectories, scene_context, key, valid_mask
+            )
             self._counters.flops_per_step = float(result.total_flops)
         return self._counters.flops_per_step
 
@@ -766,7 +770,7 @@ class TrajectoryTrainer:
             valid_mask,
         )
 
-        flops = self._measure_flops_if_due(trajectories, scene_context, key, road_edges)
+        flops = self._measure_flops_if_due(trajectories, scene_context, key, road_edges, valid_mask)
         return self._finalize_step(total_loss, aux, start, flops)
 
     def _finalize_step(
@@ -915,7 +919,7 @@ class TrajectoryTrainer:
                 sharded_mask,
             )
 
-        flops = self._measure_flops_if_due(trajectories, scene_context, key, road_edges)
+        flops = self._measure_flops_if_due(trajectories, scene_context, key, road_edges, valid_mask)
         return self._finalize_step(total_loss, aux, start, flops)
 
     def train_epoch(
