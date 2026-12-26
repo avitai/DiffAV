@@ -720,3 +720,58 @@ class TestRoundedBoxDistancesCore:
         assert bool(jnp.all(jnp.isfinite(grad_chunked)))
         assert bool(jnp.all(jnp.isfinite(grad_invalid)))
         np.testing.assert_array_equal(np.asarray(grad_invalid), np.zeros_like(pts))
+
+    def test_float16_sentinels_finite_under_debug_infs(self) -> None:
+        """float16 geometry avoids 1e10 -> inf sentinel overflow under debug_infs."""
+        from diffav.core.geometry import compute_rounded_box_distances
+
+        polylines_f16 = jnp.array(
+            [
+                [
+                    [0.0, 0.0, 0.0, 1.0],
+                    [10.0, 0.0, 0.0, 1.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ],
+                [
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ],
+            ],
+            dtype=jnp.float16,
+        )
+        pts_f16 = jnp.array([[5.0, 2.0, 0.0], [5.0, -3.0, 0.0]], dtype=jnp.float16)
+        centers_f16 = jnp.array([[0.0, 0.0], [5.0, 0.0]], dtype=jnp.float16)
+        headings_f16 = jnp.zeros((2,), dtype=jnp.float16)
+        dims_f16 = jnp.array([[4.0, 2.0], [4.0, 2.0]], dtype=jnp.float16)
+
+        with jax.debug_nans(True), jax.debug_infs(True):
+            dist_full = signed_distance_to_polylines(pts_f16, polylines_f16)
+            dist_chunked = signed_distance_to_polylines(pts_f16, polylines_f16, chunk_size=1)
+            dist_invalid = signed_distance_to_polylines(pts_f16, polylines_f16[1:])
+            box_single = compute_rounded_box_distances(
+                centers_f16[:1], headings_f16[:1], dims_f16[:1], jnp.array([True])
+            )
+            box_isolated = compute_rounded_box_distances(
+                centers_f16, headings_f16, dims_f16, jnp.array([True, False])
+            )
+
+        assert dist_full.dtype == jnp.float16 and bool(jnp.all(jnp.isfinite(dist_full)))
+        assert dist_chunked.dtype == jnp.float16 and bool(jnp.all(jnp.isfinite(dist_chunked)))
+        assert dist_invalid.dtype == jnp.float16 and bool(jnp.all(jnp.isfinite(dist_invalid)))
+        assert box_single.dtype == jnp.float16 and bool(jnp.all(jnp.isfinite(box_single)))
+        assert box_isolated.dtype == jnp.float16 and bool(jnp.all(jnp.isfinite(box_isolated)))
+
+    def test_mean_offroad_penalty_nan_mask_and_strict_promotion(self) -> None:
+        """NaN float mask entries are treated as invalid and strict float32 promotion passes."""
+        positions = jnp.array([[5.0, 5.0], [5.0, -5.0]], dtype=jnp.float32)
+        nan_mask = jnp.array([1.0, jnp.nan], dtype=jnp.float32)
+        bool_mask = jnp.array([True, False])
+        edges = _square_edges()
+
+        with jax.numpy_dtype_promotion("strict"):
+            pen_nan = mean_offroad_penalty(positions, edges, valid_mask=nan_mask)
+            pen_bool = mean_offroad_penalty(positions, edges, valid_mask=bool_mask)
+
+        assert float(pen_nan) == 0.0
+        assert float(pen_bool) == 0.0

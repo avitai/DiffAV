@@ -38,6 +38,7 @@ from diffav.core.constants import (
     WOD_HISTORY_STEPS,
 )
 from diffav.core.geometry import wrap_angle
+from diffav.core.masks import to_bool_mask
 
 
 def _get_ego_position(
@@ -230,9 +231,7 @@ class TemporalStackingOperator(OperatorModule):
         updates: dict[str, Any] = {}
         h = self._cfg.history_steps
 
-        history_step_valid = (
-            jnp.asarray(data[STATE_VALID])[:, :h] > 0 if STATE_VALID in data else None
-        )
+        history_step_valid = to_bool_mask(data[STATE_VALID])[:, :h] if STATE_VALID in data else None
         history_parts: list[jnp.ndarray] = []
         for field_name in self._cfg.feature_fields:
             arr = jnp.asarray(data[field_name])

@@ -2,7 +2,9 @@
 
 from diffav.core.config import (
     VALID_SPLITS,
+    validate_non_negative,
     validate_positive,
+    validate_positive_int,
     validate_transformer_fields,
 )
 from diffav.core.constants import (
@@ -35,7 +37,7 @@ from diffav.core.geometry import (
     stack_polylines,
     stack_polylines_fixed,
 )
-from diffav.core.masks import SceneMaskBundle
+from diffav.core.masks import SceneMaskBundle, to_bool_mask
 from diffav.core.scene import (
     AGENT_KINEMATIC_CHANNELS,
     AgentClass,
@@ -119,6 +121,7 @@ __all__ = [
     "ScenarioClock",
     "SceneMaskBundle",
     "STLFormula",
+    "to_bool_mask",
     "TrafficSignalBatch",
     "Until",
     "VectorMapBatch",
@@ -157,6 +160,8 @@ __all__ = [
     "SceneContext",
     "TrajectoryPrediction",
     "VALID_SPLITS",
+    "validate_non_negative",
     "validate_positive",
+    "validate_positive_int",
     "validate_transformer_fields",
 ]

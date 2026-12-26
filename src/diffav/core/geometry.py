@@ -8,6 +8,7 @@ safety boundary reward, and offroad evaluation — together with the
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -21,6 +22,14 @@ from diffav.core.constants import (
     EXTREMELY_LARGE_DISTANCE,
     ROAD_EDGE_Z_STRETCH,
 )
+from diffav.core.masks import to_bool_mask
+
+
+def _safe_large_distance(dtype: jnp.dtype, *, for_squared: bool = False) -> jax.Array:
+    """Return ``EXTREMELY_LARGE_DISTANCE`` clamped to a finite ceiling for ``dtype``."""
+    max_val = float(jnp.finfo(dtype).max)
+    limit = 0.5 * math.sqrt(max_val) if for_squared else 0.5 * max_val
+    return jnp.asarray(min(EXTREMELY_LARGE_DISTANCE, limit), dtype=dtype)
 
 
 def _dot_2d(a: jax.Array, b: jax.Array) -> jax.Array:
@@ -138,7 +147,7 @@ def _signed_distance_chunk(
     num_segments = polylines.shape[1] - 1
 
     # shape: (num_polylines, num_segments+1)
-    is_point_valid = polylines[:, :, 3].astype(bool)
+    is_point_valid = to_bool_mask(polylines[:, :, 3])
     # shape: (num_polylines, num_segments)
     is_segment_valid = is_point_valid[:, :-1] & is_point_valid[:, 1:]
 
@@ -165,7 +174,7 @@ def _signed_distance_chunk(
     flat = (num_points, num_polylines * num_segments)
     dist_sq_3d_flat = dist_sq_3d.reshape(flat)
     is_segment_valid_flat = is_segment_valid.reshape(num_polylines * num_segments)
-    large_dist = jnp.asarray(EXTREMELY_LARGE_DISTANCE, dtype=xyzs.dtype)
+    large_dist = _safe_large_distance(xyzs.dtype, for_squared=True)
     large_dist_sq = large_dist * large_dist
     masked_dist_sq_3d = jnp.where(
         is_segment_valid_flat[jnp.newaxis], dist_sq_3d_flat, large_dist_sq
@@ -302,7 +311,7 @@ def signed_distance_to_polylines(
     cyclic_chunks = is_polyline_cyclic.reshape(num_chunks, chunk_size)
 
     num_points = xyzs.shape[0]
-    large_dist = jnp.asarray(EXTREMELY_LARGE_DISTANCE, dtype=xyzs.dtype)
+    large_dist = _safe_large_distance(xyzs.dtype, for_squared=True)
     init = (
         jnp.zeros((num_points,), dtype=bool),
         jnp.full((num_points,), large_dist * large_dist, dtype=xyzs.dtype),
@@ -525,7 +534,7 @@ def mean_offroad_penalty(
     if valid_mask is None:
         signed = signed_distances_to_road_edges(positions, road_edges, chunk_size=chunk_size)
         return jnp.mean(jnp.maximum(signed, 0.0) ** 2)
-    mask = jnp.asarray(valid_mask, dtype=bool)
+    mask = to_bool_mask(valid_mask)
     safe_positions = jnp.where(mask[..., jnp.newaxis], positions, 0.0)
     signed = signed_distances_to_road_edges(safe_positions, road_edges, chunk_size=chunk_size)
     mask_flat = mask.reshape(-1)
@@ -904,7 +913,7 @@ def compute_rounded_box_distances(
     """
     num_agents = centers.shape[0]
     if num_agents < 2:
-        return jnp.full((num_agents,), EXTREMELY_LARGE_DISTANCE, dtype=centers.dtype)
+        return jnp.full((num_agents,), _safe_large_distance(centers.dtype), dtype=centers.dtype)
 
     signed = pairwise_rounded_box_distances(
         centers,
@@ -912,11 +921,11 @@ def compute_rounded_box_distances(
         box_dimensions,
         corner_rounding_factor=corner_rounding_factor,
     )
-    valid_bool = jnp.asarray(valid).astype(bool)
+    valid_bool = to_bool_mask(valid)
     pair_valid = (
         valid_bool[:, jnp.newaxis] & valid_bool[jnp.newaxis, :] & (~jnp.eye(num_agents, dtype=bool))
     )
-    masked = jnp.where(pair_valid, signed, EXTREMELY_LARGE_DISTANCE)
+    masked = jnp.where(pair_valid, signed, _safe_large_distance(signed.dtype))
     return jnp.min(masked, axis=1)
 
 

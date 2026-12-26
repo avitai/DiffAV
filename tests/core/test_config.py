@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import jax
+import jax.numpy as jnp
+import numpy as np
 import pytest
 
+import diffav.core as diffav_core
 from diffav.core.config import (
     VALID_SPLITS,
     validate_non_negative,
@@ -92,3 +96,33 @@ class TestValidSplits:
     def test_contains_canonical_splits(self) -> None:
         expected = frozenset({"train", "val", "test"})
         assert expected == VALID_SPLITS
+
+
+class TestCoreExportsAndMasks:
+    """Public core exports and strict-promotion mask coercion."""
+
+    def test_core_exports_validators_and_mask_helper(self) -> None:
+        assert diffav_core.validate_non_negative is validate_non_negative
+        assert diffav_core.validate_positive_int is validate_positive_int
+        assert "validate_non_negative" in diffav_core.__all__
+        assert "validate_positive_int" in diffav_core.__all__
+        assert "to_bool_mask" in diffav_core.__all__
+
+    def test_to_bool_mask_strict_promotion_and_nan_safety(self) -> None:
+        bool_mask = jnp.array([True, False, True])
+        float_mask = jnp.array([1.0, 0.0, -0.0, -1.0, jnp.nan, -jnp.inf], dtype=jnp.float32)
+        int_mask = jnp.array([2, 0, -1], dtype=jnp.int32)
+
+        with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True):
+            out_bool = diffav_core.to_bool_mask(bool_mask)
+            out_float = diffav_core.to_bool_mask(float_mask)
+            out_int = diffav_core.to_bool_mask(int_mask)
+
+        assert out_bool is bool_mask
+        np.testing.assert_array_equal(
+            np.asarray(out_float), np.array([True, False, False, False, False, False])
+        )
+        np.testing.assert_array_equal(np.asarray(out_int), np.array([True, False, False]))
+
+        with pytest.raises(TypeError, match="complex"):
+            diffav_core.to_bool_mask(jnp.array([1.0 + 0.0j]))

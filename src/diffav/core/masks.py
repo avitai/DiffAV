@@ -3,9 +3,38 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import jax
 import jax.numpy as jnp
+
+
+def to_bool_mask(mask: Any) -> jax.Array:
+    """Convert a boolean, integer, or real floating-point validity mask to ``jnp.bool_``.
+
+    Safe under ``jax.numpy_dtype_promotion("strict")`` and ``jax.debug_nans(True)``.
+    Treats positive values as ``True`` and ``0``, ``-0.0``, negative values,
+    ``-inf``, and ``NaN`` as ``False`` (avoiding ``jnp.asarray(jnp.nan, dtype=bool)
+    -> True``). Boolean JAX arrays pass through unchanged without copying.
+
+    Args:
+        mask: Validity mask array-like where ``True`` or positive entries denote
+            active positions.
+
+    Returns:
+        Boolean JAX array matching the shape of ``mask``.
+
+    Raises:
+        TypeError: If ``mask`` has a complex dtype.
+    """
+    arr = mask if isinstance(mask, jax.Array) else jnp.asarray(mask)
+    if arr.dtype == jnp.bool_:
+        return arr
+    if jnp.issubdtype(arr.dtype, jnp.complexfloating):
+        msg = f"to_bool_mask does not accept complex masks, got {arr.dtype}"
+        raise TypeError(msg)
+    zero = jnp.asarray(0.0 if jnp.issubdtype(arr.dtype, jnp.floating) else 0, dtype=arr.dtype)
+    return arr > zero
 
 
 @jax.tree_util.register_dataclass
@@ -70,12 +99,10 @@ class SceneMaskBundle:
         Returns:
             Populated :class:`SceneMaskBundle`.
         """
-        step_bool = jnp.asarray(step_valid).astype(bool)
+        step_bool = to_bool_mask(step_valid)
         agent_bool = jnp.any(step_bool, axis=-1)
-        eval_bool = None if evaluated_mask is None else jnp.asarray(evaluated_mask).astype(bool)
-        tok_bool = (
-            None if scene_token_valid is None else jnp.asarray(scene_token_valid).astype(bool)
-        )
+        eval_bool = None if evaluated_mask is None else to_bool_mask(evaluated_mask)
+        tok_bool = None if scene_token_valid is None else to_bool_mask(scene_token_valid)
         return cls(
             agent_valid=agent_bool,
             step_valid=step_bool,

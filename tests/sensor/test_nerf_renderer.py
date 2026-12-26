@@ -203,3 +203,32 @@ class TestRayGeometry:
     def test_fov_independent_of_resolution(self) -> None:
         """Doubling the image width must not change the field of view."""
         assert self._edge_ray_angle(32) == pytest.approx(self._edge_ray_angle(64), rel=1e-3)
+
+    def test_float16_render_finite_under_debug_infs(self) -> None:
+        """float16 far-plane delta stays finite under debug_infs and debug_nans."""
+        cfg = NeRFRendererConfig(
+            height=4,
+            width=4,
+            num_samples=4,
+            context_dim=8,
+            hidden_dim=16,
+            num_frequencies=2,
+        )
+        renderer = NeRFRenderer(cfg, rngs=nnx.Rngs(params=jax.random.key(0)))
+        graphdef, state = nnx.split(renderer)
+        f16_state = jax.tree.map(
+            lambda x: x.astype(jnp.float16) if jnp.issubdtype(x.dtype, jnp.floating) else x,
+            state,
+        )
+        renderer_f16 = nnx.merge(graphdef, f16_state)
+        pose_f16 = CameraPose(
+            position=jnp.zeros(3, dtype=jnp.float16),
+            rotation=jnp.eye(3, dtype=jnp.float16),
+        )
+        scene_f16 = jnp.ones((4, 8), dtype=jnp.float16)
+
+        with jax.debug_nans(True), jax.debug_infs(True):
+            out = renderer_f16.render_scene(scene_f16, pose_f16)
+
+        assert bool(jnp.all(jnp.isfinite(out.pixels)))
+        assert bool(jnp.all(jnp.isfinite(out.depth)))

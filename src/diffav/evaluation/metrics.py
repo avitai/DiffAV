@@ -23,6 +23,7 @@ from substrax.solver import nan_when_false
 
 from diffav.core.constants import WOSAC_2025_KINEMATIC_ENVELOPE
 from diffav.core.geometry import RoadEdges, signed_distances_to_road_edges
+from diffav.core.masks import to_bool_mask
 from diffav.physics.kinematics import compute_kinematic_features
 
 
@@ -50,7 +51,7 @@ def ade(pred: jax.Array, gt: jax.Array, valid: jax.Array) -> jax.Array:
     Returns:
         Scalar ADE value.
     """
-    valid_bool = jnp.asarray(valid) > 0
+    valid_bool = to_bool_mask(valid)
     safe_pred = jnp.where(valid_bool[:, jnp.newaxis], pred, 0.0)
     safe_gt = jnp.where(valid_bool[:, jnp.newaxis], gt, 0.0)
     dists = safe_norm(safe_pred - safe_gt, axis=-1)  # (T,)
@@ -91,8 +92,11 @@ def offroad_rate(
         rollouts[..., :2], road_edges, chunk_size=chunk_size
     ).reshape(num_rollouts, num_agents, num_steps)
     offroad = signed > 0.0
-    mask = jnp.broadcast_to(valid.astype(bool), offroad.shape)
-    return jnp.sum(offroad & mask) / jnp.maximum(jnp.sum(mask), 1.0)
+    mask = jnp.broadcast_to(to_bool_mask(valid), offroad.shape)
+    mask_f = mask.astype(signed.dtype)
+    return jnp.sum((offroad & mask).astype(signed.dtype)) / jnp.maximum(
+        jnp.sum(mask_f), jnp.asarray(1.0, dtype=signed.dtype)
+    )
 
 
 def fde(pred: jax.Array, gt: jax.Array, valid: jax.Array) -> jax.Array:
@@ -109,7 +113,7 @@ def fde(pred: jax.Array, gt: jax.Array, valid: jax.Array) -> jax.Array:
     Returns:
         Scalar FDE value. Returns 0.0 if no valid timesteps.
     """
-    valid_bool = jnp.asarray(valid) > 0
+    valid_bool = to_bool_mask(valid)
     num_steps = valid_bool.shape[0]
     last_t = (num_steps - 1) - jnp.argmax(valid_bool[::-1])
     has_valid = jnp.any(valid_bool)
@@ -172,7 +176,7 @@ def benchmark_min_ade(
     num_steps = gt.shape[0]
     stride = sample_interval if sample_interval <= num_steps else 1
     sub = jnp.arange(stride - 1, num_steps, stride)  # subsampled step indices
-    sub_valid_bool = jnp.asarray(valid[sub]) > 0  # (S,)
+    sub_valid_bool = to_bool_mask(valid[sub])  # (S,)
     safe_pred = jnp.where(sub_valid_bool[jnp.newaxis, :, jnp.newaxis], pred_k[:, sub, :], 0.0)
     safe_gt = jnp.where(sub_valid_bool[:, jnp.newaxis], gt[sub, :], 0.0)
     distances = safe_norm(safe_pred - safe_gt[jnp.newaxis], axis=-1)  # (K, S)

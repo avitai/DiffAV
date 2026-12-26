@@ -469,3 +469,25 @@ class TestBenchmarkMinAde:
 
         with pytest.raises(ValueError, match="measurement_steps"):
             benchmark_min_ade(pred, gt, valid, measurement_steps=())
+
+    def test_metrics_strict_float32_promotion_with_bool_masks(self) -> None:
+        """ADE, FDE, minADE/minFDE, benchmark_min_ade, and offroad_rate pass strict promotion."""
+        pred = jnp.ones((8, 2), dtype=jnp.float32)
+        gt = jnp.zeros((8, 2), dtype=jnp.float32)
+        valid = jnp.array([True, True, True, True, True, True, False, False])
+        pred_k = jnp.stack([pred, pred * 0.5])
+        rollouts = jnp.zeros((1, 2, 3, 4), dtype=jnp.float32)
+        rollout_valid = jnp.ones((2, 3), dtype=bool)
+        edges = _square_edges()
+
+        with jax.numpy_dtype_promotion("strict"):
+            out_ade = ade(pred, gt, valid)
+            out_fde = fde(pred, gt, valid)
+            out_min_ade = min_ade(pred_k, gt, valid)
+            out_min_fde = min_fde(pred_k, gt, valid)
+            out_bench = benchmark_min_ade(pred_k, gt, valid)
+            out_offroad = offroad_rate(rollouts, edges, rollout_valid)
+
+        for val in (out_ade, out_fde, out_min_ade, out_min_fde, out_bench, out_offroad):
+            assert val.dtype == jnp.float32
+            assert bool(jnp.isfinite(val))

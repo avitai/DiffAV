@@ -24,6 +24,8 @@ import jax.numpy as jnp
 import numpy as np
 from substrax.math import safe_hypot
 
+from diffav.core.masks import to_bool_mask
+
 
 # Sentinel written into trajectory/current channels at padded (invalid)
 # agent-step positions. Chosen to be an obviously out-of-range coordinate so
@@ -250,7 +252,7 @@ def prepare_padded_scene_jax(
 
     current_step = history_steps - 1
     end_step = history_steps + future_steps
-    valid_all = jnp.asarray(raw["state/all/valid"]) > 0
+    valid_all = to_bool_mask(raw["state/all/valid"])
     num_raw = valid_all.shape[0]
     valid_future = valid_all[:, history_steps:end_step]
     valid_counts = jnp.sum(valid_future.astype(jnp.int32), axis=1)

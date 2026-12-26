@@ -656,11 +656,16 @@ class TestMapCrossAttention:
         )
         flow_model = TrajectoryFlowModel(flow_cfg, rngs=nnx.Rngs(params=jax.random.key(12)))
 
+        bool_valid_mask = jnp.ones((_AGENTS, _STEPS), dtype=bool)
         with jax.numpy_dtype_promotion("strict"):
             bb_out = backbone(traj, t, ctx, scene_tokens=tokens, scene_token_valid=valid)
-            diff_loss = diff_model.compute_loss(traj, ctx, key=jax.random.key(1))
+            diff_loss = diff_model.compute_loss(
+                traj, ctx, key=jax.random.key(1), valid_mask=bool_valid_mask
+            )
             diff_sample = diff_model.sample(ctx, key=jax.random.key(2))
-            flow_loss, _ = flow_model.compute_loss(traj, ctx, key=jax.random.key(3))
+            flow_loss, _ = flow_model.compute_loss(
+                traj, ctx, key=jax.random.key(3), valid_mask=bool_valid_mask
+            )
             flow_sample = flow_model.sample(ctx, key=jax.random.key(4))
 
         assert bb_out.dtype == jnp.float32 and bool(jnp.all(jnp.isfinite(bb_out)))
