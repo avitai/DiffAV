@@ -102,6 +102,8 @@ class DpoAblationConfig:
             penalized for crowding a non-victim agent.
         softmin_temperature: Temperature of the reward's soft-min over time.
         offroad_chunk_size: Polyline-chunk size bounding road-edge memory.
+        num_sampling_steps: Optional strided DDIM step count (``None`` = DDPM).
+        ddim_eta: DDIM stochasticity in ``[0, 1]`` (``0.0`` = deterministic ODE).
         max_agents: Agent slots per scene.
         future_steps: Predicted horizon (matches the checkpoint).
         seed: Base random seed.
@@ -126,6 +128,8 @@ class DpoAblationConfig:
     other_collision_margin: float = 2.0
     softmin_temperature: float = 1.0
     offroad_chunk_size: int = 8
+    num_sampling_steps: int | None = None
+    ddim_eta: float = 0.0
     max_agents: int = 32
     future_steps: int = 80
     seed: int = 0
@@ -242,6 +246,8 @@ def _build_preference_batch(
             config=reward_config,
             feasibility_threshold=config.feasibility_threshold,
             key=jax.random.fold_in(key, index),
+            num_sampling_steps=config.num_sampling_steps,
+            ddim_eta=config.ddim_eta,
         )
         if pairs is None:
             logger.info("scene %d: no feasible preference pair; skipping", index)
@@ -266,7 +272,12 @@ def _measure(
     for index, (scene, adversary_index, victim_index) in enumerate(prepared):
         scene_key = jax.random.fold_in(key, index)
         rollouts = sample_scene_candidates(
-            model, scene, num_candidates=config.num_rollouts, key=scene_key
+            model,
+            scene,
+            num_candidates=config.num_rollouts,
+            key=scene_key,
+            num_sampling_steps=config.num_sampling_steps,
+            ddim_eta=config.ddim_eta,
         )
         victim.append(victim_min_distance(rollouts, adversary_index, victim_index))
         offroad.append(adversary_offroad_fraction(rollouts, adversary_index, scene))
@@ -279,6 +290,8 @@ def _measure(
                 scene,
                 num_rollouts=config.num_rollouts,
                 key=jax.random.fold_in(scene_key, 7),
+                num_sampling_steps=config.num_sampling_steps,
+                ddim_eta=config.ddim_eta,
             )
         )
     return SceneMeasurement(
@@ -574,9 +587,11 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entry point for the frozen-vs-learnable DPO ablation."""
     logging.basicConfig(level=logging.INFO, format="%(message)s", force=True)
     parser = argparse.ArgumentParser(description="Frozen-vs-learnable DPO ablation on real WOD.")
-    parser.add_argument("--checkpoint-dir", default="checkpoints/wod-physics-tier0")
+    parser.add_argument("--checkpoint-dir", default="checkpoints/wod-physics-v4")
     parser.add_argument("--num-scenes", type=int, default=6)
     parser.add_argument("--num-dpo-steps", type=int, default=5)
+    parser.add_argument("--sampling-steps", type=int, default=None)
+    parser.add_argument("--ddim-eta", type=float, default=0.0)
     parser.add_argument(
         "--num-holdout-scenes",
         type=int,
@@ -650,6 +665,8 @@ def main(argv: list[str] | None = None) -> int:
         num_pairs_per_scene=args.num_pairs_per_scene,
         num_samples=args.num_samples,
         scene_microbatch=args.scene_microbatch,
+        num_sampling_steps=args.sampling_steps,
+        ddim_eta=args.ddim_eta,
     )
     run_dpo_ablation(config, Path(args.output_dir))
     return 0

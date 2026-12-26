@@ -76,6 +76,8 @@ class GuidanceDemoConfig:
             large penalty gradient from driving the sample off-distribution.
         offroad_chunk_size: Polyline-chunk size bounding the WOSAC/feasibility
             road-edge memory.
+        num_sampling_steps: Optional strided DDIM step count (``None`` = DDPM).
+        ddim_eta: DDIM stochasticity in ``[0, 1]`` (``0.0`` = deterministic ODE).
         max_agents: Agent slots per scene.
         future_steps: Predicted horizon (matches the checkpoint).
         seed: Base random seed.
@@ -90,6 +92,8 @@ class GuidanceDemoConfig:
     other_collision_margin: float = 2.0
     guidance_grad_clip: float = 1.0
     offroad_chunk_size: int = 8
+    num_sampling_steps: int | None = None
+    ddim_eta: float = 0.0
     max_agents: int = 32
     future_steps: int = 80
     seed: int = 0
@@ -150,6 +154,8 @@ def _score_scene_at_scale(
         num_candidates=config.num_rollouts,
         guidance=guidance,
         key=key,
+        num_sampling_steps=config.num_sampling_steps,
+        ddim_eta=config.ddim_eta,
     )
     return (
         victim_min_distance(rollouts, adversary_index, victim_index),
@@ -286,10 +292,12 @@ def main(argv: list[str] | None = None) -> int:
     # basicConfig would be a no-op and drop the per-scene progress lines.
     logging.basicConfig(level=logging.INFO, format="%(message)s", force=True)
     parser = argparse.ArgumentParser(description="Adversarial guidance steering on real WOD.")
-    parser.add_argument("--checkpoint-dir", default="checkpoints/wod-physics-tier0")
+    parser.add_argument("--checkpoint-dir", default="checkpoints/wod-physics-v4")
     parser.add_argument("--num-scenes", type=int, default=8)
     parser.add_argument("--num-rollouts", type=int, default=8)
     parser.add_argument("--guidance-scales", type=float, nargs="+", default=[1.0, 5.0])
+    parser.add_argument("--sampling-steps", type=int, default=None)
+    parser.add_argument("--ddim-eta", type=float, default=0.0)
     parser.add_argument("--output-dir", default="temp/steering")
     args = parser.parse_args(argv)
 
@@ -298,6 +306,8 @@ def main(argv: list[str] | None = None) -> int:
         num_scenes=args.num_scenes,
         num_rollouts=args.num_rollouts,
         guidance_scales=tuple(args.guidance_scales),
+        num_sampling_steps=args.sampling_steps,
+        ddim_eta=args.ddim_eta,
     )
     run_guidance_demo(config, Path(args.output_dir))
     return 0
