@@ -255,6 +255,11 @@ name = "Evaluation layer depends only on core and physics"
 source_modules = ["diffav.evaluation"]
 type = "forbidden"
 
+[[tool.importlinter.contracts]]
+ancestors = ["diffav"]
+name = "Sibling packages under diffav have no import cycles"
+type = "acyclic_siblings"
+
 [tool.interrogate]
 exclude = [".venv", "benchmarks", "deploy", "examples", "scripts", "site", "tests"]
 fail-under = 95
