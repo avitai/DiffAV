@@ -117,12 +117,14 @@ def map_zeroed_scene(scene: ValidationScene) -> ValidationScene:
     return replace(scene, scene=zeroed)
 
 
-def map_sensitivity(
+def map_sensitivity(  # noqa: PLR0913
     model: MapConditionedTrajectoryModel,
     scene: ValidationScene,
     *,
     num_rollouts: int,
     key: jax.Array,
+    num_sampling_steps: int | None = None,
+    ddim_eta: float = 0.0,
 ) -> float:
     """Divergence between normal and map-zeroed rollouts — the map-integrity guard.
 
@@ -137,13 +139,28 @@ def map_sensitivity(
         scene: The validation scene.
         num_rollouts: Rollouts to average over.
         key: JAX random key (shared across both scenes so only the map differs).
+        num_sampling_steps: Optional strided DDIM step count; ``None`` uses the
+            full DDPM reverse schedule.
+        ddim_eta: DDIM stochasticity in ``[0, 1]`` (``0.0`` = deterministic ODE).
 
     Returns:
         Mean per-position displacement (m) between normal and map-zeroed rollouts.
     """
-    normal = sample_scene_candidates(model, scene, num_candidates=num_rollouts, key=key)
+    normal = sample_scene_candidates(
+        model,
+        scene,
+        num_candidates=num_rollouts,
+        key=key,
+        num_sampling_steps=num_sampling_steps,
+        ddim_eta=ddim_eta,
+    )
     zeroed = sample_scene_candidates(
-        model, map_zeroed_scene(scene), num_candidates=num_rollouts, key=key
+        model,
+        map_zeroed_scene(scene),
+        num_candidates=num_rollouts,
+        key=key,
+        num_sampling_steps=num_sampling_steps,
+        ddim_eta=ddim_eta,
     )
     displacement = safe_norm(normal[..., :2] - zeroed[..., :2], axis=-1)
     return float(jnp.mean(displacement))

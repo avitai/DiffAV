@@ -11,6 +11,7 @@ the ``api`` layer.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from functools import partial
@@ -21,6 +22,7 @@ import jax.numpy as jnp
 from flax import nnx
 from substrax.solver import nan_when_false
 
+from diffav.core.config import validate_positive_int
 from diffav.core.geometry import RoadEdges
 from diffav.core.types import TrajectoryPrediction
 from diffav.evaluation.clustering import select_representative_modes
@@ -89,11 +91,25 @@ class ValidationEvalConfig:
             best-of-K. ``None`` (default) scores all rollouts.
         offroad_chunk_size: Polyline-chunk size bounding the off-road distance
             memory (see :func:`~diffav.evaluation.metrics.offroad_rate`).
+        num_sampling_steps: Optional strided DDIM step count; ``None`` runs the
+            full DDPM reverse schedule.
+        ddim_eta: DDIM stochasticity in ``[0, 1]`` (``0.0`` uses the
+            deterministic probability-flow ODE fast path).
     """
 
     num_rollouts: int = 6
     num_modes: int | None = None
     offroad_chunk_size: int | None = 8
+    num_sampling_steps: int | None = None
+    ddim_eta: float = 0.0
+
+    def __post_init__(self) -> None:
+        """Validate sampling step count and DDIM stochasticity bounds."""
+        if self.num_sampling_steps is not None:
+            validate_positive_int("num_sampling_steps", self.num_sampling_steps)
+        if not (math.isfinite(self.ddim_eta) and 0.0 <= self.ddim_eta <= 1.0):
+            msg = f"ddim_eta must be in [0, 1], got {self.ddim_eta}"
+            raise ValueError(msg)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -233,13 +249,16 @@ def _jit_score_batched_scenes(
     return jnp.stack([mean_min_ade, jnp.mean(offroads), jnp.mean(kinematics)])
 
 
-@nnx.jit
-def _jit_sample_scene_rollouts(
+@partial(nnx.jit, static_argnames=("num_sampling_steps", "ddim_eta"))
+def _jit_sample_scene_rollouts(  # noqa: PLR0913
     model: Any,
     one_scene: Mapping[str, Any],
     rows: jax.Array,
     pose: jax.Array,
     rollout_keys: jax.Array,
+    *,
+    num_sampling_steps: int | None = None,
+    ddim_eta: float = 0.0,
 ) -> jax.Array:
     """Encode one scene once and vmap K rollouts under a single compiled XLA graph."""
     anchor, scene_tokens, scene_token_valid = model.encode_conditioning(
@@ -253,18 +272,23 @@ def _jit_sample_scene_rollouts(
                 scene_token_valid,
                 reference_pose=pose,
                 key=rollout_key,
+                num_sampling_steps=num_sampling_steps,
+                ddim_eta=ddim_eta,
             ).trajectories
         )
     )(rollout_keys)
 
 
-@nnx.jit
-def _jit_sample_batched_rollouts(
+@partial(nnx.jit, static_argnames=("num_sampling_steps", "ddim_eta"))
+def _jit_sample_batched_rollouts(  # noqa: PLR0913
     model: Any,
     scene_batch: Mapping[str, Any],
     agent_rows: jax.Array,
     reference_pose: jax.Array,
     keys: jax.Array,
+    *,
+    num_sampling_steps: int | None = None,
+    ddim_eta: float = 0.0,
 ) -> jax.Array:
     """Encode each scene in a batch once and sample K rollouts per scene under JIT."""
 
@@ -286,6 +310,8 @@ def _jit_sample_batched_rollouts(
                     scene_token_valid,
                     reference_pose=pose,
                     key=rollout_key,
+                    num_sampling_steps=num_sampling_steps,
+                    ddim_eta=ddim_eta,
                 ).trajectories
             )
         )(rollout_keys)
@@ -302,16 +328,27 @@ def _supports_shared_conditioning(model: object) -> bool:
     )
 
 
-def _sample_batched_rollouts(
+def _sample_batched_rollouts(  # noqa: PLR0913
     model: MapConditionedSampler,
     scene_batch: Mapping[str, Any],
     agent_rows: jax.Array,
     reference_pose: jax.Array,
     keys: jax.Array,
+    *,
+    num_sampling_steps: int | None = None,
+    ddim_eta: float = 0.0,
 ) -> jax.Array:
     """Sample K rollouts per scene via compiled single-encode path or fallback sampler."""
     if _supports_shared_conditioning(model):
-        return _jit_sample_batched_rollouts(model, scene_batch, agent_rows, reference_pose, keys)
+        return _jit_sample_batched_rollouts(
+            model,
+            scene_batch,
+            agent_rows,
+            reference_pose,
+            keys,
+            num_sampling_steps=num_sampling_steps,
+            ddim_eta=ddim_eta,
+        )
 
     def sample_scene(
         one_scene: Mapping[str, Any],
@@ -361,7 +398,13 @@ class MapConditionedEvaluator:
         keys = jax.random.split(key, self._config.num_rollouts)
         if _supports_shared_conditioning(model):
             rollouts = _jit_sample_scene_rollouts(
-                model, scene.scene, scene.agent_rows, scene.reference_pose, keys
+                model,
+                scene.scene,
+                scene.agent_rows,
+                scene.reference_pose,
+                keys,
+                num_sampling_steps=self._config.num_sampling_steps,
+                ddim_eta=self._config.ddim_eta,
             )
         else:
             rollouts = jax.vmap(
@@ -431,7 +474,15 @@ class MapConditionedEvaluator:
         num_rollouts = self._config.num_rollouts
         keys = jax.random.split(key, num_scenes * num_rollouts).reshape(num_scenes, num_rollouts)
 
-        rollouts = _sample_batched_rollouts(model, scene_batch, agent_rows, reference_pose, keys)
+        rollouts = _sample_batched_rollouts(
+            model,
+            scene_batch,
+            agent_rows,
+            reference_pose,
+            keys,
+            num_sampling_steps=self._config.num_sampling_steps,
+            ddim_eta=self._config.ddim_eta,
+        )
         means = jax.device_get(
             _jit_score_batched_scenes(
                 rollouts,

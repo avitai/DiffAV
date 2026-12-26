@@ -33,8 +33,8 @@ from diffav.evaluation.map_conditioned_evaluator import ValidationScene
 from diffav.models.trajectory_diffusion import GuidanceSpec
 
 
-@nnx.jit
-def _jit_sample_candidates(
+@partial(nnx.jit, static_argnames=("num_sampling_steps", "ddim_eta"))
+def _jit_sample_candidates(  # noqa: PLR0913
     model: MapConditionedTrajectoryModel,
     scene: dict[str, jax.Array],
     agent_rows: jax.Array,
@@ -42,6 +42,8 @@ def _jit_sample_candidates(
     keys: jax.Array,
     *,
     guidance: GuidanceSpec | None = None,
+    num_sampling_steps: int | None = None,
+    ddim_eta: float = 0.0,
 ) -> jax.Array:
     """Encode a scene once and draw K candidates under one cached compiled graph."""
     anchor, scene_tokens, scene_token_valid = model.encode_conditioning(
@@ -57,6 +59,8 @@ def _jit_sample_candidates(
                     reference_pose=reference_pose,
                     key=sample_key,
                     guidance=guidance,
+                    num_sampling_steps=num_sampling_steps,
+                    ddim_eta=ddim_eta,
                 ).trajectories
             )
         )(keys)
@@ -102,13 +106,15 @@ def _jit_score_scene_candidates(
     return rewards, feasible, offroad_fraction
 
 
-def sample_scene_candidates(
+def sample_scene_candidates(  # noqa: PLR0913
     model: MapConditionedTrajectoryModel,
     scene: ValidationScene,
     *,
     num_candidates: int,
     guidance: GuidanceSpec | None = None,
     key: jax.Array,
+    num_sampling_steps: int | None = None,
+    ddim_eta: float = 0.0,
 ) -> jax.Array:
     """Draw a pool of full-scene rollouts from the map-conditioned diffuser.
 
@@ -124,6 +130,9 @@ def sample_scene_candidates(
         num_candidates: Candidates to draw (at least 2).
         guidance: Optional test-time x̂₀ guidance forwarded to the sampler.
         key: JAX random key.
+        num_sampling_steps: Optional strided DDIM step count; ``None`` uses the
+            full DDPM reverse schedule.
+        ddim_eta: DDIM stochasticity in ``[0, 1]`` (``0.0`` = deterministic ODE).
 
     Returns:
         World-frame candidates, shape ``(num_candidates, num_agents,
@@ -143,6 +152,8 @@ def sample_scene_candidates(
         scene.reference_pose,
         keys,
         guidance=guidance,
+        num_sampling_steps=num_sampling_steps,
+        ddim_eta=ddim_eta,
     )
 
 
@@ -195,7 +206,7 @@ def score_scene_candidates(
     )
 
 
-def build_scene_pairs(
+def build_scene_pairs(  # noqa: PLR0913
     model: MapConditionedTrajectoryModel,
     scene: ValidationScene,
     *,
@@ -207,6 +218,8 @@ def build_scene_pairs(
     config: AdversarialRewardConfig,
     feasibility_threshold: float = 0.0,
     key: jax.Array,
+    num_sampling_steps: int | None = None,
+    ddim_eta: float = 0.0,
 ) -> tuple[jax.Array, jax.Array, jax.Array] | None:
     """Sample, score and pair adversarial candidates for one scene.
 
@@ -228,6 +241,9 @@ def build_scene_pairs(
         config: Adversarial reward weights.
         feasibility_threshold: Maximum allowed adversary off-road fraction.
         key: JAX random key (split for sampling and pairing).
+        num_sampling_steps: Optional strided DDIM step count; ``None`` uses the
+            full DDPM reverse schedule.
+        ddim_eta: DDIM stochasticity in ``[0, 1]`` (``0.0`` = deterministic ODE).
 
     Returns:
         Tuple of (chosen ``(num_pairs, A, T, 4)``, rejected same shape, margins
@@ -236,7 +252,12 @@ def build_scene_pairs(
     """
     sample_key, pair_key = jax.random.split(key)
     candidates = sample_scene_candidates(
-        model, scene, num_candidates=num_candidates, key=sample_key
+        model,
+        scene,
+        num_candidates=num_candidates,
+        key=sample_key,
+        num_sampling_steps=num_sampling_steps,
+        ddim_eta=ddim_eta,
     )
     pool = score_scene_candidates(
         candidates,
