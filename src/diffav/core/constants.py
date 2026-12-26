@@ -317,6 +317,13 @@ ROADGRAPH_TYPE = "roadgraph_samples/type"
 ROADGRAPH_ID = "roadgraph_samples/id"
 ROADGRAPH_VALID = "roadgraph_samples/valid"
 
+# Traffic-light states (past/current/future aggregated into traffic_light_state/all/*)
+TRAFFIC_LIGHT_ID = "traffic_light_state/all/id"
+TRAFFIC_LIGHT_STATE = "traffic_light_state/all/state"
+TRAFFIC_LIGHT_VALID = "traffic_light_state/all/valid"
+TRAFFIC_LIGHT_X = "traffic_light_state/all/x"
+TRAFFIC_LIGHT_Y = "traffic_light_state/all/y"
+
 # Sensor modalities (absent from WOD Motion; present in sensor datasets)
 LIDAR_POINTS = "lidar/points"
 CAMERA_IMAGES = "camera/images"
@@ -326,11 +333,13 @@ STACKED_HISTORY = "stacked_history"
 AGENT_EMBEDDING = "agent_emb"
 MAP_EMBEDDING = "map_emb"
 EGO_EMBEDDING = "ego_emb"
+TRAFFIC_LIGHT_EMBEDDING = "traffic_light_emb"
 LIDAR_EMBEDDING = "lidar_emb"
 CAMERA_EMBEDDING = "camera_emb"
 SCENE_EMBEDDING = "scene_embedding"
 SCENE_CONTEXT = "scene_context"
 SCENE_TOKEN_VALID = "scene_token_valid"  # noqa: S105
+SCENE_TOKEN_POSE = "scene_token_pose"  # noqa: S105
 
 # Per-token validity each modality writes alongside its embedding, so fusion
 # can mark padded tokens (invalid agents, empty polyline slots) for exclusion
@@ -338,8 +347,17 @@ SCENE_TOKEN_VALID = "scene_token_valid"  # noqa: S105
 AGENT_TOKEN_VALID = "agent_token_valid"  # noqa: S105
 MAP_TOKEN_VALID = "map_token_valid"  # noqa: S105
 EGO_TOKEN_VALID = "ego_token_valid"  # noqa: S105
+TRAFFIC_LIGHT_TOKEN_VALID = "traffic_light_token_valid"  # noqa: S105
 LIDAR_TOKEN_VALID = "lidar_token_valid"  # noqa: S105
 CAMERA_TOKEN_VALID = "camera_token_valid"  # noqa: S105
+
+# Per-token SE(2) reference pose [x, y, heading] for pairwise relative attention bias.
+AGENT_TOKEN_POSE = "agent_token_pose"  # noqa: S105
+MAP_TOKEN_POSE = "map_token_pose"  # noqa: S105
+EGO_TOKEN_POSE = "ego_token_pose"  # noqa: S105
+TRAFFIC_LIGHT_TOKEN_POSE = "traffic_light_token_pose"  # noqa: S105
+LIDAR_TOKEN_POSE = "lidar_token_pose"  # noqa: S105
+CAMERA_TOKEN_POSE = "camera_token_pose"  # noqa: S105
 
 # Keys the ego-frame preprocessing backbone reads; every state-derived
 # modality (agent, ego, map) depends on them.
@@ -365,11 +383,23 @@ ROADGRAPH_KEYS = frozenset(
     }
 )
 
+# Traffic-light keys consumed by TrafficLightEncoder when present.
+TRAFFIC_LIGHT_KEYS = frozenset(
+    {
+        TRAFFIC_LIGHT_ID,
+        TRAFFIC_LIGHT_STATE,
+        TRAFFIC_LIGHT_VALID,
+        TRAFFIC_LIGHT_X,
+        TRAFFIC_LIGHT_Y,
+    }
+)
+
 # Embedding key each modality contributes to fusion, in token order.
 MODALITY_EMBEDDING_KEYS: dict[Modality, str] = {
     Modality.AGENT: AGENT_EMBEDDING,
     Modality.MAP: MAP_EMBEDDING,
     Modality.EGO: EGO_EMBEDDING,
+    Modality.TRAFFIC_LIGHT: TRAFFIC_LIGHT_EMBEDDING,
     Modality.LIDAR: LIDAR_EMBEDDING,
     Modality.CAMERA: CAMERA_EMBEDDING,
 }
@@ -379,8 +409,19 @@ MODALITY_TOKEN_VALID_KEYS: dict[Modality, str] = {
     Modality.AGENT: AGENT_TOKEN_VALID,
     Modality.MAP: MAP_TOKEN_VALID,
     Modality.EGO: EGO_TOKEN_VALID,
+    Modality.TRAFFIC_LIGHT: TRAFFIC_LIGHT_TOKEN_VALID,
     Modality.LIDAR: LIDAR_TOKEN_VALID,
     Modality.CAMERA: CAMERA_TOKEN_VALID,
+}
+
+# Per-token SE(2) pose key each modality may contribute to fusion, in token order.
+MODALITY_TOKEN_POSE_KEYS: dict[Modality, str] = {
+    Modality.AGENT: AGENT_TOKEN_POSE,
+    Modality.MAP: MAP_TOKEN_POSE,
+    Modality.EGO: EGO_TOKEN_POSE,
+    Modality.TRAFFIC_LIGHT: TRAFFIC_LIGHT_TOKEN_POSE,
+    Modality.LIDAR: LIDAR_TOKEN_POSE,
+    Modality.CAMERA: CAMERA_TOKEN_POSE,
 }
 
 

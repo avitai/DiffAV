@@ -35,6 +35,7 @@ from diffav.core.constants import (
     STATE_VALID,
     STATE_X,
     STATE_Y,
+    TRAFFIC_LIGHT_KEYS,
     WOD_HISTORY_STEPS,
 )
 from diffav.core.types import FusionStrategy, Modality, ModalityMode
@@ -51,6 +52,8 @@ from diffav.data.encoders import (
     MapEncoderConfig,
     SceneFusionConfig,
     SceneFusionOperator,
+    TrafficLightEncoder,
+    TrafficLightEncoderConfig,
 )
 from diffav.data.operators import (
     AgentNormalizationConfig,
@@ -82,6 +85,8 @@ def required_keys_for(
             return STATE_BACKBONE_KEYS | set(feature_fields)
         case Modality.MAP:
             return STATE_BACKBONE_KEYS | ROADGRAPH_KEYS
+        case Modality.TRAFFIC_LIGHT:
+            return STATE_BACKBONE_KEYS | TRAFFIC_LIGHT_KEYS
         case Modality.LIDAR:
             return frozenset({LIDAR_POINTS})
         case Modality.CAMERA:
@@ -96,6 +101,7 @@ class ModalitySelectionConfig:
         agent: Negotiation mode for the agent encoder.
         map: Negotiation mode for the map encoder.
         ego: Negotiation mode for the ego encoder.
+        traffic_light: Negotiation mode for the traffic-light encoder.
         lidar: Negotiation mode for the LiDAR encoder.
         camera: Negotiation mode for the camera encoder.
     """
@@ -103,6 +109,7 @@ class ModalitySelectionConfig:
     agent: ModalityMode = ModalityMode.AUTO
     map: ModalityMode = ModalityMode.AUTO
     ego: ModalityMode = ModalityMode.AUTO
+    traffic_light: ModalityMode = ModalityMode.AUTO
     lidar: ModalityMode = ModalityMode.AUTO
     camera: ModalityMode = ModalityMode.AUTO
 
@@ -117,6 +124,7 @@ class ModalitySelectionConfig:
             Modality.AGENT: self.agent,
             Modality.MAP: self.map,
             Modality.EGO: self.ego,
+            Modality.TRAFFIC_LIGHT: self.traffic_light,
             Modality.LIDAR: self.lidar,
             Modality.CAMERA: self.camera,
         }
@@ -124,16 +132,18 @@ class ModalitySelectionConfig:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ModalityBudgetConfig:
-    """Spatial and token capacity limits for map and LiDAR tokenization.
+    """Spatial and token capacity limits for map, signal, and LiDAR tokenization.
 
     Attributes:
         crop_radius: Map cropping radius in meters.
         max_polylines: Fixed polyline count for MapEncoder.
+        max_traffic_lights: Fixed signal-slot count for TrafficLightEncoder.
         num_lidar_points: LiDAR subsampling target count.
     """
 
     crop_radius: float = 150.0
     max_polylines: int = 256
+    max_traffic_lights: int = 16
     num_lidar_points: int = 1024
 
 
@@ -225,7 +235,7 @@ def _build_preprocessing_operators(
     """Build the preprocessing operators the active modalities need."""
     current_step = config.history_steps - 1
     operators: list[OperatorModule] = []
-    if {Modality.AGENT, Modality.MAP, Modality.EGO} & set(active):
+    if {Modality.AGENT, Modality.MAP, Modality.EGO, Modality.TRAFFIC_LIGHT} & set(active):
         operators.append(
             AgentNormalizationOperator(
                 AgentNormalizationConfig(current_step_idx=current_step),
@@ -288,6 +298,16 @@ def _build_encoder(
                 EgoEncoderConfig(
                     embed_dim=config.embed_dim,
                     mlp_hidden=mlp_hidden,
+                ),
+                rngs=rngs,
+            )
+        case Modality.TRAFFIC_LIGHT:
+            return TrafficLightEncoder(
+                TrafficLightEncoderConfig(
+                    embed_dim=config.embed_dim,
+                    max_signals=config.budgets.max_traffic_lights,
+                    current_step_idx=config.history_steps - 1,
+                    dropout_rate=config.dropout_rate,
                 ),
                 rngs=rngs,
             )

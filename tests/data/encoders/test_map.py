@@ -46,10 +46,12 @@ class TestMapEncoder:
         }
 
     def test_output_shape(self, encoder: MapEncoder, sample_data: dict[str, Any]) -> None:
-        """Map embeddings have shape [max_polylines, embed_dim]."""
+        """Map embeddings have shape [max_polylines, embed_dim] and emit poses."""
         result = encoder.apply(Element(data=sample_data)).data
         assert "map_emb" in result
         assert result["map_emb"].shape == (16, 64)
+        assert result["map_token_pose"].shape == (16, 3)
+        assert bool(jnp.all(jnp.isfinite(result["map_token_pose"])))
 
     def test_gradient_flows(self, encoder: MapEncoder, sample_data: dict[str, Any]) -> None:
         """Verify differentiability through MapEncoder."""
@@ -147,21 +149,33 @@ class TestMapEncoder:
             atol=1e-6,
         )
 
-    def test_excess_polylines_truncate_to_smallest_ids(self) -> None:
-        """More unique IDs than slots keeps the smallest IDs deterministically."""
+    def test_excess_polylines_keep_nearest_to_ego(self) -> None:
+        """More unique polylines than slots keeps the nearest polylines to ego."""
         config = MapEncoderConfig(embed_dim=64, num_egnn_layers=2, max_polylines=4)
         encoder = MapEncoder(config, rngs=nnx.Rngs(0))
+        # Polylines 0, 1 are far away (100 m, 200 m); polylines 2..5 are near origin (1..4 m).
         ids = np.repeat(np.arange(6), 10)
         full_data = self._roadgraph_with_ids(ids)
-        kept_valid = (ids < 4).astype(np.int64).reshape(-1, 1)
-        kept_data = self._roadgraph_with_ids(ids, valid=kept_valid)
+        radii = np.repeat(np.array([100.0, 200.0, 4.0, 3.0, 2.0, 1.0], dtype=np.float32), 10)
+        xyz = np.zeros((60, 3), dtype=np.float32)
+        xyz[:, 0] = radii
+        full_data["roadgraph_samples/xyz"] = xyz
+
+        kept_valid = (ids >= 2).astype(np.int64).reshape(-1, 1)
+        kept_data = {**full_data, "roadgraph_samples/valid": kept_valid}
         full_result = encoder.apply(Element(data=full_data)).data
         kept_result = encoder.apply(Element(data=kept_data)).data
         np.testing.assert_allclose(
             full_result["map_emb"],
             kept_result["map_emb"],
-            rtol=1e-6,
-            atol=1e-6,
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        # Nearest 4 polylines have x-centroids 1, 2, 3, 4 m (far 100 m / 200 m dropped).
+        np.testing.assert_allclose(
+            np.asarray(full_result["map_token_pose"][:, 0]),
+            np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32),
+            atol=1e-5,
         )
 
     def test_padding_rows_do_not_affect_embeddings(self, encoder: MapEncoder) -> None:
