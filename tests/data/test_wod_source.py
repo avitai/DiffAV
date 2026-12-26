@@ -836,3 +836,36 @@ class TestWODSourceDataraxMaterialization:
         )
         assert isinstance(disk_source, StreamingDiskSource)
         assert len(disk_source) == 4
+
+    def test_priority_agent_selection_preserves_late_sdc_and_tracks(self) -> None:
+        """Priority truncation preserves SDC, tracks_to_predict, OOI, and nearest valid neighbor."""
+        source = WODSource(
+            WODSourceConfig(wod_path="/mock", split="val", max_agents=4),
+            raw_scenarios=[],
+        )
+        n = 128
+        is_sdc = np.zeros((n,), dtype=np.int64)
+        is_sdc[100] = 1
+        ttp = np.zeros((n,), dtype=np.int64)
+        ttp[115] = 1
+        ooi = np.zeros((n,), dtype=np.int64)
+        ooi[90] = 1
+        valid = np.ones((n, 91), dtype=np.int64)
+        x = np.arange(n, dtype=np.float32)[:, None] * np.ones((1, 91), dtype=np.float32)
+        y = np.zeros((n, 91), dtype=np.float32)
+        aggregated = {
+            "state/is_sdc": is_sdc,
+            "state/tracks_to_predict": ttp,
+            "state/objects_of_interest": ooi,
+            "state/all/valid": valid,
+            "state/all/x": x,
+            "state/all/y": y,
+        }
+        selected = source._select_priority_agent_indices(  # pyright: ignore[reportPrivateUsage]
+            aggregated, 4
+        )
+        assert selected.shape == (4,)
+        assert {90, 100, 115}.issubset(set(selected.tolist()))
+        # 4th slot should be one of SDC's immediate neighbors (99 or 101, distance 1.0 m).
+        fourth = set(selected.tolist()) - {90, 100, 115}
+        assert fourth.issubset({99, 101})

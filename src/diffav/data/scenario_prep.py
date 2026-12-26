@@ -163,7 +163,22 @@ def prepare_padded_scene(
     # Rank the eligible agents by valid-step count (stable top-k), without
     # requiring the scenario to fill every slot.
     eligible = (valid_counts > 0) & valid_all[:, current_step]
-    ranked = np.argsort(-valid_counts, kind="stable")
+    priority_bonus = np.zeros_like(valid_counts)
+    stride = future_steps + 1
+    if "state/is_sdc" in raw:
+        priority_bonus = priority_bonus + (np.asarray(raw["state/is_sdc"]).reshape(-1) > 0) * (
+            4 * stride
+        )
+    if "state/tracks_to_predict" in raw:
+        priority_bonus = priority_bonus + (
+            np.asarray(raw["state/tracks_to_predict"]).reshape(-1) > 0
+        ) * (2 * stride)
+    if "state/objects_of_interest" in raw:
+        priority_bonus = (
+            priority_bonus + (np.asarray(raw["state/objects_of_interest"]).reshape(-1) > 0) * stride
+        )
+    score = priority_bonus + valid_counts
+    ranked = np.argsort(-score, kind="stable")
     rows = ranked[eligible[ranked]][:num_agents]
     if rows.size == 0:
         return None
@@ -257,7 +272,22 @@ def prepare_padded_scene_jax(
     valid_future = valid_all[:, history_steps:end_step]
     valid_counts = jnp.sum(valid_future.astype(jnp.int32), axis=1)
     eligible = (valid_counts > 0) & valid_all[:, current_step]
-    score = jnp.where(eligible, valid_counts, jnp.zeros_like(valid_counts))
+    priority_bonus = jnp.zeros_like(valid_counts)
+    stride = future_steps + 1
+    if "state/is_sdc" in raw:
+        priority_bonus = priority_bonus + to_bool_mask(raw["state/is_sdc"]).reshape(-1).astype(
+            jnp.int32
+        ) * (4 * stride)
+    if "state/tracks_to_predict" in raw:
+        priority_bonus = priority_bonus + to_bool_mask(raw["state/tracks_to_predict"]).reshape(
+            -1
+        ).astype(jnp.int32) * (2 * stride)
+    if "state/objects_of_interest" in raw:
+        priority_bonus = (
+            priority_bonus
+            + to_bool_mask(raw["state/objects_of_interest"]).reshape(-1).astype(jnp.int32) * stride
+        )
+    score = jnp.where(eligible, priority_bonus + valid_counts, jnp.zeros_like(valid_counts))
 
     order = jnp.argsort(-score, stable=True)
     if num_raw >= num_agents:

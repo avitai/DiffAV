@@ -274,3 +274,20 @@ class TestPreparePaddedSceneJax:
         assert bool(jnp.all(jnp.isfinite(traj)))
         assert bool(jnp.all(pose == 0.0))
         assert bool(jnp.all(rows == 0))
+
+    def test_prioritizes_sdc_and_tracks_to_predict_over_valid_counts(self) -> None:
+        """SDC and tracks_to_predict take priority over background agents with more valid steps."""
+        raw = _raw_scenario(num_agents=6, valid_agents=6)
+        raw["state/all/valid"][4, 13:21] = 0  # agent 4 (SDC): only 2 future steps
+        raw["state/all/valid"][5, 14:21] = 0  # agent 5 (TTP): only 3 future steps
+        raw["state/is_sdc"] = np.array([0, 0, 0, 0, 1, 0], dtype=np.int64)
+        raw["state/tracks_to_predict"] = np.array([0, 0, 0, 0, 0, 1], dtype=np.int64)
+
+        host_res = prepare_padded_scene(raw, num_agents=3, history_steps=11, future_steps=10)
+        assert host_res is not None
+        _, _, _, host_rows = host_res
+        j_res = jax.jit(
+            lambda d: prepare_padded_scene_jax(d, num_agents=3, history_steps=11, future_steps=10)
+        )({k: jnp.asarray(v) for k, v in raw.items()})
+        np.testing.assert_array_equal(np.asarray(j_res[3]), np.asarray(host_rows))
+        assert np.asarray(host_rows).tolist()[:2] == [4, 5]

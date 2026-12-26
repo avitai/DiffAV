@@ -296,6 +296,23 @@ class TestMotionMetrics:
         assert loose_map["VEHICLE/mAP"] == pytest.approx(1.0)
         assert tight_map["VEHICLE/mAP"] == pytest.approx(0.0)
 
+    def test_wod_object_type_to_motion_index_maps_real_wod_codes(self) -> None:
+        """Raw WOD state/type (1=VEH, 2=PED, 3=CYC) shifts cleanly to 0-based MotionMetrics."""
+        from diffav.evaluation import wod_object_type_to_motion_index
+
+        raw_types = jnp.array([[1, 2, 3, 0, 4]], dtype=jnp.int32)
+        shifted = wod_object_type_to_motion_index(raw_types)
+        assert shifted.tolist() == [[0, 1, 2, -1, 3]]
+        b, m, k, n, t = 1, 1, 1, 5, 2
+        gt = jnp.zeros((b, n, t, 7))
+        preds = jnp.zeros((b, m, k, n, t, 2))
+        scores = jnp.ones((b, m, k))
+        valid = jnp.ones((b, n, t))
+        result = MotionMetrics(self._make_config()).compute(preds, scores, gt, valid, shifted)
+        assert result["VEHICLE/minADE"] == pytest.approx(0.0)
+        assert result["PEDESTRIAN/minADE"] == pytest.approx(0.0)
+        assert result["CYCLIST/minADE"] == pytest.approx(0.0)
+
 
 class TestSimAgentMetrics:
     """Tests for SimAgentMetrics class."""

@@ -154,6 +154,30 @@ class TestAgentNormalizationOperator:
         dy = result["state/all/y"][1, 0] - result["state/all/y"][0, 0]
         assert np.allclose(np.sqrt(dx**2 + dy**2), 10.0, atol=1e-5)
 
+    def test_centers_ego_z_and_transforms_traffic_lights(self) -> None:
+        """AgentNormalizationOperator subtracts ego_z and rotates traffic lights."""
+        data = {
+            "state/all/x": np.array([[10.0], [20.0]], dtype=np.float32),
+            "state/all/y": np.array([[5.0], [5.0]], dtype=np.float32),
+            "state/all/z": np.array([[120.0], [122.5]], dtype=np.float32),
+            "state/all/bbox_yaw": np.array([[np.pi / 2], [np.pi / 2]], dtype=np.float32),
+            "state/all/velocity_x": np.zeros((2, 1), dtype=np.float32),
+            "state/all/velocity_y": np.zeros((2, 1), dtype=np.float32),
+            "state/all/valid": np.ones((2, 1), dtype=np.int64),
+            "state/is_sdc": np.array([1, 0]),
+            "roadgraph_samples/xyz": np.array([[10.0, 15.0, 121.0]], dtype=np.float32),
+            "traffic_light_state/all/x": np.array([[10.0]], dtype=np.float32),
+            "traffic_light_state/all/y": np.array([[15.0]], dtype=np.float32),
+        }
+        op = AgentNormalizationOperator(
+            AgentNormalizationConfig(current_step_idx=0), rngs=nnx.Rngs(0)
+        )
+        out = op.apply(Element(data=data)).data
+        assert np.allclose(np.asarray(out["state/all/z"]), [[0.0], [2.5]], atol=1e-5)
+        assert np.allclose(np.asarray(out["roadgraph_samples/xyz"])[0], [10.0, 0.0, 1.0], atol=1e-5)
+        assert np.allclose(np.asarray(out["traffic_light_state/all/x"])[0, 0], 10.0, atol=1e-5)
+        assert np.allclose(np.asarray(out["traffic_light_state/all/y"])[0, 0], 0.0, atol=1e-5)
+
     def test_original_data_unchanged(
         self,
         operator: AgentNormalizationOperator,
