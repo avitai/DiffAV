@@ -32,9 +32,27 @@ dependencies = [
   "optax>=0.2.9",
   "substrax>=0.1.50,<0.1.51"
 ]
-description = "Physics-informed, RL-aligned autonomous driving computation and evaluation engine in JAX and Flax NNX"
+description = "Physics-informed, RL-aligned autonomous driving world-model, closed-loop planning, and evaluation engine in JAX and Flax NNX"
 dynamic = ["version"]
-keywords = ["autonomous-driving", "diffusion", "evaluation", "jax", "reinforcement-learning"]
+keywords = [
+  "autonomous-driving",
+  "conformal-prediction",
+  "control-barrier-functions",
+  "differentiable-physics",
+  "diffusion-models",
+  "dpo",
+  "flax-nnx",
+  "flow-matching",
+  "jax",
+  "model-predictive-control",
+  "motion-forecasting",
+  "motion-planning",
+  "occupancy-flow",
+  "reinforcement-learning",
+  "signal-temporal-logic",
+  "waymo-open-dataset",
+  "world-models"
+]
 license = { file = "LICENSE" }
 name = "diffav"
 readme = "README.md"
