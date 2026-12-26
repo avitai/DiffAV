@@ -75,6 +75,9 @@ from diffav.core.constants import (
     STATE_OBJECTS_OF_INTEREST,
     STATE_TRACKS_TO_PREDICT,
     STATE_TYPE,
+    STATE_VALID,
+    STATE_X,
+    STATE_Y,
     WOD_CURRENT_TIME_INDEX,
     WOD_FUTURE_STEPS,
     WOD_HISTORY_STEPS,
@@ -728,14 +731,57 @@ class WODSource(DataSourceModule):
         aggregated = self._aggregate_time_tensors(parsed)
         max_agents = self.config.max_agents
         scenario_dict: dict[str, np.ndarray] = {}
+        selected_indices: np.ndarray | None = None
+        if max_agents < _MAX_NUM_OBJECTS:
+            selected_indices = self._select_priority_agent_indices(aggregated, max_agents)
         for key, arr in aggregated.items():
-            if key.startswith("state/") and max_agents < _MAX_NUM_OBJECTS:
-                scenario_dict[key] = arr[:max_agents]
+            if key.startswith("state/") and selected_indices is not None:
+                scenario_dict[key] = arr[selected_indices]
             else:
                 scenario_dict[key] = arr
         scenario_dict.update(self._extract_optional_traffic_lights(wire_features))
         scenario_dict[SCENARIO_ID] = np.array([scenario_id])
         return scenario_dict
+
+    def _select_priority_agent_indices(
+        self,
+        aggregated: Mapping[str, np.ndarray],
+        max_agents: int,
+    ) -> np.ndarray:
+        """Select ``max_agents`` rows preserving SDC, target tracks, and nearest valid agents.
+
+        Prevents blind ``[:max_agents]`` slicing from dropping an SDC or
+        ``tracks_to_predict`` agent located at raw slot indices ``>= max_agents``.
+        """
+        current_step = min(self.config.history_steps - 1, _PAST_STEPS)
+        is_sdc = np.asarray(aggregated[STATE_IS_SDC]).reshape(-1) > 0
+        ttp = np.asarray(aggregated[STATE_TRACKS_TO_PREDICT]).reshape(-1) > 0
+        ooi = np.asarray(aggregated[STATE_OBJECTS_OF_INTEREST]).reshape(-1) > 0
+        valid_now = np.asarray(aggregated[STATE_VALID])[:, current_step] > 0
+
+        tier = (
+            is_sdc.astype(np.int32) * 8
+            + ttp.astype(np.int32) * 4
+            + ooi.astype(np.int32) * 2
+            + valid_now.astype(np.int32)
+        )
+        # Preserve original relative index order within each priority tier when
+        # all high-priority slots already fit; break lower-tier ties by distance
+        # to the SDC so nearby interacting agents are retained over distant ones.
+        if bool(np.any(is_sdc)):
+            sdc_idx = int(np.argmax(is_sdc))
+            dx = np.asarray(aggregated[STATE_X])[:, current_step] - float(
+                aggregated[STATE_X][sdc_idx, current_step]
+            )
+            dy = np.asarray(aggregated[STATE_Y])[:, current_step] - float(
+                aggregated[STATE_Y][sdc_idx, current_step]
+            )
+            dist = np.where(valid_now, np.hypot(dx, dy), np.inf)
+        else:
+            dist = np.arange(tier.shape[0], dtype=np.float64)
+        # Lexicographic sort: descending priority tier, ascending distance, stable index.
+        order = np.lexsort((np.arange(tier.shape[0]), dist, -tier))
+        return np.sort(order[:max_agents])
 
     def _load_eager(self) -> list[dict[str, Any]]:
         """Load all scenarios from TFRecords into memory without TensorFlow."""

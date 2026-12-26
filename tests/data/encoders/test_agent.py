@@ -204,3 +204,21 @@ class TestAgentEncoder:
         assert result.batch_size == 2
         assert result.data["agent_emb"].shape == (2, num_agents, 64)
         assert jnp.isfinite(result.data["agent_emb"]).all()
+
+    def test_future_only_agent_not_marked_valid_from_future_steps(self) -> None:
+        """An agent invalid across all 11 history steps is masked out even if valid in future."""
+        enc = AgentEncoder(
+            AgentEncoderConfig(embed_dim=16, num_heads=2, mlp_hidden=22, dropout_rate=0.0),
+            rngs=nnx.Rngs(0),
+        )
+        valid = np.zeros((2, 91), dtype=np.int64)
+        valid[0, :11] = 1  # valid in history
+        valid[1, 20:40] = 1  # future-only: must NOT leak into agent_token_valid
+        data = {
+            "stacked_history": jnp.ones((2, 22), dtype=jnp.float32),
+            "state/all/valid": jnp.asarray(valid),
+        }
+        out = enc.apply(Element(data=data)).data
+        assert bool(out["agent_token_valid"][0])
+        assert not bool(out["agent_token_valid"][1])
+        assert bool(jnp.all(out["agent_emb"][1] == 0.0))

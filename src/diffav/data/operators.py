@@ -34,6 +34,7 @@ from diffav.core.constants import (
     STATE_VELOCITY_Y,
     STATE_X,
     STATE_Y,
+    STATE_Z,
     WOD_CURRENT_TIME_INDEX,
     WOD_HISTORY_STEPS,
 )
@@ -116,16 +117,23 @@ class AgentNormalizationOperator(OperatorModule):
         result[STATE_VELOCITY_X] = vx * cos_yaw - vy * sin_yaw
         result[STATE_VELOCITY_Y] = vx * sin_yaw + vy * cos_yaw
 
+        ego_z = jnp.asarray(data[STATE_Z])[sdc_idx, t] if STATE_Z in data else None
+        if ego_z is not None:
+            result[STATE_Z] = jnp.asarray(data[STATE_Z]) - ego_z
+
         if ROADGRAPH_XYZ in data:
             xyz = jnp.asarray(data[ROADGRAPH_XYZ])
             rg_x = xyz[:, 0] - ego_x
             rg_y = xyz[:, 1] - ego_y
-            result[ROADGRAPH_XYZ] = (
+            rg_norm = (
                 xyz.at[:, 0]
                 .set(rg_x * cos_yaw - rg_y * sin_yaw)
                 .at[:, 1]
                 .set(rg_x * sin_yaw + rg_y * cos_yaw)
             )
+            if ego_z is not None:
+                rg_norm = rg_norm.at[:, 2].set(xyz[:, 2] - ego_z)
+            result[ROADGRAPH_XYZ] = rg_norm
         if ROADGRAPH_DIR in data:
             dirs = jnp.asarray(data[ROADGRAPH_DIR])
             d_x = dirs[:, 0]
@@ -136,6 +144,11 @@ class AgentNormalizationOperator(OperatorModule):
                 .at[:, 1]
                 .set(d_x * sin_yaw + d_y * cos_yaw)
             )
+        if "traffic_light_state/all/x" in data and "traffic_light_state/all/y" in data:
+            tl_x = jnp.asarray(data["traffic_light_state/all/x"]) - ego_x
+            tl_y = jnp.asarray(data["traffic_light_state/all/y"]) - ego_y
+            result["traffic_light_state/all/x"] = tl_x * cos_yaw - tl_y * sin_yaw
+            result["traffic_light_state/all/y"] = tl_x * sin_yaw + tl_y * cos_yaw
 
         return element.replace(data=result)
 

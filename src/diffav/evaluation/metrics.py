@@ -29,7 +29,9 @@ from diffav.physics.kinematics import compute_kinematic_features
 
 logger = logging.getLogger(__name__)
 
-# Object type integer codes matching WOD convention.
+# Zero-based object type codes used by MotionMetrics (WOD ``state/type`` minus 1).
+# WOD TFRecords store 1=VEHICLE, 2=PEDESTRIAN, 3=CYCLIST; use
+# :func:`wod_object_type_to_motion_index` to convert raw WOD ``state/type`` arrays.
 _VEHICLE_TYPE = 0
 _PEDESTRIAN_TYPE = 1
 _CYCLIST_TYPE = 2
@@ -38,6 +40,20 @@ _TYPE_NAMES: dict[int, str] = {
     _PEDESTRIAN_TYPE: "PEDESTRIAN",
     _CYCLIST_TYPE: "CYCLIST",
 }
+
+
+def wod_object_type_to_motion_index(wod_object_type: jax.Array) -> jax.Array:
+    """Convert raw WOD ``state/type`` codes (1/2/3) to 0-based ``MotionMetrics`` indices.
+
+    Args:
+        wod_object_type: Raw WOD object type tensor (``1=VEHICLE``, ``2=PEDESTRIAN``,
+            ``3=CYCLIST``; ``0=UNSET`` and ``4=OTHER`` map outside ``[0, 2]`` and are
+            excluded by ``MotionMetrics``).
+
+    Returns:
+        ``int32`` tensor shifted by ``-1`` for :class:`MotionMetrics`.
+    """
+    return jnp.asarray(wod_object_type, dtype=jnp.int32) - jnp.int32(1)
 
 
 def ade(pred: jax.Array, gt: jax.Array, valid: jax.Array) -> jax.Array:

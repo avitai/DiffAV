@@ -44,6 +44,7 @@ from diffav.evaluation.metrics import (
     SimAgentMetrics,
     SimAgentMetricsConfig,
     SimAgentMetricsResult,
+    wod_object_type_to_motion_index,
 )
 from diffav.evaluation.promotion import (
     BinaryGuardrailEvaluation,
@@ -124,4 +125,5 @@ __all__ = [
     "ContinuousMetricSpec",
     "evaluate_candidate_promotion",
     "select_representative_modes",
+    "wod_object_type_to_motion_index",
 ]

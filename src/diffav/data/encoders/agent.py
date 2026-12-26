@@ -91,7 +91,6 @@ class AgentEncoder(OperatorModule):
         valid = jnp.asarray(data[STATE_VALID])
         valid_bool = to_bool_mask(valid)
 
-        agent_valid = jnp.any(valid_bool, axis=-1)
         num_agents = history.shape[0]
         valid_steps = valid.shape[-1] if valid.ndim >= 2 else 0
         if valid_steps > 0 and history.shape[-1] % valid_steps == 0:
@@ -102,6 +101,7 @@ class AgentEncoder(OperatorModule):
             hist_steps = 0
         if hist_steps > 0:
             step_valid = valid_bool[:, :hist_steps]
+            agent_valid = jnp.any(step_valid, axis=-1)
             num_fields = history.shape[-1] // hist_steps
             safe_history = jnp.where(
                 step_valid[:, jnp.newaxis, :],
@@ -109,6 +109,7 @@ class AgentEncoder(OperatorModule):
                 0.0,
             ).reshape(num_agents, -1)
         else:
+            agent_valid = jnp.any(valid_bool, axis=-1)
             safe_history = history
         safe_history = jnp.where(agent_valid[:, jnp.newaxis], safe_history, 0.0)
 
